@@ -1,0 +1,36 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+
+# Local toolchain / caches (uv cache must live here: ~/.cache is read-only in this environment)
+.cache/
+tooling/
+.venv/
+context/
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+dist/
+wheels/
+*.egg-info
+
+# Reverse-engineering scratch and generated artifacts.
+# Nothing here is source; regenerate with scripts/.
+re/inventory/
+re/ghidra/project/
+re/hyperion/project/
+re/ida/
+oracle/corpus/
+oracle/captures/
+oracle/run/
+
+# Local Wine prefix and Windows runtime scratch
+wineprefix/
+
+# Editor / OS noise
+.DS_Store
+*.swp
+compile_commands.json
+Agents.md
