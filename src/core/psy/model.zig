@@ -1,33 +1,476 @@
-//! Psychoacoustic model and block-switching interface.
+//! Bark-domain psychoacoustic model for AAC-LC (long and short blocks).
 //!
-//! Computes per-band masking thresholds, perceptual entropy, and
-//! long/short window-switching decisions for AAC-LC quantization.
+//! Computes per-band masking thresholds using:
+//! - Complex MDCT + MDST energy per scalefactor band
+//! - Asymmetric Bark-domain spreading (width-normalized for zero SFB-step bias)
+//! - Spectral-flatness tonality estimation (interpolating TMN and NMT offsets)
+//! - Bitrate-adaptive absolute threshold of hearing (ATH) anchored to 16-bit full scale
+//! - Temporal pre-echo protection on long blocks and per-group minimum thresholds on short blocks
+//!
+//! Zero heap allocations after `init`.
 
+const std = @import("std");
 const mdct = @import("../mdct/mdct.zig");
+const frame = @import("../bitstream/frame.zig");
+const sfb_tables = @import("../tables/sfb.zig");
+pub const block_switch = @import("block_switch.zig");
 
-pub const max_sfb_long: usize = 51;
-pub const max_sfb_short: usize = 14;
+pub const max_channels: usize = 8;
+pub const max_sfb_long: usize = frame.max_sfb_long; // 51
+pub const max_sfb_short: usize = frame.max_sfb_short; // 14
 
-pub const ChannelAnalysis = struct {
-    window_sequence: mdct.WindowSequence = .only_long,
-    window_shape: mdct.WindowShape = .sine,
-    band_energy: [max_sfb_long]f32 = @splat(0.0),
-    band_threshold: [max_sfb_long]f32 = @splat(0.0),
-    perceptual_entropy: f32 = 0.0,
-};
+/// Full-scale 16-bit sine wave (`A = 32768`, `96 dB SPL`) long-block MDCT energy:
+/// `E_FS_long = 2 * 1024^2 * (32768^2 / 2) = 1.1259e15` -> `150.515 dB`.
+/// Therefore `0 dB SPL` corresponds to `150.515 - 96.0 = 54.515 dB`.
+const zero_spl_long_db: f64 = 54.515;
+/// Short-block Parseval energy is `(128 / 1024)^2 = 1 / 64` (`-18.0618 dB`) of long-block energy.
+const short_energy_shift_db: f64 = -18.0618;
+/// Conservative ATH headroom below nominal SPL floor so quiet tails and low-level details stay clean.
+const ath_headroom_db: f64 = 12.0;
+
+/// Zwicker & Terhardt frequency (Hz) to Bark critical-band rate conversion.
+pub fn hzToBark(freq_hz: f64) f64 {
+    const f = @max(freq_hz, 0.0);
+    const t = f / 7500.0;
+    return 13.0 * std.math.atan(0.00076 * f) + 3.5 * std.math.atan(t * t);
+}
+
+/// Bitrate-adaptive absolute threshold of hearing (dB SPL) at `freq_hz`.
+/// Flat `22 dB SPL` floor across `500 Hz .. 10 kHz`, rising quadratically in
+/// log-frequency below `500 Hz` and above `10 kHz`, relaxing at higher bitrates.
+pub fn athFloorDbSpl(freq_hz: f64, sample_rate: u32, stereo_equiv_bps: u32) f64 {
+    const base_floor: f64 = 22.0;
+    const max_floor: f64 = 250.0;
+    const low_ref_hz: f64 = 500.0;
+    const high_log_scale_hz: f64 = 10000.0;
+
+    var low_coeff: f64 = 70.0;
+    var high_coeff: f64 = 50.0;
+    var upper_ref_hz: f64 = 24000.0;
+
+    if (sample_rate < 50000) {
+        upper_ref_hz = 20000.0;
+        if (stereo_equiv_bps > 77000) {
+            const interp = @min(@as(f64, @floatFromInt(stereo_equiv_bps - 77000)) / 51000.0, 1.0);
+            low_coeff = 70.0 - interp * 30.0;
+            upper_ref_hz = 20000.0 + interp * 4000.0;
+            high_coeff = 50.0 - interp * 14.0;
+        }
+    }
+
+    const f = @max(freq_hz, 10.0);
+    var floor = base_floor;
+    if (f < low_ref_hz) {
+        const low_log = std.math.log10(@as(f64, 0.02));
+        const r = std.math.log10(f / low_ref_hz) / low_log;
+        floor += low_coeff * r * r;
+    } else if (f > high_log_scale_hz) {
+        const high_ref_log = std.math.log10(upper_ref_hz / high_log_scale_hz);
+        const r = std.math.log10(f / high_log_scale_hz) / high_ref_log;
+        floor += high_coeff * r * r;
+    }
+    return @min(floor, max_floor);
+}
+
+/// Asymmetric Bark-domain spreading weight from masker at `src_bark` to maskee at `dst_bark`.
+fn barkSpreadWeight(dst_bark: f64, src_bark: f64) f64 {
+    const dz = dst_bark - src_bark;
+    if (dz >= 0.0) {
+        // Upward masking (low frequency masking higher frequency): -15.5 dB / Bark.
+        return std.math.pow(f64, 10.0, -1.55 * dz);
+    } else {
+        // Downward masking (high frequency masking lower frequency): -27.0 dB / Bark.
+        return std.math.pow(f64, 10.0, 2.70 * dz);
+    }
+}
 
 pub const PsyModel = struct {
     sample_rate: u32,
     channels: u8,
+    num_long_sfb: usize,
+    num_short_sfb: usize,
 
-    pub fn init(sample_rate: u32, channels: u8) PsyModel {
-        return .{
+    /// Per-band center Bark, TMN/NMT offsets (dB), and ATH floor (MDCT power units).
+    long_tmn_db: [max_sfb_long]f32 = @splat(24.0),
+    long_nmt_db: [max_sfb_long]f32 = @splat(11.0),
+    ath_long: [max_sfb_long]f32 = @splat(1e5),
+    ath_short: [max_sfb_short]f32 = @splat(1e3),
+
+    /// Width-normalized Bark spreading matrices: `spread[dst][src]` gives the exact
+    /// linear multiplier from `src` band energy to `dst` band spread energy.
+    spread_long: [max_sfb_long][max_sfb_long]f32 = @splat(@splat(0.0)),
+    spread_short: [max_sfb_short][max_sfb_short]f32 = @splat(@splat(0.0)),
+
+    /// Per-channel previous-frame long-block state for temporal pre-echo protection.
+    prev_long_energy: [max_channels][max_sfb_long]f32 = @splat(@splat(0.0)),
+    prev_long_thr: [max_channels][max_sfb_long]f32 = @splat(@splat(1e12)),
+    prev_was_long: [max_channels]bool = @splat(false),
+
+    /// Pre-allocated short-window scratch per channel (`8 x 14`).
+    short_band_energy: [max_channels][frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(@splat(0.0))),
+    short_win_thr: [max_channels][frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(@splat(1.0))),
+
+    pub fn init(sample_rate: u32, channels: u8, effective_per_ch_bps: u32) PsyModel {
+        const long_tbl = sfb_tables.longTableForRate(sample_rate);
+        const short_tbl = sfb_tables.shortTableForRate(sample_rate);
+        const stereo_equiv_bps: u32 = effective_per_ch_bps *| 2;
+
+        var model: PsyModel = .{
             .sample_rate = sample_rate,
             .channels = channels,
+            .num_long_sfb = long_tbl.num_sfb,
+            .num_short_sfb = short_tbl.num_sfb,
         };
+
+        const fs: f64 = @floatFromInt(sample_rate);
+
+        // 1. Precompute long SFB Bark geometry, ATH floor, TMN curve, and spreading matrix.
+        var bark_long: [max_sfb_long]f64 = @splat(0.0);
+        var width_long: [max_sfb_long]f64 = @splat(1.0);
+        const long_bin_hz = fs / 2048.0;
+
+        for (0..long_tbl.num_sfb) |b| {
+            const start: usize = long_tbl.offsets[b];
+            const end: usize = long_tbl.offsets[b + 1];
+            const width_f: f64 = @floatFromInt(end - start);
+            width_long[b] = width_f;
+
+            const f_lo = (@as(f64, @floatFromInt(start)) + 0.5) * long_bin_hz;
+            const f_hi = (@as(f64, @floatFromInt(end)) - 0.5) * long_bin_hz;
+            const f_mid = 0.5 * (f_lo + f_hi);
+            const z_lo = hzToBark(f_lo);
+            const z_hi = hzToBark(f_hi);
+            const dz = @max(z_hi - z_lo, 0.25);
+            bark_long[b] = 0.5 * (z_lo + z_hi);
+
+            // Minimum ATH across lines in this SFB (matching psychoacoustic floor convention).
+            var min_ath_db: f64 = 250.0;
+            for (start..end) |line| {
+                const freq = (@as(f64, @floatFromInt(line)) + 0.5) * long_bin_hz;
+                min_ath_db = @min(min_ath_db, athFloorDbSpl(freq, sample_rate, stereo_equiv_bps));
+            }
+            const ath_power_db = zero_spl_long_db + min_ath_db - ath_headroom_db;
+            model.ath_long[b] = @floatCast(std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz);
+
+            // Frequency-dependent tone-masking-noise (TMN) and noise-masking-tone (NMT) offsets:
+            // Ear selectivity is sharpest at low/mid frequencies (protect bass/vocals from coarse noise)
+            // and broadens smoothly above 6 kHz where broadband masking is stronger.
+            const tmn: f64 = if (f_mid <= 1000.0)
+                27.0
+            else if (f_mid <= 4000.0)
+                27.0 - 3.0 * ((f_mid - 1000.0) / 3000.0)
+            else if (f_mid >= 14000.0)
+                16.0
+            else
+                24.0 - 8.0 * ((f_mid - 4000.0) / 10000.0);
+            model.long_tmn_db[b] = @floatCast(tmn);
+
+            const nmt: f64 = if (f_mid <= 400.0)
+                19.0
+            else if (f_mid <= 2500.0)
+                19.0 - 7.5 * ((f_mid - 400.0) / 2100.0)
+            else if (f_mid <= 10000.0)
+                11.5 - 3.5 * ((f_mid - 2500.0) / 7500.0)
+            else
+                8.0;
+            model.long_nmt_db[b] = @floatCast(nmt);
+        }
+
+        for (0..long_tbl.num_sfb) |dst| {
+            var norm: f64 = 0.0;
+            for (0..long_tbl.num_sfb) |src| {
+                const w = barkSpreadWeight(bark_long[dst], bark_long[src]);
+                norm += w * (width_long[src] / width_long[dst]);
+            }
+            const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
+            for (0..long_tbl.num_sfb) |src| {
+                const w = barkSpreadWeight(bark_long[dst], bark_long[src]) * inv_norm;
+                model.spread_long[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
+            }
+        }
+
+        // 2. Precompute short SFB Bark geometry, ATH floor, and spreading matrix.
+        var bark_short: [max_sfb_short]f64 = @splat(0.0);
+        var width_short: [max_sfb_short]f64 = @splat(1.0);
+        const short_bin_hz = fs / 256.0;
+
+        for (0..short_tbl.num_sfb) |b| {
+            const start: usize = short_tbl.offsets[b];
+            const end: usize = short_tbl.offsets[b + 1];
+            const width_f: f64 = @floatFromInt(end - start);
+            width_short[b] = width_f;
+
+            const f_lo = (@as(f64, @floatFromInt(start)) + 0.5) * short_bin_hz;
+            const f_hi = (@as(f64, @floatFromInt(end)) - 0.5) * short_bin_hz;
+            const z_lo = hzToBark(f_lo);
+            const z_hi = hzToBark(f_hi);
+            const dz = @max(z_hi - z_lo, 0.35);
+            bark_short[b] = 0.5 * (z_lo + z_hi);
+
+            var min_ath_db: f64 = 250.0;
+            for (start..end) |line| {
+                const freq = (@as(f64, @floatFromInt(line)) + 0.5) * short_bin_hz;
+                min_ath_db = @min(min_ath_db, athFloorDbSpl(freq, sample_rate, stereo_equiv_bps));
+            }
+            const ath_power_db = zero_spl_long_db + short_energy_shift_db + min_ath_db - ath_headroom_db;
+            model.ath_short[b] = @floatCast(std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz);
+        }
+
+        for (0..short_tbl.num_sfb) |dst| {
+            var norm: f64 = 0.0;
+            for (0..short_tbl.num_sfb) |src| {
+                const w = barkSpreadWeight(bark_short[dst], bark_short[src]);
+                norm += w * (width_short[src] / width_short[dst]);
+            }
+            const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
+            for (0..short_tbl.num_sfb) |src| {
+                const w = barkSpreadWeight(bark_short[dst], bark_short[src]) * inv_norm;
+                model.spread_short[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
+            }
+        }
+
+        return model;
     }
 
     pub fn reset(self: *PsyModel) void {
-        _ = self;
+        for (&self.prev_long_energy) |*row| @memset(row, 0.0);
+        for (&self.prev_long_thr) |*row| @memset(row, 1e12);
+        @memset(&self.prev_was_long, false);
+    }
+
+    /// Analyzes a long-block channel (`only_long`, `long_start`, or `long_stop`),
+    /// writes MDCT-domain masking thresholds into `out_thresholds[0..max_sfb]`,
+    /// and returns the channel's estimated perceptual entropy (PE).
+    pub fn analyzeLong(
+        self: *PsyModel,
+        ch: usize,
+        mdct_spec: *const [1024]f32,
+        mdst_spec: *const [1024]f32,
+        swb_offsets: []const u16,
+        max_sfb: usize,
+        out_thresholds: *[frame.max_grouped_sfb]f32,
+    ) f32 {
+        const n_sfb = @min(max_sfb, self.num_long_sfb);
+        var complex_energy: [max_sfb_long]f32 = @splat(0.0);
+        var mdct_energy: [max_sfb_long]f32 = @splat(0.0);
+        var tonality: [max_sfb_long]f32 = @splat(0.0);
+
+        // 1. Compute per-SFB complex power, MDCT power, and spectral-flatness tonality.
+        for (0..n_sfb) |b| {
+            const start: usize = swb_offsets[b];
+            const end: usize = swb_offsets[b + 1];
+            const width_f: f32 = @floatFromInt(end - start);
+
+            var sum_p: f32 = 0.0;
+            var sum_m: f32 = 0.0;
+            var sum_log_p: f32 = 0.0;
+            const eps: f32 = 1.0;
+
+            for (start..end) |k| {
+                const r = mdct_spec[k];
+                const im = mdst_spec[k];
+                const m2 = r * r;
+                const p = m2 + im * im;
+                sum_m += m2;
+                sum_p += p;
+                sum_log_p += @log(p + eps);
+            }
+
+            complex_energy[b] = sum_p;
+            mdct_energy[b] = sum_m;
+
+            const am = (sum_p / width_f) + eps;
+            const gm = @exp(sum_log_p / width_f);
+            const sfm = std.math.clamp(gm / am, 0.0, 1.0);
+            // Narrow 4-line low-frequency bands have wider main-lobe leakage, so adjust SFM cutoff.
+            const sfm_ceil: f32 = if (end - start <= 4) 0.72 else if (end - start <= 8) 0.65 else 0.58;
+            var t_est = std.math.clamp(1.0 - (sfm / sfm_ceil), 0.0, 1.0);
+            // Stationary harmonic bands across consecutive long frames are more tonal.
+            if (self.prev_was_long[ch] and sum_p > self.ath_long[b]) {
+                const prev_e = self.prev_long_energy[ch][b];
+                if (prev_e > 0.5 * sum_p and prev_e < 2.0 * sum_p) {
+                    t_est = @min(1.0, t_est + 0.15);
+                }
+            }
+            tonality[b] = t_est;
+        }
+
+        // 2. Convolve complex band energies with width-normalized Bark spreading matrix
+        //    and apply tonality-interpolated masking offset + pre-echo guard + ATH floor.
+        var pe: f32 = 0.0;
+        const complex_to_mdct_db: f32 = 3.0103; // MDCT carries half of complex (MDCT^2 + MDST^2) power
+
+        for (0..n_sfb) |dst| {
+            const row = &self.spread_long[dst];
+            var spread_e: f32 = 0.0;
+            var spread_tonal_num: f32 = 0.0;
+            for (0..n_sfb) |src| {
+                const w = row[src];
+                if (w == 0.0) continue;
+                const contrib = w * complex_energy[src];
+                spread_e += contrib;
+                spread_tonal_num += contrib * tonality[src];
+            }
+
+            const eff_tonal = if (spread_e > 1.0)
+                std.math.clamp(spread_tonal_num / spread_e, 0.0, 1.0)
+            else
+                0.0;
+
+            const offset_db = eff_tonal * self.long_tmn_db[dst] +
+                (1.0 - eff_tonal) * self.long_nmt_db[dst] +
+                complex_to_mdct_db;
+            var thr = spread_e * std.math.pow(f32, 10.0, -offset_db * 0.1);
+
+            // Long-block pre-echo control: on sudden energy increases (> +4 dB), limit
+            // threshold growth to at most +3 dB above the previous frame's threshold.
+            if (self.prev_was_long[ch] and complex_energy[dst] > 2.5 * self.prev_long_energy[ch][dst]) {
+                thr = @min(thr, 2.0 * self.prev_long_thr[ch][dst]);
+            }
+
+            thr = @max(thr, self.ath_long[dst]);
+            out_thresholds[dst] = thr;
+
+            // Update history for next frame.
+            self.prev_long_energy[ch][dst] = complex_energy[dst];
+            self.prev_long_thr[ch][dst] = thr;
+
+            // Perceptual entropy contribution (in bits-like log2 units).
+            const e_m = mdct_energy[dst];
+            if (e_m > thr) {
+                const width_f: f32 = @floatFromInt(swb_offsets[dst + 1] - swb_offsets[dst]);
+                pe += width_f * @log2(e_m / thr);
+            }
+        }
+        self.prev_was_long[ch] = true;
+        return pe;
+    }
+
+    /// Computes per-window short-block energies and masking thresholds for channel `ch`
+    /// BEFORE window grouping, storing results inside `self.short_band_energy[ch]` and
+    /// `self.short_win_thr[ch]`. Call `finalizeShortChannel` after determining `grouping`.
+    pub fn prepareShortChannel(
+        self: *PsyModel,
+        ch: usize,
+        mdct_spec: *const [1024]f32,
+        mdst_spec: *const [1024]f32,
+        swb_offsets: []const u16,
+        max_sfb: usize,
+    ) void {
+        const n_sfb = @min(max_sfb, self.num_short_sfb);
+        const short_offset_db: f32 = 16.5; // ~13.5 dB short masking offset + 3.0 dB complex-to-MDCT
+        const short_offset_lin: f32 = std.math.pow(f32, 10.0, -short_offset_db * 0.1);
+
+        var complex_e: [frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(0.0));
+
+        for (0..frame.max_short_windows) |w| {
+            const base = w * 128;
+            for (0..n_sfb) |b| {
+                const start: usize = swb_offsets[b];
+                const end: usize = swb_offsets[b + 1];
+                var sum_m: f32 = 0.0;
+                var sum_p: f32 = 0.0;
+                for (start..end) |k| {
+                    const r = mdct_spec[base + k];
+                    const im = mdst_spec[base + k];
+                    const m2 = r * r;
+                    sum_m += m2;
+                    sum_p += m2 + im * im;
+                }
+                self.short_band_energy[ch][w][b] = sum_m;
+                complex_e[w][b] = sum_p;
+            }
+        }
+
+        // Bark spreading + forward post-masking across windows 0..7 + ATH floor.
+        for (0..frame.max_short_windows) |w| {
+            for (0..n_sfb) |dst| {
+                const row = &self.spread_short[dst];
+                var spread_e: f32 = 0.0;
+                for (0..n_sfb) |src| {
+                    spread_e += row[src] * complex_e[w][src];
+                }
+                var thr = spread_e * short_offset_lin;
+                if (w > 0) {
+                    // Post-masking (forward in time only, never pre-masking): decay ~ -9 dB / 2.7 ms.
+                    thr = @max(thr, 0.12 * self.short_win_thr[ch][w - 1][dst]);
+                }
+                thr = @max(thr, self.ath_short[dst]);
+                self.short_win_thr[ch][w][dst] = thr;
+            }
+        }
+        self.prev_was_long[ch] = false;
+    }
+
+    /// Combines per-window short thresholds according to `grouping` into
+    /// `out_thresholds[0 .. grouping.num_groups * max_sfb]`, using the minimum
+    /// sub-window threshold in each group (`g_len * min_thr`) to eliminate pre-echo.
+    /// Returns estimated perceptual entropy (PE) for this short-block channel.
+    pub fn finalizeShortChannel(
+        self: *const PsyModel,
+        ch: usize,
+        grouping: block_switch.ShortGrouping,
+        swb_offsets: []const u16,
+        max_sfb: usize,
+        out_thresholds: *[frame.max_grouped_sfb]f32,
+    ) f32 {
+        const n_sfb = @min(max_sfb, self.num_short_sfb);
+        var pe: f32 = 0.0;
+        var win_base: usize = 0;
+
+        for (0..grouping.num_groups) |g| {
+            const g_len: usize = grouping.group_lengths[g];
+            const g_len_f: f32 = @floatFromInt(g_len);
+
+            for (0..n_sfb) |b| {
+                var min_thr: f32 = std.math.inf(f32);
+                var group_e: f32 = 0.0;
+                for (0..g_len) |w| {
+                    min_thr = @min(min_thr, self.short_win_thr[ch][win_base + w][b]);
+                    group_e += self.short_band_energy[ch][win_base + w][b];
+                }
+                const group_thr = g_len_f * min_thr;
+                out_thresholds[g * max_sfb + b] = group_thr;
+
+                if (group_e > group_thr) {
+                    const lines_f: f32 = @floatFromInt((swb_offsets[b + 1] - swb_offsets[b]) * g_len);
+                    pe += lines_f * @log2(group_e / group_thr);
+                }
+            }
+            win_base += g_len;
+        }
+        return pe;
     }
 };
+
+test "PsyModel ATH rises at low/high extremes and Bark spreading protects tonal peaks without crushing highs" {
+    const ath_mid = athFloorDbSpl(2000.0, 48000, 128000);
+    const ath_low = athFloorDbSpl(40.0, 48000, 128000);
+    const ath_hi = athFloorDbSpl(18000.0, 48000, 128000);
+    try std.testing.expectApproxEqAbs(@as(f64, 22.0), ath_mid, 1e-6);
+    try std.testing.expect(ath_low > ath_mid + 10.0);
+    try std.testing.expect(ath_hi > ath_mid + 10.0);
+
+    var psy_m = PsyModel.init(48000, 2, 64_000);
+    const long_tbl = sfb_tables.longTableForRate(48000);
+
+    // Strong 100 Hz bass + quiet 10 kHz cymbal tone: bass must NOT mask 10 kHz!
+    var mdct_spec: [1024]f32 = @splat(0.0);
+    var mdst_spec: [1024]f32 = @splat(0.0);
+    mdct_spec[4] = 8.0e6; // ~100 Hz (SFB 1)
+    mdst_spec[4] = 8.0e6;
+    mdct_spec[426] = 2.0e5; // ~10 kHz (SFB 39, -32 dB below bass)
+    mdst_spec[426] = 2.0e5;
+
+    var thr: [frame.max_grouped_sfb]f32 = @splat(0.0);
+    const pe = psy_m.analyzeLong(0, &mdct_spec, &mdst_spec, long_tbl.offsets, 46, &thr);
+    try std.testing.expect(pe > 50.0);
+
+    // 100 Hz band (SFB 1) should have high SNR (> 20 dB below tone energy).
+    const bass_e = mdct_spec[4] * mdct_spec[4];
+    try std.testing.expect(thr[1] < bass_e * 0.02);
+
+    // 10 kHz band (SFB 39) must remain unmasked (`thr[39] < cymbal_e * 0.05`) despite strong bass!
+    const cymbal_e = mdct_spec[426] * mdct_spec[426];
+    try std.testing.expect(thr[39] < cymbal_e * 0.05);
+}

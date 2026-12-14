@@ -1,36 +1,110 @@
-//! Compile-time quantization and inverse-quantization (`i^(4/3)`) power tables.
+//! Compile-time quantization and dequantization lookup tables for ISO/IEC 14496-3 AAC-LC.
+//!
+//! ISO/IEC 14496-3 dequantization:
+//!   `X_hat = sign(q) * |q|^(4/3) * 2^((sf - 100) / 4)`
+//!
+//! Forward quantization with precomputed `|X|^(3/4)`:
+//!   `q = floor(|X|^(3/4) * 2^(-3 * (sf - 100) / 16) + magic)`
 
 const std = @import("std");
+const huffman = @import("huffman.zig");
 
-/// Table of `i^(4/3)` for quantized spectral magnitudes `0..8191`.
-pub const max_quant_val: usize = 8192;
+pub const max_quant_val: usize = @intCast(huffman.max_quantized_magnitude); // 8191
+pub const quant_magic: f32 = 0.4054;
+pub const sf_offset: i32 = 100;
+pub const sf_count: usize = 256;
 
-pub const iquant_pow43: [max_quant_val]f32 = blk: {
-    @setEvalBranchQuota(max_quant_val * 32);
-    var table: [max_quant_val]f32 = undefined;
-    for (0..max_quant_val) |i| {
+/// `i^(4/3)` for `i in 0..8191`, generated at comptime.
+pub const pow43_table: [max_quant_val + 1]f32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var tbl: [max_quant_val + 1]f32 = undefined;
+    tbl[0] = 0.0;
+    for (1..max_quant_val + 1) |i| {
         const x: f64 = @floatFromInt(i);
-        // i^(4/3) = i * cbrt(i)
-        table[i] = @floatCast(x * std.math.cbrt(x));
+        // x^(4/3) = x * cbrt(x)
+        tbl[i] = @floatCast(x * std.math.cbrt(x));
     }
-    break :blk table;
+    break :blk tbl;
 };
 
-/// Table of `2^(0.25 * (sf - 100))` for MPEG-4 AAC scalefactors `0..255`.
-pub const scalefactor_gain: [256]f32 = blk: {
-    @setEvalBranchQuota(4096);
-    var table: [256]f32 = undefined;
-    for (0..256) |sf| {
-        const exp: f64 = 0.25 * (@as(f64, @floatFromInt(sf)) - 100.0);
-        table[sf] = @floatCast(std.math.exp2(exp));
+/// `2^((sf - 100) / 4)` for `sf in 0..255`.
+pub const gain_table: [sf_count]f32 = blk: {
+    @setEvalBranchQuota(20_000);
+    var tbl: [sf_count]f32 = undefined;
+    for (0..sf_count) |sf| {
+        const exp: f64 = @as(f64, @floatFromInt(@as(i32, @intCast(sf)) - sf_offset)) * 0.25;
+        tbl[sf] = @floatCast(@exp2(exp));
     }
-    break :blk table;
+    break :blk tbl;
 };
 
-test "comptime quantization tables evaluate exact anchor points" {
-    try std.testing.expectEqual(@as(f32, 0.0), iquant_pow43[0]);
-    try std.testing.expectEqual(@as(f32, 1.0), iquant_pow43[1]);
-    try std.testing.expectApproxEqAbs(@as(f32, 16.0), iquant_pow43[8], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), scalefactor_gain[100], 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.0), scalefactor_gain[104], 1e-6);
+/// `2^(-3 * (sf - 100) / 16)` = `gain(sf)^(-3/4)` for `sf in 0..255`.
+pub const inv_gain_pow34_table: [sf_count]f32 = blk: {
+    @setEvalBranchQuota(20_000);
+    var tbl: [sf_count]f32 = undefined;
+    for (0..sf_count) |sf| {
+        const exp: f64 = @as(f64, @floatFromInt(@as(i32, @intCast(sf)) - sf_offset)) * (-3.0 / 16.0);
+        tbl[sf] = @floatCast(@exp2(exp));
+    }
+    break :blk tbl;
+};
+
+/// Fast `x^(3/4)` = `sqrt(x * sqrt(x))` for nonnegative `x`.
+pub inline fn pow34(abs_x: f32) f32 {
+    if (abs_x <= 0.0) return 0.0;
+    const s = @sqrt(abs_x);
+    return @sqrt(abs_x * s);
+}
+
+/// Computes the smallest legal scalefactor `sf in 0..255` such that a coefficient
+/// with `peak_pow34 = |X_max|^(3/4)` quantizes to `<= 8191`.
+pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
+    if (peak_pow34 <= 0.0) return 0;
+    // Need: peak_pow34 * 2^(-3*(sf-100)/16) + quant_magic < 8192.0
+    // => (sf - 100) > (16/3) * log2(peak_pow34 / (8191.5 - quant_magic))
+    const limit: f32 = @as(f32, @floatFromInt(max_quant_val)) + 0.5 - quant_magic;
+    if (peak_pow34 * inv_gain_pow34_table[0] < limit) return 0;
+    const ratio = peak_pow34 / limit;
+    const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(ratio);
+    var sf: i32 = @intFromFloat(@ceil(sf_f));
+    sf = std.math.clamp(sf, 0, 255);
+    // Double-check against actual table multiplication to guard against rounding at the edge.
+    while (sf < 255 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + quant_magic) >= @as(f32, @floatFromInt(max_quant_val + 1))) {
+        sf += 1;
+    }
+    return @intCast(sf);
+}
+
+/// Quantizes a single coefficient given its precomputed `|X|^(3/4)`, original sign, and `sf`.
+pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
+    const scaled = abs_pow34 * inv_gain_pow34_table[sf] + quant_magic;
+    const mag_i: i32 = @intFromFloat(@min(scaled, @as(f32, @floatFromInt(max_quant_val))));
+    return @intCast(if (negative) -mag_i else mag_i);
+}
+
+/// Dequantizes a single quantized integer line at scalefactor `sf`.
+pub inline fn dequantizeLine(q: i16, sf: u8) f32 {
+    if (q == 0) return 0.0;
+    const mag: usize = @intCast(@abs(q));
+    const val = pow43_table[mag] * gain_table[sf];
+    return if (q < 0) -val else val;
+}
+
+test "comptime quantizer LUTs satisfy round-trip and overflow-protection invariants" {
+    try std.testing.expectApproxEqRel(@as(f32, 1.0), gain_table[100], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, 2.0), gain_table[104], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, 1.0), inv_gain_pow34_table[100], 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, 16.0), pow43_table[8], 1e-5);
+    try std.testing.expectApproxEqRel(@as(f32, 8.0), pow34(16.0), 1e-5);
+
+    // Round-trip accuracy check for typical MDCT magnitudes
+    const samples = [_]f32{ 12.5, -250.0, 4096.0, -32768.0, 250000.0 };
+    for (samples) |x| {
+        const p34 = pow34(@abs(x));
+        const sf = minScalefactorForPeakPow34(p34);
+        const q = quantizeLine(p34, x < 0.0, sf);
+        try std.testing.expect(@abs(q) <= max_quant_val);
+        const recon = dequantizeLine(q, sf);
+        try std.testing.expectApproxEqRel(x, recon, 0.01);
+    }
 }

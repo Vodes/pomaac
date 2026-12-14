@@ -18,11 +18,16 @@ pub const mdct = @import("mdct/mdct.zig");
 pub const psy = @import("psy/model.zig");
 pub const tns = @import("tns/tns.zig");
 pub const stereo = @import("stereo/stereo.zig");
-pub const quant = @import("quant/rate_control.zig");
+pub const quant = struct {
+    pub const sections = @import("quant/sections.zig");
+    pub const quantizer = @import("quant/quantizer.zig");
+    pub const rate_control = @import("quant/rate_control.zig");
+};
 pub const bitstream = struct {
     pub const writer = @import("bitstream/writer.zig");
     pub const asc = @import("bitstream/asc.zig");
     pub const adts = @import("bitstream/adts.zig");
+    pub const frame = @import("bitstream/frame.zig");
 };
 
 pub const version_string = config.version_string;
@@ -46,8 +51,15 @@ test {
     _ = simd.dispatch;
     _ = simd.ops;
     _ = fft.pffft;
+    _ = mdct;
+    _ = psy;
+    _ = psy.block_switch;
+    _ = quant.sections;
+    _ = quant.quantizer;
+    _ = quant.rate_control;
     _ = tables;
     _ = bitstream.writer;
     _ = bitstream.asc;
     _ = bitstream.adts;
+    _ = bitstream.frame;
 }

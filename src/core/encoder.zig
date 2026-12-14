@@ -1,6 +1,6 @@
 //! Streaming AAC-LC encoder core with explicit allocator ownership,
-//! pre-allocated working buffers (zero hot-path allocations), and gapless
-//! delay/padding accounting.
+//! pre-allocated working buffers (zero hot-path allocations), and exact
+//! gapless delay/padding accounting.
 
 const std = @import("std");
 const config = @import("config.zig");
@@ -10,13 +10,18 @@ const mdct = @import("mdct/mdct.zig");
 const psy = @import("psy/model.zig");
 const tns = @import("tns/tns.zig");
 const stereo = @import("stereo/stereo.zig");
-const quant = @import("quant/rate_control.zig");
+const rate_control = @import("quant/rate_control.zig");
+const quantizer = @import("quant/quantizer.zig");
+const sections = @import("quant/sections.zig");
+const sfb_tables = @import("tables/sfb.zig");
 const bit_writer = @import("bitstream/writer.zig");
+const frame = @import("bitstream/frame.zig");
 const asc = @import("bitstream/asc.zig");
 const adts = @import("bitstream/adts.zig");
 
 pub const max_channels: usize = 8;
 pub const frame_samples_lc: usize = 1024;
+const pcm_scale: f32 = 32768.0;
 
 pub const InitError = config.ConfigError || error{
     OutOfMemory,
@@ -34,15 +39,34 @@ pub const EncodeError = error{
 /// Pre-allocated per-encoder working buffers so `push*`, `pullPacket`, and `flush`
 /// perform zero heap allocations.
 const Workspace = struct {
-    /// Planar pending input ring/accumulation buffer: `channels * (frame_samples_lc * 4)`.
-    /// Capacity of 4 frames accommodates arbitrary push chunks + priming overlap.
+    /// Planar pending input ring buffer: `channels * (frame_samples_lc * 4)`.
     pcm_queue: []f32,
     queue_cap_per_ch: usize,
     queue_head: usize = 0,
     queue_len: usize = 0,
 
-    /// Reusable spectral scratch per channel (1024 MDCT lines).
-    mdct_scratch: [][frame_samples_lc]f32,
+    /// Previous, current, and lookahead 1024-sample PCM hops per channel (scaled to 16-bit range).
+    prev_hop: [][frame_samples_lc]f32,
+    curr_hop: [][frame_samples_lc]f32,
+    next_hop: [][frame_samples_lc]f32,
+
+    /// Windowed analysis scratch (shared across channels sequentially).
+    windowed_long: [mdct.long_window_len]f32 = @splat(0.0),
+    windowed_short: [frame.max_short_windows][mdct.short_window_len]f32 = @splat(@splat(0.0)),
+
+    /// Per-channel MDCT and MDST spectra.
+    mdct_spec: [][frame_samples_lc]f32,
+    mdst_spec: [][frame_samples_lc]f32,
+
+    /// Per-channel psychoacoustic masking thresholds.
+    thresholds: [][frame.max_grouped_sfb]f32,
+
+    /// Per-channel encoded stream structs and quantization scratch.
+    ch_streams: []frame.ChannelStream,
+    quant_scratch: []quantizer.ChannelQuantScratch,
+
+    /// Per-channel previous window shape (for MDCT left-half continuity).
+    prev_window_shape: []mdct.WindowShape,
 
     /// Reusable scratch buffer for assembling one raw AAC access unit.
     raw_packet_buf: []u8,
@@ -50,13 +74,46 @@ const Workspace = struct {
     fn init(allocator: std.mem.Allocator, cfg: config.ResolvedConfig) !Workspace {
         const ch: usize = cfg.channels;
         const cap_per_ch: usize = frame_samples_lc * 4;
+
         const pcm_queue = try allocator.alloc(f32, ch * cap_per_ch);
         errdefer allocator.free(pcm_queue);
         @memset(pcm_queue, 0.0);
 
-        const mdct_scratch = try allocator.alloc([frame_samples_lc]f32, ch);
-        errdefer allocator.free(mdct_scratch);
-        for (mdct_scratch) |*buf| @memset(buf, 0.0);
+        const prev_hop = try allocator.alloc([frame_samples_lc]f32, ch);
+        errdefer allocator.free(prev_hop);
+        for (prev_hop) |*b| @memset(b, 0.0);
+
+        const curr_hop = try allocator.alloc([frame_samples_lc]f32, ch);
+        errdefer allocator.free(curr_hop);
+        for (curr_hop) |*b| @memset(b, 0.0);
+
+        const next_hop = try allocator.alloc([frame_samples_lc]f32, ch);
+        errdefer allocator.free(next_hop);
+        for (next_hop) |*b| @memset(b, 0.0);
+
+        const mdct_spec = try allocator.alloc([frame_samples_lc]f32, ch);
+        errdefer allocator.free(mdct_spec);
+        for (mdct_spec) |*b| @memset(b, 0.0);
+
+        const mdst_spec = try allocator.alloc([frame_samples_lc]f32, ch);
+        errdefer allocator.free(mdst_spec);
+        for (mdst_spec) |*b| @memset(b, 0.0);
+
+        const thresholds = try allocator.alloc([frame.max_grouped_sfb]f32, ch);
+        errdefer allocator.free(thresholds);
+        for (thresholds) |*b| @memset(b, 1.0);
+
+        const ch_streams = try allocator.alloc(frame.ChannelStream, ch);
+        errdefer allocator.free(ch_streams);
+        for (ch_streams) |*s| s.* = .{};
+
+        const quant_scratch = try allocator.alloc(quantizer.ChannelQuantScratch, ch);
+        errdefer allocator.free(quant_scratch);
+        for (quant_scratch) |*q| q.* = .{};
+
+        const prev_window_shape = try allocator.alloc(mdct.WindowShape, ch);
+        errdefer allocator.free(prev_window_shape);
+        @memset(prev_window_shape, .sine);
 
         const raw_packet_buf = try allocator.alloc(u8, cfg.maxPacketBytes());
         errdefer allocator.free(raw_packet_buf);
@@ -64,21 +121,44 @@ const Workspace = struct {
         return .{
             .pcm_queue = pcm_queue,
             .queue_cap_per_ch = cap_per_ch,
-            .mdct_scratch = mdct_scratch,
+            .prev_hop = prev_hop,
+            .curr_hop = curr_hop,
+            .next_hop = next_hop,
+            .mdct_spec = mdct_spec,
+            .mdst_spec = mdst_spec,
+            .thresholds = thresholds,
+            .ch_streams = ch_streams,
+            .quant_scratch = quant_scratch,
+            .prev_window_shape = prev_window_shape,
             .raw_packet_buf = raw_packet_buf,
         };
     }
 
     fn deinit(self: *Workspace, allocator: std.mem.Allocator) void {
         allocator.free(self.raw_packet_buf);
-        allocator.free(self.mdct_scratch);
+        allocator.free(self.prev_window_shape);
+        allocator.free(self.quant_scratch);
+        allocator.free(self.ch_streams);
+        allocator.free(self.thresholds);
+        allocator.free(self.mdst_spec);
+        allocator.free(self.mdct_spec);
+        allocator.free(self.next_hop);
+        allocator.free(self.curr_hop);
+        allocator.free(self.prev_hop);
         allocator.free(self.pcm_queue);
         self.* = undefined;
     }
 
     fn reset(self: *Workspace) void {
         @memset(self.pcm_queue, 0.0);
-        for (self.mdct_scratch) |*buf| @memset(buf, 0.0);
+        for (self.prev_hop) |*b| @memset(b, 0.0);
+        for (self.curr_hop) |*b| @memset(b, 0.0);
+        for (self.next_hop) |*b| @memset(b, 0.0);
+        for (self.mdct_spec) |*b| @memset(b, 0.0);
+        for (self.mdst_spec) |*b| @memset(b, 0.0);
+        for (self.thresholds) |*b| @memset(b, 1.0);
+        for (self.ch_streams) |*s| s.* = .{};
+        @memset(self.prev_window_shape, .sine);
         self.queue_head = 0;
         self.queue_len = 0;
     }
@@ -107,14 +187,16 @@ pub const Packet = struct {
 pub const Encoder = struct {
     allocator: std.mem.Allocator,
     cfg: config.ResolvedConfig,
+    layout_map: frame.LayoutMap,
     kernels: simd.KernelTable,
     workspace: Workspace,
     frontend: fir.FirFilter,
     filterbank: mdct.Filterbank,
     psy_model: psy.PsyModel,
+    block_switcher: psy.block_switch.BlockSwitcher,
     tns_state: tns.TnsState,
     stereo_decision: stereo.StereoDecision,
-    rate_control: quant.RateController,
+    rate_controller: rate_control.RateController,
 
     total_input_samples: u64 = 0,
     priming_remaining: u32 = 0,
@@ -130,18 +212,27 @@ pub const Encoder = struct {
         var filterbank = try mdct.Filterbank.init();
         errdefer filterbank.deinit();
 
+        const rc = rate_control.RateController.init(cfg);
+        @memset(workspace.prev_window_shape, rc.defaultWindowShape());
+
+        // Decoder IMDCT overlap-add contributes 1024 samples of the 2112-sample delay;
+        // seed the remaining `2112 - 1024 = 1088` priming zero samples before input[0].
+        const pre_mdct_priming: u32 = cfg.encoderDelaySamples() - cfg.frameSizeSamples();
+
         var enc: Encoder = .{
             .allocator = allocator,
             .cfg = cfg,
+            .layout_map = frame.layoutForChannels(cfg.channels),
             .kernels = simd.KernelTable.detect(),
             .workspace = workspace,
             .frontend = fir.FirFilter.init(),
             .filterbank = filterbank,
-            .psy_model = psy.PsyModel.init(cfg.sample_rate, cfg.channels),
+            .psy_model = psy.PsyModel.init(cfg.sample_rate, cfg.channels, rc.policy.effective_per_ch_bps),
+            .block_switcher = psy.block_switch.BlockSwitcher.init(cfg.sample_rate, rc.policy.effective_per_ch_bps),
             .tns_state = tns.TnsState.init(true),
             .stereo_decision = .{},
-            .rate_control = quant.RateController.init(cfg),
-            .priming_remaining = cfg.encoderDelaySamples(),
+            .rate_controller = rc,
+            .priming_remaining = pre_mdct_priming,
         };
         enc.seedPrimingSilence();
         return enc;
@@ -157,9 +248,11 @@ pub const Encoder = struct {
         self.workspace.reset();
         self.frontend.reset();
         self.psy_model.reset();
-        self.rate_control.reset();
+        self.block_switcher.reset();
+        self.rate_controller.reset();
+        @memset(self.workspace.prev_window_shape, self.rate_controller.defaultWindowShape());
         self.total_input_samples = 0;
-        self.priming_remaining = self.cfg.encoderDelaySamples();
+        self.priming_remaining = self.cfg.encoderDelaySamples() - self.cfg.frameSizeSamples();
         self.packets_emitted = 0;
         self.target_total_packets = null;
         self.flushed = false;
@@ -250,7 +343,8 @@ pub const Encoder = struct {
         const frame_sz: usize = self.cfg.frameSizeSamples();
 
         if (!self.flushed) {
-            if (self.workspace.queue_len < frame_sz) {
+            // Keep one lookahead hop in the ring buffer for transient/block-switch lookahead.
+            if (self.workspace.queue_len < frame_sz * 2) {
                 return .need_more_input;
             }
             return .{ .packet = try self.encodeNextFrame(out_buf, frame_sz) };
@@ -285,9 +379,15 @@ pub const Encoder = struct {
     }
 
     fn seedPrimingSilence(self: *Encoder) void {
-        // Seed priming samples into the queue up to available capacity; remaining
-        // priming samples are implicitly accounted in `target_total_packets` on flush.
         const to_seed = @min(@as(usize, self.priming_remaining), self.workspace.availableSpace());
+        const cap = self.workspace.queue_cap_per_ch;
+        for (0..self.cfg.channels) |c| {
+            const buf = self.workspace.channelBuf(c);
+            for (0..to_seed) |f| {
+                const idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
+                buf[idx] = 0.0;
+            }
+        }
         self.workspace.queue_len += to_seed;
         self.priming_remaining -= @intCast(to_seed);
     }
@@ -295,12 +395,35 @@ pub const Encoder = struct {
     fn encodeNextFrame(self: *Encoder, out_buf: []u8, consume_samples: usize) EncodeError!Packet {
         const cap = self.workspace.queue_cap_per_ch;
         const ch: usize = self.cfg.channels;
+        const long_tbl = sfb_tables.longTableForRate(self.cfg.sample_rate);
+        const short_tbl = sfb_tables.shortTableForRate(self.cfg.sample_rate);
+        const policy = self.rate_controller.policy;
+        const default_shape = self.rate_controller.defaultWindowShape();
 
-        // Advance ring buffer & feed MDCT hook (foundational placeholder emits
-        // syntactically valid minimal silent AAC-LC access units until DSP milestones land).
+        // 1. Dequeue `curr_hop` (zero-padded on flush tail) and peek lookahead `next_hop`, scaled by 32768.
+        const lookahead_avail = if (self.workspace.queue_len > consume_samples)
+            @min(frame_samples_lc, self.workspace.queue_len - consume_samples)
+        else
+            0;
+
         for (0..ch) |c| {
             const ring = self.workspace.channelBuf(c);
-            self.filterbank.analyzeFrame(&self.kernels, ring[0..frame_samples_lc], &self.workspace.mdct_scratch[c]);
+            const curr = &self.workspace.curr_hop[c];
+            const next = &self.workspace.next_hop[c];
+
+            for (0..consume_samples) |i| {
+                curr[i] = ring[(self.workspace.queue_head + i) % cap] * pcm_scale;
+            }
+            if (consume_samples < frame_samples_lc) {
+                @memset(curr[consume_samples..frame_samples_lc], 0.0);
+            }
+
+            for (0..lookahead_avail) |i| {
+                next[i] = ring[(self.workspace.queue_head + consume_samples + i) % cap] * pcm_scale;
+            }
+            if (lookahead_avail < frame_samples_lc) {
+                @memset(next[lookahead_avail..frame_samples_lc], 0.0);
+            }
         }
 
         self.workspace.queue_head = (self.workspace.queue_head + consume_samples) % cap;
@@ -309,7 +432,223 @@ pub const Encoder = struct {
             self.seedPrimingSilence();
         }
 
-        const raw_slice = try writeSilentAacRawBlock(self.cfg, self.workspace.raw_packet_buf);
+        // 2. Transient detection and ISO window-sequence decision per channel (CPE-synchronized).
+        var seqs: [max_channels]mdct.WindowSequence = @splat(.only_long);
+        var shapes: [max_channels]mdct.WindowShape = @splat(default_shape);
+        const any_short = self.block_switcher.decideFrame(
+            self.layout_map,
+            self.workspace.next_hop[0..ch],
+            default_shape,
+            seqs[0..ch],
+            shapes[0..ch],
+        );
+
+        // 3. Window & forward MDCT/MDST per channel (long or 8x short).
+        for (0..ch) |c| {
+            if (seqs[c] == .eight_short) {
+                mdct.buildShortAnalysisInputs(
+                    &self.workspace.prev_hop[c],
+                    &self.workspace.curr_hop[c],
+                    self.workspace.prev_window_shape[c],
+                    shapes[c],
+                    &self.workspace.windowed_short,
+                );
+                for (0..frame.max_short_windows) |w| {
+                    const out_m = self.workspace.mdct_spec[c][w * mdct.short_block_len ..][0..mdct.short_block_len];
+                    const out_s = self.workspace.mdst_spec[c][w * mdct.short_block_len ..][0..mdct.short_block_len];
+                    self.filterbank.forwardShort(&self.workspace.windowed_short[w], out_m, out_s);
+                }
+            } else {
+                mdct.buildLongAnalysisInput(
+                    &self.workspace.prev_hop[c],
+                    &self.workspace.curr_hop[c],
+                    self.workspace.prev_window_shape[c],
+                    shapes[c],
+                    seqs[c],
+                    &self.workspace.windowed_long,
+                );
+                self.filterbank.forwardLong(
+                    &self.workspace.windowed_long,
+                    &self.workspace.mdct_spec[c],
+                    &self.workspace.mdst_spec[c],
+                );
+            }
+            self.workspace.prev_window_shape[c] = shapes[c];
+            self.workspace.ch_streams[c].resetSilent(seqs[c], shapes[c]);
+        }
+
+        // 4. Bark-domain psychoacoustic analysis & short-window grouping per element.
+        var total_pe: f32 = 0.0;
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| {
+                    total_pe += self.analyzeSingleChannel(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy);
+                },
+                .lfe => |l| {
+                    total_pe += self.analyzeSingleChannel(l.ch, seqs[l.ch], long_tbl.offsets, short_tbl.offsets, policy);
+                },
+                .cpe => |p| {
+                    if (seqs[p.left] == .eight_short) {
+                        self.psy_model.prepareShortChannel(
+                            p.left,
+                            &self.workspace.mdct_spec[p.left],
+                            &self.workspace.mdst_spec[p.left],
+                            short_tbl.offsets,
+                            policy.short_max_sfb,
+                        );
+                        self.psy_model.prepareShortChannel(
+                            p.right,
+                            &self.workspace.mdct_spec[p.right],
+                            &self.workspace.mdst_spec[p.right],
+                            short_tbl.offsets,
+                            policy.short_max_sfb,
+                        );
+                        var combined_e: [frame.max_short_windows][frame.max_sfb_short]f32 = @splat(@splat(0.0));
+                        for (0..frame.max_short_windows) |w| {
+                            for (0..policy.short_max_sfb) |b| {
+                                combined_e[w][b] = self.psy_model.short_band_energy[p.left][w][b] +
+                                    self.psy_model.short_band_energy[p.right][w][b];
+                            }
+                        }
+                        const grp = psy.block_switch.groupShortWindows(&combined_e, policy.short_max_sfb);
+                        self.workspace.ch_streams[p.left].scale_factor_grouping = grp.mask;
+                        self.workspace.ch_streams[p.right].scale_factor_grouping = grp.mask;
+                        total_pe += self.psy_model.finalizeShortChannel(
+                            p.left,
+                            grp,
+                            short_tbl.offsets,
+                            policy.short_max_sfb,
+                            &self.workspace.thresholds[p.left],
+                        );
+                        total_pe += self.psy_model.finalizeShortChannel(
+                            p.right,
+                            grp,
+                            short_tbl.offsets,
+                            policy.short_max_sfb,
+                            &self.workspace.thresholds[p.right],
+                        );
+                    } else {
+                        total_pe += self.psy_model.analyzeLong(
+                            p.left,
+                            &self.workspace.mdct_spec[p.left],
+                            &self.workspace.mdst_spec[p.left],
+                            long_tbl.offsets,
+                            policy.long_max_sfb,
+                            &self.workspace.thresholds[p.left],
+                        );
+                        total_pe += self.psy_model.analyzeLong(
+                            p.right,
+                            &self.workspace.mdct_spec[p.right],
+                            &self.workspace.mdst_spec[p.right],
+                            long_tbl.offsets,
+                            policy.long_max_sfb,
+                            &self.workspace.thresholds[p.right],
+                        );
+                    }
+                },
+            }
+        }
+
+        // 5. Plan frame bit budget and run joint quantization across all channels.
+        const budget = self.rate_controller.planFrame(total_pe, any_short);
+
+        var ch_ptrs: [max_channels]*frame.ChannelStream = undefined;
+        var q_inputs: [max_channels]quantizer.ChannelQuantInput = undefined;
+        var include_ics: [max_channels]bool = @splat(true);
+        var fixed_overhead: u32 = 3 + 7; // ID_END (3) + worst-case byte alignment (7)
+
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| {
+                    fixed_overhead += 3 + 4; // ID_SCE + tag
+                    include_ics[s.ch] = true;
+                },
+                .lfe => |l| {
+                    fixed_overhead += 3 + 4; // ID_LFE + tag
+                    include_ics[l.ch] = true;
+                },
+                .cpe => |p| {
+                    const cpe_short = seqs[p.left] == .eight_short;
+                    // common_window = 1: ID_CPE(3) + tag(4) + common_window(1) + ics_info + ms_mask(2)
+                    fixed_overhead += 3 + 4 + 1 + frame.countIcsInfoBits(cpe_short) + 2;
+                    include_ics[p.left] = false;
+                    include_ics[p.right] = false;
+                },
+            }
+        }
+
+        for (0..ch) |c| {
+            const is_short = seqs[c] == .eight_short;
+            ch_ptrs[c] = &self.workspace.ch_streams[c];
+            q_inputs[c] = .{
+                .spectrum = &self.workspace.mdct_spec[c],
+                .thresholds = &self.workspace.thresholds[c],
+                .swb_offsets = if (is_short) short_tbl.offsets else long_tbl.offsets,
+                .max_sfb = if (is_short) policy.short_max_sfb else policy.long_max_sfb,
+            };
+        }
+
+        _ = quantizer.quantizeChannelsJoint(
+            ch_ptrs[0..ch],
+            q_inputs[0..ch],
+            self.workspace.quant_scratch[0..ch],
+            include_ics[0..ch],
+            fixed_overhead,
+            budget.threshold_scale,
+            budget.target_bits,
+            budget.max_bits,
+        );
+
+        // Trim trailing all-zero bands per element (common-window CPE must share `max_sfb` & group stride).
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| sections.trimTrailingZeroBands(&self.workspace.ch_streams[s.ch]),
+                .lfe => |l| sections.trimTrailingZeroBands(&self.workspace.ch_streams[l.ch]),
+                .cpe => |p| sections.trimTrailingZeroBandsPair(
+                    &self.workspace.ch_streams[p.left],
+                    &self.workspace.ch_streams[p.right],
+                ),
+            }
+        }
+
+        // 6. Assemble ISO/IEC 14496-3 `raw_data_block`.
+        var bw = bit_writer.BitWriter.init(self.workspace.raw_packet_buf);
+        const no_ms: frame.MidSideInfo = .{};
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| {
+                    const offsets = if (seqs[s.ch] == .eight_short) short_tbl.offsets else long_tbl.offsets;
+                    try frame.writeSce(&bw, s.tag, &self.workspace.ch_streams[s.ch], offsets);
+                },
+                .lfe => |l| {
+                    const offsets = if (seqs[l.ch] == .eight_short) short_tbl.offsets else long_tbl.offsets;
+                    try frame.writeLfe(&bw, l.tag, &self.workspace.ch_streams[l.ch], offsets);
+                },
+                .cpe => |p| {
+                    const offsets = if (seqs[p.left] == .eight_short) short_tbl.offsets else long_tbl.offsets;
+                    try frame.writeCpe(
+                        &bw,
+                        p.tag,
+                        &self.workspace.ch_streams[p.left],
+                        &self.workspace.ch_streams[p.right],
+                        offsets,
+                        offsets,
+                        true,
+                        &no_ms,
+                    );
+                },
+            }
+        }
+        try frame.writeEnd(&bw);
+        const raw_slice = try bw.finish();
+
+        self.rate_controller.recordFrameBits(@intCast(raw_slice.len * 8));
+
+        // 7. Slide overlap buffer (`prev_hop <- curr_hop`) for the next frame.
+        for (0..ch) |c| {
+            @memcpy(&self.workspace.prev_hop[c], &self.workspace.curr_hop[c]);
+        }
+
         const pts = self.packets_emitted * @as(u64, self.cfg.frameSizeSamples());
         self.packets_emitted += 1;
 
@@ -327,69 +666,55 @@ pub const Encoder = struct {
             return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
         }
     }
+
+    fn analyzeSingleChannel(
+        self: *Encoder,
+        c: usize,
+        seq: mdct.WindowSequence,
+        long_offsets: []const u16,
+        short_offsets: []const u16,
+        policy: rate_control.BandwidthPolicy,
+    ) f32 {
+        if (seq == .eight_short) {
+            self.psy_model.prepareShortChannel(
+                c,
+                &self.workspace.mdct_spec[c],
+                &self.workspace.mdst_spec[c],
+                short_offsets,
+                policy.short_max_sfb,
+            );
+            const grp = psy.block_switch.groupShortWindows(
+                &self.psy_model.short_band_energy[c],
+                policy.short_max_sfb,
+            );
+            self.workspace.ch_streams[c].scale_factor_grouping = grp.mask;
+            return self.psy_model.finalizeShortChannel(
+                c,
+                grp,
+                short_offsets,
+                policy.short_max_sfb,
+                &self.workspace.thresholds[c],
+            );
+        } else {
+            return self.psy_model.analyzeLong(
+                c,
+                &self.workspace.mdct_spec[c],
+                &self.workspace.mdst_spec[c],
+                long_offsets,
+                policy.long_max_sfb,
+                &self.workspace.thresholds[c],
+            );
+        }
+    }
 };
 
-/// Writes a minimal, ISO/IEC 14496-3 compliant silent AAC-LC raw_data_block
-/// (`SCE`/`CPE` with `max_sfb = 0` + `ID_END`) for foundational pipeline smoke testing.
-fn writeSilentAacRawBlock(cfg: config.ResolvedConfig, out_buf: []u8) bit_writer.Error![]const u8 {
-    var bw = bit_writer.BitWriter.init(out_buf);
-    var remaining: u8 = cfg.channels;
-    var sce_tag: u4 = 0;
-    var cpe_tag: u4 = 0;
-
-    // Emit paired CPEs then trailing SCE for simple foundational channel layouts.
-    while (remaining >= 2) : (remaining -= 2) {
-        try bw.writeBits(1, 3); // ID_CPE
-        try bw.writeBits(cpe_tag, 4); // element_instance_tag
-        try bw.writeBits(1, 1); // common_window = 1
-        try writeSilentIcsInfo(&bw);
-        try bw.writeBits(0, 2); // ms_mask_present = 0
-        try writeSilentIcsBody(&bw); // left channel
-        try writeSilentIcsBody(&bw); // right channel
-        cpe_tag += 1;
-    }
-
-    if (remaining == 1) {
-        try bw.writeBits(0, 3); // ID_SCE
-        try bw.writeBits(sce_tag, 4); // element_instance_tag
-        try writeSilentIcsBodyWithInfo(&bw);
-        sce_tag += 1;
-    }
-
-    try bw.writeBits(7, 3); // ID_END
-    return bw.finish();
-}
-
-fn writeSilentIcsInfo(bw: *bit_writer.BitWriter) bit_writer.Error!void {
-    try bw.writeBits(0, 1); // ics_reserved_bit = 0
-    try bw.writeBits(0, 2); // window_sequence = ONLY_LONG_SEQUENCE
-    try bw.writeBits(0, 1); // window_shape = 0 (sine)
-    try bw.writeBits(0, 6); // max_sfb = 0
-    try bw.writeBits(0, 1); // predictor_data_present = 0
-}
-
-fn writeSilentIcsBody(bw: *bit_writer.BitWriter) bit_writer.Error!void {
-    try bw.writeBits(0, 8); // global_gain = 0
-    // section_data & scale_factor_data are empty when max_sfb == 0
-    try bw.writeBits(0, 1); // pulse_data_present = 0
-    try bw.writeBits(0, 1); // tns_data_present = 0
-    try bw.writeBits(0, 1); // gain_control_data_present = 0
-    // spectral_data is empty when max_sfb == 0
-}
-
-fn writeSilentIcsBodyWithInfo(bw: *bit_writer.BitWriter) bit_writer.Error!void {
-    try bw.writeBits(0, 8); // global_gain = 0
-    try writeSilentIcsInfo(bw);
-    try bw.writeBits(0, 1); // pulse_data_present = 0
-    try bw.writeBits(0, 1); // tns_data_present = 0
-    try bw.writeBits(0, 1); // gain_control_data_present = 0
-}
-
-test "streaming Encoder performs zero heap allocations on hot path and maintains gapless math" {
+test "streaming Encoder encodes real audio with zero hot-path allocations and exact gapless math" {
     const alloc = std.testing.allocator;
     var enc = try Encoder.init(alloc, .{
         .sample_rate = 48000,
         .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
         .output_format = .adts,
     });
     defer enc.deinit();
@@ -400,23 +725,32 @@ test "streaming Encoder performs zero heap allocations on hot path and maintains
     enc.allocator = failing.allocator();
     defer enc.allocator = saved_alloc;
 
-    var pcm_chunk: [512 * 2]f32 = @splat(0.0);
+    var pcm_chunk: [512 * 2]f32 = undefined;
     var pkt_buf: [2048]u8 = undefined;
     var total_pkts: u64 = 0;
+    var total_bytes: usize = 0;
 
-    // Push 3000 frames in 512-frame chunks (plus final 440-frame chunk).
-    var remaining_frames: usize = 3000;
+    // Push 4096 stereo frames of a dual-tone 440 Hz / 660 Hz sine signal.
+    var sample_idx: usize = 0;
+    var remaining_frames: usize = 4096;
     while (remaining_frames > 0) {
         const chunk: usize = @min(remaining_frames, @as(usize, 512));
+        for (0..chunk) |f| {
+            const t: f32 = @as(f32, @floatFromInt(sample_idx + f)) / 48000.0;
+            pcm_chunk[f * 2] = 0.5 * @sin(2.0 * std.math.pi * 440.0 * t);
+            pcm_chunk[f * 2 + 1] = 0.5 * @sin(2.0 * std.math.pi * 660.0 * t);
+        }
         const accepted = try enc.pushInterleavedF32(pcm_chunk[0 .. chunk * 2]);
+        sample_idx += accepted;
         remaining_frames -= accepted;
 
         while (true) {
             switch (try enc.pullPacket(&pkt_buf)) {
                 .packet => |pkt| {
-                    try std.testing.expect(pkt.bytes.len >= adts.header_size);
+                    try std.testing.expect(pkt.bytes.len > adts.header_size);
                     try std.testing.expectEqual(@as(u8, 0xFF), pkt.bytes[0]);
                     total_pkts += 1;
+                    total_bytes += pkt.bytes.len;
                 },
                 .need_more_input => break,
                 .end_of_stream => unreachable,
@@ -428,8 +762,9 @@ test "streaming Encoder performs zero heap allocations on hot path and maintains
     while (true) {
         switch (try enc.pullPacket(&pkt_buf)) {
             .packet => |pkt| {
-                try std.testing.expect(pkt.bytes.len >= adts.header_size);
+                try std.testing.expect(pkt.bytes.len > adts.header_size);
                 total_pkts += 1;
+                total_bytes += pkt.bytes.len;
             },
             .need_more_input => unreachable,
             .end_of_stream => break,
@@ -437,12 +772,78 @@ test "streaming Encoder performs zero heap allocations on hot path and maintains
     }
 
     const stats = try enc.finishStats();
-    try std.testing.expectEqual(@as(u64, 3000), stats.total_input_samples);
+    try std.testing.expectEqual(@as(u64, 4096), stats.total_input_samples);
     try std.testing.expectEqual(@as(u32, 2112), stats.encoder_delay_samples);
     try std.testing.expectEqual(total_pkts, stats.total_packets);
+    // Non-trivial encoded audio payload (not empty silent packets).
+    try std.testing.expect(total_bytes > 500);
     // Exact ISO/iTunes gapless identity: delay + input + padding == packets * frame_size
     try std.testing.expectEqual(
         stats.total_packets * 1024,
         @as(u64, stats.encoder_delay_samples) + stats.total_input_samples + @as(u64, stats.padding_samples),
     );
+}
+
+test "streaming Encoder handles transient short-block switches with zero hot-path allocations" {
+    const alloc = std.testing.allocator;
+    var enc = try Encoder.init(alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 91,
+        .output_format = .raw,
+    });
+    defer enc.deinit();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const saved_alloc = enc.allocator;
+    enc.allocator = failing.allocator();
+    defer enc.allocator = saved_alloc;
+
+    var pcm_chunk: [512 * 2]f32 = @splat(0.0);
+    var pkt_buf: [2048]u8 = undefined;
+    var saw_short = false;
+
+    for (0..16) |blk| {
+        @memset(&pcm_chunk, 0.0);
+        if (blk == 6) {
+            // Sharp high-frequency transient burst in the middle of the stream.
+            for (0..32) |i| {
+                const s: f32 = if (i % 2 == 0) 0.7 else -0.7;
+                pcm_chunk[(128 + i) * 2] = s;
+                pcm_chunk[(128 + i) * 2 + 1] = s;
+            }
+        }
+        const accepted = try enc.pushInterleavedF32(&pcm_chunk);
+        try std.testing.expectEqual(@as(usize, 512), accepted);
+
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |pkt| {
+                    try std.testing.expect(pkt.bytes.len > 0);
+                    if (enc.workspace.ch_streams[0].isShort()) {
+                        saw_short = true;
+                    }
+                },
+                .need_more_input => break,
+                .end_of_stream => unreachable,
+            }
+        }
+    }
+
+    enc.flush();
+    while (true) {
+        switch (try enc.pullPacket(&pkt_buf)) {
+            .packet => |pkt| {
+                try std.testing.expect(pkt.bytes.len > 0);
+                if (enc.workspace.ch_streams[0].isShort()) {
+                    saw_short = true;
+                }
+            },
+            .need_more_input => unreachable,
+            .end_of_stream => break,
+        }
+    }
+
+    try std.testing.expect(saw_short);
 }
