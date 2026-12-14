@@ -1,36 +1,32 @@
-# Build outputs
-build/
-out/
-cmake-build-*/
+# Zig build & cache artifacts
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+*.obj
+*.pdb
 
-# Local toolchain / caches (uv cache must live here: ~/.cache is read-only in this environment)
-.cache/
-tooling/
-.venv/
-context/
+# Python evaluation harness
+scripts/eval/.venv/
+scripts/eval/__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
 
-# Python-generated files
-__pycache__/
-*.py[oc]
-dist/
-wheels/
-*.egg-info
+# Local scratch / temporary audio captures (never commit copyrighted audio)
+scratch/
+*.wav
+*.flac
+*.m4a
+*.aac
 
-# Reverse-engineering scratch and generated artifacts.
-# Nothing here is source; regenerate with scripts/.
-re/inventory/
-re/ghidra/project/
-re/hyperion/project/
-re/ida/
-oracle/corpus/
-oracle/captures/
-oracle/run/
-
-# Local Wine prefix and Windows runtime scratch
-wineprefix/
-
-# Editor / OS noise
+# OS & editor files
 .DS_Store
+Thumbs.db
+.vscode/.cache/
+.idea/
 *.swp
-compile_commands.json
-Agents.md
+*.swo
+/docs
+/scripts/eval
+AGENTS.md

@@ -1,0 +1,299 @@
+//! C99 ABI implementation backing `include/pomaac.h`.
+//! Every exported function is panic-free and translates Zig errors to `Status`.
+
+const std = @import("std");
+const libpomaac = @import("libpomaac");
+
+const c_allocator = std.heap.c_allocator;
+
+pub const Status = enum(c_int) {
+    ok = 0,
+    need_more_input = 1,
+    end_of_stream = 2,
+    err_invalid_arg = -1,
+    err_unsupported_config = -2,
+    err_buffer_too_small = -3,
+    err_out_of_memory = -4,
+    err_invalid_state = -5,
+    err_internal = -6,
+};
+
+pub const CConfig = extern struct {
+    struct_size: u32,
+    sample_rate: u32,
+    channels: u8,
+    channel_layout: u8,
+    profile: u8,
+    bitrate_mode: u8,
+    bitrate_bps: u32,
+    vbr_quality: u8,
+    encoder_quality: u8,
+    output_format: u8,
+    reserved: u8,
+};
+
+pub const CStreamInfo = extern struct {
+    encoder_delay_samples: u32,
+    frame_size_samples: u32,
+    max_packet_bytes: u32,
+    sample_rate: u32,
+    channels: u8,
+    profile: u8,
+    reserved: [2]u8,
+};
+
+pub const CFinishStats = extern struct {
+    total_input_samples: u64,
+    encoder_delay_samples: u32,
+    padding_samples: u32,
+    total_packets: u64,
+};
+
+pub const CEcoderHandle = opaque {};
+
+fn fromHandle(handle: ?*CEcoderHandle) ?*libpomaac.Encoder {
+    return @ptrCast(@alignCast(handle orelse return null));
+}
+
+fn fromConstHandle(handle: ?*const CEcoderHandle) ?*const libpomaac.Encoder {
+    return @ptrCast(@alignCast(handle orelse return null));
+}
+
+pub export fn pomaac_version_string() [*:0]const u8 {
+    return libpomaac.version_string.ptr;
+}
+
+pub export fn pomaac_status_string(status: Status) [*:0]const u8 {
+    return switch (status) {
+        .ok => "ok",
+        .need_more_input => "need more input",
+        .end_of_stream => "end of stream",
+        .err_invalid_arg => "invalid argument",
+        .err_unsupported_config => "unsupported configuration",
+        .err_buffer_too_small => "buffer too small",
+        .err_out_of_memory => "out of memory",
+        .err_invalid_state => "invalid state",
+        .err_internal => "internal error",
+    };
+}
+
+pub export fn pomaac_config_init_default(cfg: ?*CConfig) Status {
+    const out = cfg orelse return .err_invalid_arg;
+    const def: libpomaac.Config = .{};
+    out.* = .{
+        .struct_size = @sizeOf(CConfig),
+        .sample_rate = def.sample_rate,
+        .channels = def.channels,
+        .channel_layout = @backingInt(def.channel_layout),
+        .profile = @backingInt(def.profile),
+        .bitrate_mode = @backingInt(def.bitrate_mode),
+        .bitrate_bps = def.bitrate_bps,
+        .vbr_quality = def.vbr_quality,
+        .encoder_quality = @backingInt(def.encoder_quality),
+        .output_format = @backingInt(def.output_format),
+        .reserved = 0,
+    };
+    return .ok;
+}
+
+fn parseEnum(comptime E: type, raw: u8) ?E {
+    return std.enums.fromInt(E, raw);
+}
+
+pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEcoderHandle) Status {
+    const c_cfg = cfg_in orelse return .err_invalid_arg;
+    const out_ptr = out orelse return .err_invalid_arg;
+    out_ptr.* = null;
+
+    if (c_cfg.struct_size != @sizeOf(CConfig) or c_cfg.reserved != 0) {
+        return .err_invalid_arg;
+    }
+
+    const profile = parseEnum(libpomaac.Profile, c_cfg.profile) orelse return .err_unsupported_config;
+    const mode = parseEnum(libpomaac.BitrateMode, c_cfg.bitrate_mode) orelse return .err_invalid_arg;
+    const quality = parseEnum(libpomaac.EncoderQuality, c_cfg.encoder_quality) orelse return .err_invalid_arg;
+    const layout = parseEnum(libpomaac.ChannelLayout, c_cfg.channel_layout) orelse return .err_invalid_arg;
+    const format = parseEnum(libpomaac.OutputFormat, c_cfg.output_format) orelse return .err_invalid_arg;
+
+    const zig_cfg: libpomaac.Config = .{
+        .sample_rate = c_cfg.sample_rate,
+        .channels = c_cfg.channels,
+        .channel_layout = layout,
+        .profile = profile,
+        .bitrate_mode = mode,
+        .bitrate_bps = c_cfg.bitrate_bps,
+        .vbr_quality = c_cfg.vbr_quality,
+        .encoder_quality = quality,
+        .output_format = format,
+    };
+
+    const enc = c_allocator.create(libpomaac.Encoder) catch return .err_out_of_memory;
+    enc.* = libpomaac.Encoder.init(c_allocator, zig_cfg) catch |err| {
+        c_allocator.destroy(enc);
+        return switch (err) {
+            error.OutOfMemory => .err_out_of_memory,
+            error.UnsupportedProfile,
+            error.UnsupportedSampleRate,
+            error.UnsupportedChannelCount,
+            error.ChannelLayoutMismatch,
+            error.InvalidBitrate,
+            error.InvalidVbrQuality,
+            => .err_unsupported_config,
+            error.InvalidSize => .err_internal,
+        };
+    };
+
+    out_ptr.* = @ptrCast(enc);
+    return .ok;
+}
+
+pub export fn pomaac_encoder_destroy(handle: ?*CEcoderHandle) void {
+    const enc = fromHandle(handle) orelse return;
+    enc.deinit();
+    c_allocator.destroy(enc);
+}
+
+pub export fn pomaac_encoder_reset(handle: ?*CEcoderHandle) Status {
+    const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    enc.reset();
+    return .ok;
+}
+
+pub export fn pomaac_encoder_get_stream_info(handle: ?*const CEcoderHandle, out: ?*CStreamInfo) Status {
+    const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
+    const dst = out orelse return .err_invalid_arg;
+    const info = enc.streamInfo();
+    dst.* = .{
+        .encoder_delay_samples = info.encoder_delay_samples,
+        .frame_size_samples = info.frame_size_samples,
+        .max_packet_bytes = info.max_packet_bytes,
+        .sample_rate = info.sample_rate,
+        .channels = info.channels,
+        .profile = @backingInt(info.profile),
+        .reserved = .{ 0, 0 },
+    };
+    return .ok;
+}
+
+pub export fn pomaac_encoder_get_asc(handle: ?*const CEcoderHandle, buf: ?[*]u8, io_len: ?*usize) Status {
+    const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
+    const len_ptr = io_len orelse return .err_invalid_arg;
+
+    var tmp: [libpomaac.bitstream.asc.max_asc_bytes]u8 = undefined;
+    const asc_bytes = enc.audioSpecificConfig(&tmp) catch return .err_internal;
+
+    if (buf == null) {
+        len_ptr.* = asc_bytes.len;
+        return .ok;
+    }
+    if (len_ptr.* < asc_bytes.len) {
+        len_ptr.* = asc_bytes.len;
+        return .err_buffer_too_small;
+    }
+    @memcpy(buf.?[0..asc_bytes.len], asc_bytes);
+    len_ptr.* = asc_bytes.len;
+    return .ok;
+}
+
+pub export fn pomaac_encoder_push_f32_interleaved(
+    handle: ?*CEcoderHandle,
+    pcm: ?[*]const f32,
+    frames: usize,
+) Status {
+    const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    if (frames == 0) return .ok;
+    const src = pcm orelse return .err_invalid_arg;
+    const ch: usize = enc.cfg.channels;
+
+    var offset: usize = 0;
+    while (offset < frames) {
+        const remaining = frames - offset;
+        const slice = src[offset * ch .. (offset + remaining) * ch];
+        const accepted = enc.pushInterleavedF32(slice) catch |err| return switch (err) {
+            error.AlreadyFlushed => .err_invalid_state,
+            else => .err_invalid_arg,
+        };
+        if (accepted == 0) return .err_buffer_too_small;
+        offset += accepted;
+    }
+    return .ok;
+}
+
+pub export fn pomaac_encoder_push_f32_planar(
+    handle: ?*CEcoderHandle,
+    planes_in: ?[*]const ?[*]const f32,
+    frames: usize,
+) Status {
+    const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    if (frames == 0) return .ok;
+    const raw_planes = planes_in orelse return .err_invalid_arg;
+    const ch: usize = enc.cfg.channels;
+
+    var plane_slices: [libpomaac.encoder.max_channels][]const f32 = undefined;
+    for (0..ch) |c| {
+        const p = raw_planes[c] orelse return .err_invalid_arg;
+        plane_slices[c] = p[0..frames];
+    }
+
+    const accepted = enc.pushPlanarF32(plane_slices[0..ch], frames) catch |err| return switch (err) {
+        error.AlreadyFlushed => .err_invalid_state,
+        else => .err_invalid_arg,
+    };
+    if (accepted < frames) return .err_buffer_too_small;
+    return .ok;
+}
+
+pub export fn pomaac_encoder_flush(handle: ?*CEcoderHandle) Status {
+    const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    enc.flush();
+    return .ok;
+}
+
+pub export fn pomaac_encoder_pull_packet(
+    handle: ?*CEcoderHandle,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+    out_pts_samples: ?*u64,
+) Status {
+    const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    const dst = out_buf orelse return .err_invalid_arg;
+    const len_ptr = out_len orelse return .err_invalid_arg;
+
+    const result = enc.pullPacket(dst[0..out_cap]) catch |err| return switch (err) {
+        error.BufferTooSmall => .err_buffer_too_small,
+        else => .err_internal,
+    };
+
+    switch (result) {
+        .packet => |pkt| {
+            len_ptr.* = pkt.bytes.len;
+            if (out_pts_samples) |pts_ptr| pts_ptr.* = pkt.pts_samples;
+            return .ok;
+        },
+        .need_more_input => {
+            len_ptr.* = 0;
+            return .need_more_input;
+        },
+        .end_of_stream => {
+            len_ptr.* = 0;
+            return .end_of_stream;
+        },
+    }
+}
+
+pub export fn pomaac_encoder_get_finish_stats(
+    handle: ?*const CEcoderHandle,
+    out: ?*CFinishStats,
+) Status {
+    const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
+    const dst = out orelse return .err_invalid_arg;
+    const stats = enc.finishStats() catch return .err_invalid_state;
+    dst.* = .{
+        .total_input_samples = stats.total_input_samples,
+        .encoder_delay_samples = stats.encoder_delay_samples,
+        .padding_samples = stats.padding_samples,
+        .total_packets = stats.total_packets,
+    };
+    return .ok;
+}

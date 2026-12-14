@@ -1,0 +1,22 @@
+; Explicit PE/COFF export table for slim CoreFoundation.dll (qaac compatibility).
+EXPORTS
+    __CFStringMakeConstantString
+    CFArrayGetTypeID
+    CFBooleanGetTypeID
+    CFBooleanGetValue
+    CFDataCreate
+    CFDataGetBytePtr
+    CFDataGetLength
+    CFDataGetTypeID
+    CFDictionaryGetTypeID
+    CFGetRetainCount
+    CFGetTypeID
+    CFNumberGetTypeID
+    CFRelease
+    CFRetain
+    CFStringCreateWithCString
+    CFStringGetCString
+    CFStringGetLength
+    CFStringGetTypeID
+    kCFBooleanFalse DATA
+    kCFBooleanTrue DATA

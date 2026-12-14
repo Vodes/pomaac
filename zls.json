@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/zigtools/zls/master/schema.json",
+  "enable_build_on_save": true,
+  "build_on_save_args": ["check"],
+  "enable_autofix": false,
+  "enable_snippets": true,
+  "enable_argument_placeholders": false,
+  "warn_style": true,
+  "highlight_global_var_declarations": true,
+  "semantic_tokens": "full",
+  "inlay_hints_show_variable_type_hints": true,
+  "inlay_hints_show_parameter_name": "literals_only"
+}

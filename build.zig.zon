@@ -1,0 +1,56 @@
+.{
+    .name = .pomaac,
+    .version = "0.1.0",
+    .fingerprint = 0x8986a8335e1ce3ea, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .pffft = .{
+            .url = "https://github.com/marton78/pffft/archive/4d219e1fa29609b74b6026aa41b902b91d67db1c.tar.gz",
+            .hash = "N-V-__8AAAn_OwA3fINpm-6Sp6fgw_YKjo6EBAExhQESmE2W",
+        },
+        .dr_libs = .{
+            .url = "https://github.com/mackron/dr_libs/archive/dfbebc36e7a17a0f9511798c1bd77d96f0e74413.tar.gz",
+            .hash = "N-V-__8AAOM1GwBuN-Hmn39XgJrgp7gWL2F7pQKt-UnM-7OJ",
+            .lazy = true,
+        },
+        .flac = .{
+            .url = "https://github.com/xiph/flac/archive/refs/tags/1.5.0.tar.gz",
+            .hash = "N-V-__8AAOSLRQBlGP8iTgRYpJ2vCPXEyIAWRnTfa1C5E2of",
+            .lazy = true,
+        },
+        .r8brain = .{
+            .url = "https://github.com/avaneev/r8brain-free-src/archive/5792291ad66b04e87fd61a3d92606214632c6cfc.tar.gz",
+            .hash = "N-V-__8AAAsfPgF2HcXS0bqAw-WRdymwyBpMNVe4a3EiMDax",
+            .lazy = true,
+        },
+        .lsmash = .{
+            .url = "https://github.com/HomeOfAviSynthPlusEvolution/L-SMASH/archive/ea3a59b7e075673ed3a4caaaeadc7d6d9f1f94e4.tar.gz",
+            .hash = "N-V-__8AAFqSLABlECBqis8NIiojW6f9HTxnC6ySE5BNovrv",
+            .lazy = true,
+        },
+        .obuparse = .{
+            .url = "https://github.com/HomeOfAviSynthPlusEvolution/obuparse/archive/76a68d2c36c8e70d8b248c124677e3b39856e438.tar.gz",
+            .hash = "N-V-__8AAHKfAgCyJk_NmqhcGBxgvXQzZVz_4qMYIedPAKo0",
+            .lazy = true,
+        },
+        .clap = .{
+            .url = "https://github.com/Hejsil/zig-clap/archive/refs/tags/0.13.0.tar.gz",
+            .hash = "clap-0.13.0-oBajB4XpAQDFFwkiIozDJLhwuw9fNbXmKCDt9auWzzWr",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build",
+        "include",
+        "res",
+        "src",
+        "tests",
+        "bench",
+        "third_party",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "README.md",
+    },
+}

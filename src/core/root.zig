@@ -1,0 +1,53 @@
+//! Public root module for `libpomaac` — reusable Zig AAC encoder core.
+
+pub const config = @import("config.zig");
+pub const encoder = @import("encoder.zig");
+pub const simd = struct {
+    pub const dispatch = @import("simd/dispatch.zig");
+    pub const ops = @import("simd/ops.zig");
+};
+pub const fft = struct {
+    pub const pffft = @import("fft/pffft.zig");
+    pub const reference = @import("fft/reference.zig");
+};
+pub const tables = @import("tables/root.zig");
+pub const filter = struct {
+    pub const fir = @import("filter/fir.zig");
+};
+pub const mdct = @import("mdct/mdct.zig");
+pub const psy = @import("psy/model.zig");
+pub const tns = @import("tns/tns.zig");
+pub const stereo = @import("stereo/stereo.zig");
+pub const quant = @import("quant/rate_control.zig");
+pub const bitstream = struct {
+    pub const writer = @import("bitstream/writer.zig");
+    pub const asc = @import("bitstream/asc.zig");
+    pub const adts = @import("bitstream/adts.zig");
+};
+
+pub const version_string = config.version_string;
+pub const Config = config.Config;
+pub const ResolvedConfig = config.ResolvedConfig;
+pub const Profile = config.Profile;
+pub const BitrateMode = config.BitrateMode;
+pub const EncoderQuality = config.EncoderQuality;
+pub const OutputFormat = config.OutputFormat;
+pub const ChannelLayout = config.ChannelLayout;
+pub const StreamInfo = config.StreamInfo;
+pub const FinishStats = config.FinishStats;
+pub const Encoder = encoder.Encoder;
+pub const Packet = encoder.Packet;
+pub const PullResult = encoder.PullResult;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+    _ = config;
+    _ = encoder;
+    _ = simd.dispatch;
+    _ = simd.ops;
+    _ = fft.pffft;
+    _ = tables;
+    _ = bitstream.writer;
+    _ = bitstream.asc;
+    _ = bitstream.adts;
+}

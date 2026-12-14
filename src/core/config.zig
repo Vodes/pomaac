@@ -1,0 +1,266 @@
+//! Public encoder configuration types and validation for `libpomaac`.
+
+const std = @import("std");
+
+pub const version_string: [:0]const u8 = "0.1.0";
+
+/// ISO/IEC 14496-3 Audio Object Types supported or reserved by `libpomaac`.
+pub const Profile = enum(u8) {
+    aac_lc = 2,
+    /// Reserved future HE-AAC v1 (AAC-LC + SBR) extension seam.
+    he_aac_v1 = 5,
+    /// Reserved future HE-AAC v2 (AAC-LC + SBR + PS) extension seam.
+    he_aac_v2 = 29,
+};
+
+pub const BitrateMode = enum(u8) {
+    cbr = 0,
+    abr = 1,
+    cvbr = 2,
+    tvbr = 3,
+};
+
+pub const EncoderQuality = enum(u8) {
+    fast = 0, // Reference q32 tier
+    normal = 1, // Reference q64 tier
+    high = 2, // Reference q96 tier
+
+    pub fn toReferenceTier(self: EncoderQuality) u8 {
+        return switch (self) {
+            .fast => 32,
+            .normal => 64,
+            .high => 96,
+        };
+    }
+};
+
+pub const OutputFormat = enum(u8) {
+    raw = 0,
+    adts = 1,
+};
+
+pub const ChannelLayout = enum(u8) {
+    auto = 0,
+    mono = 1,
+    stereo = 2,
+    ch_3_0 = 3,
+    ch_4_0 = 4,
+    ch_5_0 = 5,
+    ch_5_1 = 6,
+    ch_7_1_b = 7,
+    quad = 8,
+    ch_6_0 = 9,
+    ch_6_1 = 10,
+    ch_7_0 = 11,
+    ch_7_1_rear = 12,
+    octagonal = 13,
+
+    pub fn channelCount(self: ChannelLayout) ?u8 {
+        return switch (self) {
+            .auto => null,
+            .mono => 1,
+            .stereo => 2,
+            .ch_3_0 => 3,
+            .ch_4_0, .quad => 4,
+            .ch_5_0 => 5,
+            .ch_5_1, .ch_6_0 => 6,
+            .ch_6_1, .ch_7_0 => 7,
+            .ch_7_1_b, .ch_7_1_rear, .octagonal => 8,
+        };
+    }
+
+    pub fn defaultForChannels(channels: u8) ?ChannelLayout {
+        return switch (channels) {
+            1 => .mono,
+            2 => .stereo,
+            3 => .ch_3_0,
+            4 => .ch_4_0,
+            5 => .ch_5_0,
+            6 => .ch_5_1,
+            7 => .ch_6_1,
+            8 => .ch_7_1_b,
+            else => null,
+        };
+    }
+
+    /// MPEG-4 AudioSpecificConfig `channelConfiguration` field (0 indicates PCE).
+    pub fn mpegChannelConfig(self: ChannelLayout) u4 {
+        return switch (self) {
+            .mono => 1,
+            .stereo => 2,
+            .ch_3_0 => 3,
+            .ch_4_0 => 4,
+            .ch_5_0 => 5,
+            .ch_5_1 => 6,
+            .ch_7_1_b => 7,
+            .auto, .quad, .ch_6_0, .ch_6_1, .ch_7_0, .ch_7_1_rear, .octagonal => 0,
+        };
+    }
+};
+
+/// Canonical AAC-LC sample rates (matching ISO/IEC 14496-3 & reference encoder domain).
+pub const supported_lc_sample_rates = [_]u32{
+    8000,
+    11025,
+    12000,
+    16000,
+    22050,
+    24000,
+    32000,
+    44100,
+    48000,
+};
+
+pub fn sampleRateIndex(sample_rate: u32) ?u4 {
+    return switch (sample_rate) {
+        96000 => 0,
+        88200 => 1,
+        64000 => 2,
+        48000 => 3,
+        44100 => 4,
+        32000 => 5,
+        24000 => 6,
+        22050 => 7,
+        16000 => 8,
+        12000 => 9,
+        11025 => 10,
+        8000 => 11,
+        7350 => 12,
+        else => null,
+    };
+}
+
+pub fn isSupportedLcSampleRate(sample_rate: u32) bool {
+    for (supported_lc_sample_rates) |rate| {
+        if (rate == sample_rate) return true;
+    }
+    return false;
+}
+
+pub const ConfigError = error{
+    UnsupportedProfile,
+    UnsupportedSampleRate,
+    UnsupportedChannelCount,
+    ChannelLayoutMismatch,
+    InvalidBitrate,
+    InvalidVbrQuality,
+};
+
+pub const Config = struct {
+    sample_rate: u32 = 48000,
+    channels: u8 = 2,
+    channel_layout: ChannelLayout = .auto,
+    profile: Profile = .aac_lc,
+    bitrate_mode: BitrateMode = .tvbr,
+    bitrate_bps: u32 = 128_000,
+    vbr_quality: u8 = 91,
+    encoder_quality: EncoderQuality = .high,
+    output_format: OutputFormat = .raw,
+
+    pub fn validate(self: Config) ConfigError!ResolvedConfig {
+        if (self.profile != .aac_lc) {
+            return error.UnsupportedProfile;
+        }
+        if (!isSupportedLcSampleRate(self.sample_rate)) {
+            return error.UnsupportedSampleRate;
+        }
+        if (self.channels == 0 or self.channels > 8) {
+            return error.UnsupportedChannelCount;
+        }
+
+        const resolved_layout: ChannelLayout = if (self.channel_layout == .auto)
+            ChannelLayout.defaultForChannels(self.channels) orelse return error.UnsupportedChannelCount
+        else blk: {
+            const expected = self.channel_layout.channelCount() orelse return error.ChannelLayoutMismatch;
+            if (expected != self.channels) return error.ChannelLayoutMismatch;
+            break :blk self.channel_layout;
+        };
+
+        if (self.bitrate_mode == .tvbr) {
+            if (self.vbr_quality > 127) return error.InvalidVbrQuality;
+        } else {
+            if (self.bitrate_bps < 8_000 or self.bitrate_bps > 1_536_000) {
+                return error.InvalidBitrate;
+            }
+        }
+
+        return .{
+            .sample_rate = self.sample_rate,
+            .sample_rate_index = sampleRateIndex(self.sample_rate).?,
+            .channels = self.channels,
+            .channel_layout = resolved_layout,
+            .profile = self.profile,
+            .bitrate_mode = self.bitrate_mode,
+            .bitrate_bps = self.bitrate_bps,
+            .vbr_quality = self.vbr_quality,
+            .encoder_quality = self.encoder_quality,
+            .output_format = self.output_format,
+        };
+    }
+};
+
+pub const ResolvedConfig = struct {
+    sample_rate: u32,
+    sample_rate_index: u4,
+    channels: u8,
+    channel_layout: ChannelLayout,
+    profile: Profile,
+    bitrate_mode: BitrateMode,
+    bitrate_bps: u32,
+    vbr_quality: u8,
+    encoder_quality: EncoderQuality,
+    output_format: OutputFormat,
+
+    pub fn frameSizeSamples(self: ResolvedConfig) u32 {
+        return switch (self.profile) {
+            .aac_lc => 1024,
+            .he_aac_v1, .he_aac_v2 => 2048,
+        };
+    }
+
+    /// Standard AAC-LC priming delay (2112 samples per channel, matching Apple/iTunes convention).
+    pub fn encoderDelaySamples(self: ResolvedConfig) u32 {
+        return switch (self.profile) {
+            .aac_lc => 2112,
+            .he_aac_v1, .he_aac_v2 => 4224,
+        };
+    }
+
+    /// Upper bound on encoded AAC access unit size (ISO/IEC 14496-3: 6144 bits/ch + ADTS headroom).
+    pub fn maxPacketBytes(self: ResolvedConfig) u32 {
+        const raw_max: u32 = @as(u32, self.channels) * 768;
+        const adts_overhead: u32 = if (self.output_format == .adts) 7 else 0;
+        return raw_max + adts_overhead + 32;
+    }
+};
+
+pub const StreamInfo = struct {
+    encoder_delay_samples: u32,
+    frame_size_samples: u32,
+    max_packet_bytes: u32,
+    sample_rate: u32,
+    channels: u8,
+    profile: Profile,
+};
+
+pub const FinishStats = struct {
+    total_input_samples: u64,
+    encoder_delay_samples: u32,
+    padding_samples: u32,
+    total_packets: u64,
+};
+
+test "config validates all 9 canonical AAC-LC rates and rejects unsupported profiles" {
+    for (supported_lc_sample_rates) |rate| {
+        const cfg: Config = .{ .sample_rate = rate, .channels = 2 };
+        const resolved = try cfg.validate();
+        try std.testing.expectEqual(rate, resolved.sample_rate);
+        try std.testing.expectEqual(ChannelLayout.stereo, resolved.channel_layout);
+        try std.testing.expectEqual(@as(u32, 2112), resolved.encoderDelaySamples());
+    }
+
+    try std.testing.expectError(error.UnsupportedSampleRate, (Config{ .sample_rate = 96000 }).validate());
+    try std.testing.expectError(error.UnsupportedProfile, (Config{ .profile = .he_aac_v1 }).validate());
+    try std.testing.expectError(error.ChannelLayoutMismatch, (Config{ .channels = 2, .channel_layout = .ch_5_1 }).validate());
+    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = 128 }).validate());
+}
