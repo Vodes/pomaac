@@ -20,6 +20,7 @@ pub const EncodeOptions = struct {
     quality: libpomaac.EncoderQuality = .high,
     target_rate: ?u32 = null,
     format: ContainerFormat = .auto,
+    no_delay: bool = false,
     gapless: bool = true,
     copy_tags: bool = true,
 };
@@ -43,6 +44,7 @@ pub const params = clap.parseParamsComptime(
     \\    --quality <quality>   Encoder effort tier: fast, normal, high (default: high).
     \\    --rate <u32>          Resample to target AAC sample rate (Hz).
     \\    --format <format>     Override container: auto, m4a, adts, raw.
+    \\    --no-delay            Compensate encoder delay for 0-delay sync (e.g. MKV/video muxing; first ~1024 samples ramp in without MDCT pre-roll).
     \\    --no-gapless          Disable gapless delay/padding metadata.
     \\    --no-tags             Do not copy metadata or artwork.
     \\<str>                     Input audio file (.wav, .flac).
@@ -84,6 +86,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
         .quality = res.args.quality orelse .high,
         .target_rate = res.args.rate,
         .format = res.args.format orelse .auto,
+        .no_delay = res.args.@"no-delay" != 0,
         .gapless = res.args.@"no-gapless" == 0,
         .copy_tags = res.args.@"no-tags" == 0,
     };
@@ -139,6 +142,7 @@ test "zig-clap parser handles encode, inspect, help, and version flags" {
         "normal",
         "--rate",
         "44100",
+        "--no-delay",
         "--no-gapless",
     }, null);
     const e = act_enc.encode;
@@ -148,6 +152,7 @@ test "zig-clap parser handles encode, inspect, help, and version flags" {
     try std.testing.expectEqual(@as(u32, 192_000), e.bitrate_bps);
     try std.testing.expectEqual(libpomaac.EncoderQuality.normal, e.quality);
     try std.testing.expectEqual(@as(?u32, 44100), e.target_rate);
+    try std.testing.expect(e.no_delay);
     try std.testing.expect(!e.gapless);
     try std.testing.expect(e.copy_tags);
     try std.testing.expectEqual(ContainerFormat.m4a, inferFormat(e));
