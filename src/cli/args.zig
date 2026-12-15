@@ -17,7 +17,7 @@ pub const EncodeOptions = struct {
     bitrate_mode: libpomaac.BitrateMode = .tvbr,
     bitrate_bps: u32 = 128_000,
     vbr_quality: u8 = 91,
-    quality: libpomaac.EncoderQuality = .high,
+    fast: bool = false,
     target_rate: ?u32 = null,
     format: ContainerFormat = .auto,
     no_delay: bool = false,
@@ -41,7 +41,7 @@ pub const params = clap.parseParamsComptime(
     \\    --cbr <u32>           Constant bitrate in kbps.
     \\    --abr <u32>           Average bitrate in kbps.
     \\    --cvbr <u32>          Constrained VBR in kbps.
-    \\    --quality <quality>   Encoder effort tier: fast, normal, high (default: high).
+    \\    --fast                Faster encoding with slightly reduced quality (default: off / max quality).
     \\    --rate <u32>          Resample to target AAC sample rate (Hz).
     \\    --format <format>     Override container: auto, m4a, adts, raw.
     \\    --no-delay            Compensate encoder delay for 0-delay sync (e.g. MKV/video muxing; first ~1024 samples ramp in without MDCT pre-roll).
@@ -55,7 +55,6 @@ const parsers = .{
     .str = clap.parsers.string,
     .u8 = clap.parsers.int(u8, 10),
     .u32 = clap.parsers.int(u32, 10),
-    .quality = clap.parsers.enumeration(libpomaac.EncoderQuality),
     .format = clap.parsers.enumeration(ContainerFormat),
 };
 
@@ -83,7 +82,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
     var opts: EncodeOptions = .{
         .input_path = input,
         .output_path = output,
-        .quality = res.args.quality orelse .high,
+        .fast = res.args.fast != 0,
         .target_rate = res.args.rate,
         .format = res.args.format orelse .auto,
         .no_delay = res.args.@"no-delay" != 0,
@@ -145,8 +144,7 @@ test "zig-clap parser handles encode, inspect, help, and version flags" {
         "out.m4a",
         "--cbr",
         "192",
-        "--quality",
-        "normal",
+        "--fast",
         "--rate",
         "44100",
         "--no-delay",
@@ -157,7 +155,7 @@ test "zig-clap parser handles encode, inspect, help, and version flags" {
     try std.testing.expectEqualStrings("out.m4a", e.output_path);
     try std.testing.expectEqual(libpomaac.BitrateMode.cbr, e.bitrate_mode);
     try std.testing.expectEqual(@as(u32, 192_000), e.bitrate_bps);
-    try std.testing.expectEqual(libpomaac.EncoderQuality.normal, e.quality);
+    try std.testing.expect(e.fast);
     try std.testing.expectEqual(@as(?u32, 44100), e.target_rate);
     try std.testing.expect(e.no_delay);
     try std.testing.expect(!e.gapless);

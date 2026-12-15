@@ -109,6 +109,7 @@ pub fn prepareChannel(
     input: ChannelQuantInput,
     scratch: *ChannelQuantScratch,
     threshold_scale: f32,
+    fast: bool,
 ) bool {
     const max_sfb: usize = input.max_sfb;
     ch.max_sfb = input.max_sfb;
@@ -186,29 +187,31 @@ pub fn prepareChannel(
                 else
                     @as(i32, min_sf);
 
-                // Quick local refinement (up to 4 steps) against exact quantized noise energy
-                // so the seed matches the masking threshold closely before global rate search.
                 var best_sf: u8 = @intCast(sf_est);
-                var err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, best_sf);
-                var step: usize = 0;
-                while (step < 5) : (step += 1) {
-                    if (err > thr and best_sf > min_sf) {
-                        const cand = best_sf - 1;
-                        const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
-                        best_sf = cand;
-                        err = cand_err;
-                        if (err <= thr) break;
-                    } else if (err < thr * 0.72 and best_sf < 255) {
-                        const cand = best_sf + 1;
-                        const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
-                        if (cand_err <= thr) {
+                if (!fast) {
+                    // Quick local refinement against exact quantized noise energy
+                    // so the seed matches the masking threshold closely before global rate search.
+                    var err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, best_sf);
+                    var step: usize = 0;
+                    while (step < 5) : (step += 1) {
+                        if (err > thr and best_sf > min_sf) {
+                            const cand = best_sf - 1;
+                            const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
                             best_sf = cand;
                             err = cand_err;
+                            if (err <= thr) break;
+                        } else if (err < thr * 0.72 and best_sf < 255) {
+                            const cand = best_sf + 1;
+                            const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
+                            if (cand_err <= thr) {
+                                best_sf = cand;
+                                err = cand_err;
+                            } else {
+                                break;
+                            }
                         } else {
                             break;
                         }
-                    } else {
-                        break;
                     }
                 }
                 scratch.base_sf[idx] = best_sf;
@@ -234,13 +237,19 @@ pub fn prepareChannel(
     // Joint Viterbi scalefactor RD trellis across active bands:
     // balances spectral Huffman bits, differential scalefactor bits, and perceptual
     // distortion so codebook jumps and sawtooth scalefactor deltas are smoothed away.
-    smoothBaseScalefactors(input, scratch, wg, threshold_scale);
+    // Default uses a 5-state 3-codebook trellis; `--fast` uses a lighter 3-state 1-codebook trellis.
+    if (fast) {
+        smoothBaseScalefactors(3, input, scratch, wg, threshold_scale);
+    } else {
+        smoothBaseScalefactors(5, input, scratch, wg, threshold_scale);
+    }
     return true;
 }
 
-/// Evaluates quantized distortion and best single-band spectral Huffman bit cost for a
+/// Evaluates quantized distortion and spectral Huffman bit cost for a
 /// `(group, band)` at scalefactor `sf`, using zero heap allocations.
 fn evalBandRateDistortion(
+    comptime fast_cb: bool,
     spectrum: *const [1024]f32,
     scratch: *const ChannelQuantScratch,
     win_base: usize,
@@ -272,6 +281,10 @@ fn evalBandRateDistortion(
     }
 
     const min_cb = huffman.minCodebookForMaxAbs(max_abs);
+    if (fast_cb) {
+        const bits = huffman.spectralBandBits(min_cb, q_buf[0..count]) orelse 0x1FFF_FFFF;
+        return .{ .dist = dist, .spec_bits = bits };
+    }
     const max_try: u4 = @min(@as(u4, 11), min_cb + 2);
     var best_bits: u32 = 0x1FFF_FFFF;
     var cb: u4 = min_cb;
@@ -284,17 +297,24 @@ fn evalBandRateDistortion(
     return .{ .dist = dist, .spec_bits = best_bits };
 }
 
-/// 5-state Viterbi trellis over per-band scalefactor candidates `base_sf + {-2, -1, 0, +1, +2}`.
+/// Viterbi trellis over per-band scalefactor candidates (`num_states = 5` for default
+/// `{-2,-1,0,+1,+2}`, `num_states = 3` for fast `{-1,0,+1}`).
 /// Jointly minimizes `spectral_bits + scalefactor_delta_bits + perceptual_distortion_cost`.
 fn smoothBaseScalefactors(
+    comptime num_states: usize,
     input: ChannelQuantInput,
     scratch: *ChannelQuantScratch,
     wg: frame.WindowGroups,
     threshold_scale: f32,
 ) void {
     const max_sfb: usize = input.max_sfb;
-    const offsets = [_]i32{ -2, -1, 0, 1, 2 };
-    const num_states = offsets.len;
+    const offsets: [num_states]i32 = switch (num_states) {
+        3 => .{ -1, 0, 1 },
+        5 => .{ -2, -1, 0, 1, 2 },
+        else => @compileError("unsupported trellis state count"),
+    };
+    const center_state: usize = num_states / 2;
+    const fast_cb = num_states == 3;
 
     var active_idx: [max_grouped_sfb]usize = undefined;
     var active_win_base: [max_grouped_sfb]usize = undefined;
@@ -339,6 +359,7 @@ fn smoothBaseScalefactors(
             cand_sf[a][k] = sf_u8;
 
             const rd = evalBandRateDistortion(
+                fast_cb,
                 input.spectrum,
                 scratch,
                 active_win_base[a],
@@ -362,7 +383,7 @@ fn smoothBaseScalefactors(
             for (0..num_states) |k| {
                 const cur_sf: i32 = cand_sf[a][k];
                 var best_cost: f32 = 1e30;
-                var best_p: u8 = 2;
+                var best_p: u8 = @intCast(center_state);
                 for (0..num_states) |p| {
                     const prev_sf: i32 = cand_sf[a - 1][p];
                     const diff = cur_sf - prev_sf;
@@ -383,7 +404,7 @@ fn smoothBaseScalefactors(
         }
     }
 
-    var best_last: usize = 2;
+    var best_last: usize = center_state;
     var best_total: f32 = dp_prev[best_last];
     for (0..num_states) |k| {
         if (dp_prev[k] < best_total) {
@@ -434,6 +455,7 @@ pub fn quantizeChannelAtOffset(
     scratch: *const ChannelQuantScratch,
     delta_sf: i32,
     include_ics_info: bool,
+    fast: bool,
 ) u32 {
     const max_sfb: usize = input.max_sfb;
     ch.max_sfb = input.max_sfb;
@@ -499,29 +521,40 @@ pub fn quantizeChannelAtOffset(
             const end: usize = input.swb_offsets[b + 1];
 
             var any_nonzero = false;
-            var max_abs_q: i32 = 0;
-            var band_dist: f32 = 0.0;
-            for (0..g_len) |w| {
-                const base = (win_base + w) * 128;
-                for (start..end) |k| {
-                    const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
-                    ch.quantized[base + k] = q;
-                    if (q != 0) {
-                        any_nonzero = true;
-                        const aq: i32 = @abs(q);
-                        if (aq > max_abs_q) max_abs_q = aq;
+            if (fast) {
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    for (start..end) |k| {
+                        const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
+                        ch.quantized[base + k] = q;
+                        if (q != 0) any_nonzero = true;
                     }
-                    const d = input.spectrum[base + k] - quant_tables.dequantizeLine(q, sf_u8);
-                    band_dist += d * d;
                 }
-            }
+            } else {
+                var max_abs_q: i32 = 0;
+                var band_dist: f32 = 0.0;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    for (start..end) |k| {
+                        const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
+                        ch.quantized[base + k] = q;
+                        if (q != 0) {
+                            any_nonzero = true;
+                            const aq: i32 = @abs(q);
+                            if (aq > max_abs_q) max_abs_q = aq;
+                        }
+                        const d = input.spectrum[base + k] - quant_tables.dequantizeLine(q, sf_u8);
+                        band_dist += d * d;
+                    }
+                }
 
-            // Marginal-band zeroing: if a band only produces sparse ±1 lines whose
-            // quantized distortion is >= 95% of the band's total energy (< 0.22 dB SNR),
-            // zeroing saves spectral + scalefactor + section bits without creating HF holes.
-            if (any_nonzero and max_abs_q <= 1 and band_dist >= 0.95 * scratch.band_energy[idx]) {
-                zeroBand(&ch.quantized, win_base, g_len, start, end);
-                any_nonzero = false;
+                // Marginal-band zeroing: if a band only produces sparse ±1 lines whose
+                // quantized distortion is >= 95% of the band's total energy (< 0.22 dB SNR),
+                // zeroing saves spectral + scalefactor + section bits without creating HF holes.
+                if (any_nonzero and max_abs_q <= 1 and band_dist >= 0.95 * scratch.band_energy[idx]) {
+                    zeroBand(&ch.quantized, win_base, g_len, start, end);
+                    any_nonzero = false;
+                }
             }
 
             if (any_nonzero) {
@@ -601,8 +634,8 @@ pub fn quantizeChannelAtOffset(
         had_nonzero[idx] = (cb != 0 and cb != 14 and cb != 15);
     }
 
-    // Run exact section + codebook DP.
-    _ = sections.optimizeChannelSections(ch, input.swb_offsets);
+    // Run section + codebook optimizer (full DP or fast greedy).
+    _ = sections.optimizeChannelSections(ch, input.swb_offsets, fast);
 
     // Sync scalefactors ONLY for zero-coefficient bands that DP merged into a non-zero
     // section (setting their sf == prev_sf costs 1 bit and has zero effect on decoded audio).
@@ -644,11 +677,12 @@ const JointEvalCtx = struct {
     scratches: []const ChannelQuantScratch,
     include_ics_info: []const bool,
     fixed_overhead_bits: u32,
+    fast: bool,
 
     fn eval(self: JointEvalCtx, delta: i32) u32 {
         var bits: u32 = self.fixed_overhead_bits;
         for (self.channels, self.inputs, self.scratches, self.include_ics_info) |ch, inp, *sc, inc| {
-            bits += quantizeChannelAtOffset(ch, inp, sc, delta, inc);
+            bits += quantizeChannelAtOffset(ch, inp, sc, delta, inc, self.fast);
         }
         return bits;
     }
@@ -702,6 +736,7 @@ pub fn quantizeChannelsJoint(
     low_bits: ?u32,
     high_bits: ?u32,
     max_bits: u32,
+    fast: bool,
 ) u32 {
     std.debug.assert(channels.len == inputs.len);
     std.debug.assert(channels.len == scratches.len);
@@ -709,7 +744,7 @@ pub fn quantizeChannelsJoint(
 
     var any_active = false;
     for (channels, inputs, scratches) |ch, inp, *sc| {
-        if (prepareChannel(ch, inp, sc, threshold_scale)) {
+        if (prepareChannel(ch, inp, sc, threshold_scale, fast)) {
             any_active = true;
         }
     }
@@ -727,6 +762,7 @@ pub fn quantizeChannelsJoint(
         .scratches = scratches,
         .include_ics_info = include_ics_info,
         .fixed_overhead_bits = fixed_overhead_bits,
+        .fast = fast,
     };
 
     // Evaluate psychoacoustic target at `delta = 0` first.
@@ -886,7 +922,7 @@ fn enforceMaxBitsFallback(
         }
 
         ch.global_gain = first_sf orelse 104;
-        _ = sections.optimizeChannelSections(ch, inp.swb_offsets);
+        _ = sections.optimizeChannelSections(ch, inp.swb_offsets, false);
         syncMergedZeroScalefactors(ch, &ch_had_nonzero[c], wg.count);
 
         const new_bits = frame.countChannelStreamBits(ch, inp.swb_offsets, include_ics_info[c]);
@@ -948,27 +984,32 @@ test "quantizeChannelsJoint hits bitrate budget and reconstructs high-SNR spectr
     }.snr;
 
     // 1. Target band [1200, 1365] bits (~64 kbps mono @ 48 kHz) over 400 dense bins (~3.1 bits/bin)
-    const bits_64 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 1200, 1365, 6144);
+    const bits_64 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 1200, 1365, 6144, false);
     try std.testing.expect(bits_64 <= 1365 and bits_64 >= 900);
     const snr_64 = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_64 > 14.0);
 
     // 2. Target band [2600, 2730] bits (~128 kbps mono @ 48 kHz): strictly higher SNR
-    const bits_128 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 2600, 2730, 6144);
+    const bits_128 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 2600, 2730, 6144, false);
     try std.testing.expect(bits_128 <= 2730 and bits_128 > bits_64);
     const snr_128 = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_128 > snr_64 + 8.0);
     try std.testing.expect(snr_128 > 25.0);
 
     // 3. TVBR mode (`low_bits = null, high_bits = null`) meets 25 dB masking threshold directly
-    const bits_vbr = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, 6144);
+    const bits_vbr = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, 6144, false);
     try std.testing.expect(bits_vbr <= 6144);
     const snr_vbr = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_vbr > 24.5);
 
     // 4. Wide acceptance band enclosing `bits_vbr` accepts `delta = 0` immediately without perturbation
-    const bits_band = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, bits_vbr -| 200, bits_vbr + 200, 6144);
+    const bits_band = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, bits_vbr -| 200, bits_vbr + 200, 6144, false);
     try std.testing.expectEqual(bits_vbr, bits_band);
+
+    // 5. Fast mode also satisfies the target budget and achieves high SNR
+    const bits_fast = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 2600, 2730, 6144, true);
+    try std.testing.expect(bits_fast <= 2730);
+    try std.testing.expect(measureSnr(&spec, &ch, long_tbl.offsets) > 22.0);
 }
 
 test "quantizeChannelAtOffset fixed-point loop maintains |delta| <= 60 when lifted bridge band zeros out" {
@@ -1017,7 +1058,7 @@ test "quantizeChannelAtOffset fixed-point loop maintains |delta| <= 60 when lift
     };
 
     var ch: frame.ChannelStream = .{};
-    const bits = quantizeChannelAtOffset(&ch, inp, &scratch, 0, true);
+    const bits = quantizeChannelAtOffset(&ch, inp, &scratch, 0, true, false);
     try std.testing.expect(bits > 0);
 
     // Bridge band 1 must have zeroed out when lifted, and all surviving active bands must obey |delta| <= 60.
@@ -1068,7 +1109,7 @@ test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy s
         var ch: frame.ChannelStream = .{};
         var chs = [_]*frame.ChannelStream{&ch};
         var scs = [_]ChannelQuantScratch{.{}};
-        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, tight_cap);
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, tight_cap, false);
         try std.testing.expect(bits <= tight_cap);
         var buf: [256]u8 = undefined;
         var bw = bit_writer.BitWriter.init(&buf);
@@ -1081,7 +1122,7 @@ test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy s
         var ch: frame.ChannelStream = .{};
         var chs = [_]*frame.ChannelStream{&ch};
         var scs = [_]ChannelQuantScratch{.{}};
-        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 200, 250, tight_cap);
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 200, 250, tight_cap, false);
         try std.testing.expect(bits <= tight_cap);
         var buf: [256]u8 = undefined;
         var bw = bit_writer.BitWriter.init(&buf);

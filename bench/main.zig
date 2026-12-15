@@ -201,11 +201,25 @@ pub fn main(init: std.process.Init) !void {
         .bitrate_mode = .tvbr,
         .vbr_quality = 91,
     }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 91 (fast)", .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 91,
+        .fast = true,
+    }, 1000);
     try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo CBR 128", .{
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .cbr,
         .bitrate_bps = 128_000,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo CBR 128 (fast)", .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+        .fast = true,
     }, 1000);
 
     try out.flush();

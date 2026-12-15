@@ -521,7 +521,10 @@ pub const Encoder = struct {
                 );
                 for (0..frame.max_short_windows) |w| {
                     const out_m = self.workspace.mdct_spec[c][w * mdct.short_block_len ..][0..mdct.short_block_len];
-                    const out_s = self.workspace.mdst_spec[c][w * mdct.short_block_len ..][0..mdct.short_block_len];
+                    const out_s: ?*[mdct.short_block_len]f32 = if (self.cfg.fast)
+                        null
+                    else
+                        self.workspace.mdst_spec[c][w * mdct.short_block_len ..][0..mdct.short_block_len];
                     self.filterbank.forwardShort(&self.workspace.windowed_short[w], out_m, out_s);
                 }
             } else {
@@ -536,13 +539,13 @@ pub const Encoder = struct {
                 self.filterbank.forwardLong(
                     &self.workspace.windowed_long,
                     &self.workspace.mdct_spec[c],
-                    &self.workspace.mdst_spec[c],
+                    if (self.cfg.fast) null else &self.workspace.mdst_spec[c],
                 );
             }
             if (self.is_lfe[c]) {
                 // ISO/IEC 14496-3 §4.5.2.3.4: LFE carries at most 12 spectral lines (0..11).
                 @memset(self.workspace.mdct_spec[c][12..], 0.0);
-                @memset(self.workspace.mdst_spec[c][12..], 0.0);
+                if (!self.cfg.fast) @memset(self.workspace.mdst_spec[c][12..], 0.0);
             }
             self.workspace.prev_window_shape[c] = shapes[c];
             self.workspace.ch_streams[c].resetSilent(seqs[c], shapes[c]);
@@ -566,25 +569,27 @@ pub const Encoder = struct {
                     total_pe += self.psy_model.analyzeLong(
                         l.ch,
                         &self.workspace.mdct_spec[l.ch],
-                        &self.workspace.mdst_spec[l.ch],
+                        if (self.cfg.fast) null else &self.workspace.mdst_spec[l.ch],
                         long_tbl.offsets,
                         self.lfe_max_sfb,
                         &self.workspace.thresholds[l.ch],
                     );
                 },
                 .cpe => |p| {
+                    const mdst_l: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.left];
+                    const mdst_r: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.right];
                     if (seqs[p.left] == .eight_short) {
                         self.psy_model.prepareShortChannel(
                             p.left,
                             &self.workspace.mdct_spec[p.left],
-                            &self.workspace.mdst_spec[p.left],
+                            mdst_l,
                             short_tbl.offsets,
                             policy.short_max_sfb,
                         );
                         self.psy_model.prepareShortChannel(
                             p.right,
                             &self.workspace.mdct_spec[p.right],
-                            &self.workspace.mdst_spec[p.right],
+                            mdst_r,
                             short_tbl.offsets,
                             policy.short_max_sfb,
                         );
@@ -616,7 +621,7 @@ pub const Encoder = struct {
                         total_pe += self.psy_model.analyzeLong(
                             p.left,
                             &self.workspace.mdct_spec[p.left],
-                            &self.workspace.mdst_spec[p.left],
+                            mdst_l,
                             long_tbl.offsets,
                             policy.long_max_sfb,
                             &self.workspace.thresholds[p.left],
@@ -624,7 +629,7 @@ pub const Encoder = struct {
                         total_pe += self.psy_model.analyzeLong(
                             p.right,
                             &self.workspace.mdct_spec[p.right],
-                            &self.workspace.mdst_spec[p.right],
+                            mdst_r,
                             long_tbl.offsets,
                             policy.long_max_sfb,
                             &self.workspace.thresholds[p.right],
@@ -739,6 +744,7 @@ pub const Encoder = struct {
             budget.low_bits,
             budget.high_bits,
             budget.max_bits,
+            self.cfg.fast,
         );
 
         // Trim trailing all-zero bands per element (common-window CPE must share `max_sfb` & group stride)
@@ -857,11 +863,12 @@ pub const Encoder = struct {
         short_offsets: []const u16,
         policy: rate_control.BandwidthPolicy,
     ) f32 {
+        const mdst: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[c];
         if (seq == .eight_short) {
             self.psy_model.prepareShortChannel(
                 c,
                 &self.workspace.mdct_spec[c],
-                &self.workspace.mdst_spec[c],
+                mdst,
                 short_offsets,
                 policy.short_max_sfb,
             );
@@ -881,7 +888,7 @@ pub const Encoder = struct {
             return self.psy_model.analyzeLong(
                 c,
                 &self.workspace.mdct_spec[c],
-                &self.workspace.mdst_spec[c],
+                mdst,
                 long_offsets,
                 policy.long_max_sfb,
                 &self.workspace.thresholds[c],

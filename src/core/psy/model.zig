@@ -254,7 +254,7 @@ pub const PsyModel = struct {
         self: *PsyModel,
         ch: usize,
         mdct_spec: *const [1024]f32,
-        mdst_spec: *const [1024]f32,
+        mdst_spec: ?*const [1024]f32,
         swb_offsets: []const u16,
         max_sfb: usize,
         out_thresholds: *[frame.max_grouped_sfb]f32,
@@ -275,28 +275,52 @@ pub const PsyModel = struct {
             var sum_log_p: f32 = 0.0;
             const eps: f32 = 1.0;
 
-            for (start..end) |k| {
-                const raw_r = mdct_spec[k];
-                const raw_im = mdst_spec[k];
-                const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
-                const m2 = r * r;
-                const p = m2 + im * im;
-                if (!std.math.isFinite(p)) continue;
-                sum_m += m2;
-                sum_p += p;
-                sum_log_p += @log(p + eps);
+            var sfm: f32 = 1.0;
+            if (mdst_spec) |mdst| {
+                for (start..end) |k| {
+                    const raw_r = mdct_spec[k];
+                    const raw_im = mdst[k];
+                    const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
+                    const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
+                    const m2 = r * r;
+                    const p = m2 + im * im;
+                    if (!std.math.isFinite(p)) continue;
+                    sum_m += m2;
+                    sum_p += p;
+                    sum_log_p += @log(p + eps);
+                }
+                if (!std.math.isFinite(sum_p)) sum_p = 0.0;
+                if (!std.math.isFinite(sum_m)) sum_m = 0.0;
+                const am = (sum_p / width_f) + eps;
+                const gm = @exp(sum_log_p / width_f);
+                const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
+                sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
+            } else {
+                // Single-plane (MDCT-only) fast path: pair adjacent MDCT lines `r[2j]^2 + r[2j+1]^2`
+                // so noise follows the same chi-squared(2) flatness distribution as `MDCT^2 + MDST^2`
+                // without phase-crossing zero-dips inflating tonality, while halving `@log` calls.
+                const pairs_f: f32 = width_f * 0.5;
+                var k: usize = start;
+                while (k + 1 < end) : (k += 2) {
+                    const raw0 = mdct_spec[k];
+                    const raw1 = mdct_spec[k + 1];
+                    const r0: f32 = if (std.math.isFinite(raw0)) raw0 else 0.0;
+                    const r1: f32 = if (std.math.isFinite(raw1)) raw1 else 0.0;
+                    const pair_e = r0 * r0 + r1 * r1;
+                    if (!std.math.isFinite(pair_e)) continue;
+                    sum_m += pair_e;
+                    sum_log_p += @log(pair_e + eps);
+                }
+                if (!std.math.isFinite(sum_m)) sum_m = 0.0;
+                sum_p = 2.0 * sum_m;
+                const am = (sum_m / pairs_f) + eps;
+                const gm = @exp(sum_log_p / pairs_f);
+                const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
+                sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
             }
 
-            if (!std.math.isFinite(sum_p)) sum_p = 0.0;
-            if (!std.math.isFinite(sum_m)) sum_m = 0.0;
             complex_energy[b] = sum_p;
             mdct_energy[b] = sum_m;
-
-            const am = (sum_p / width_f) + eps;
-            const gm = @exp(sum_log_p / width_f);
-            const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
-            const sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
             // Narrow 4-line low-frequency bands have wider main-lobe leakage, so adjust SFM cutoff.
             const sfm_ceil: f32 = if (end - start <= 4) 0.72 else if (end - start <= 8) 0.65 else 0.58;
             var t_est = std.math.clamp(1.0 - (sfm / sfm_ceil), 0.0, 1.0);
@@ -368,7 +392,7 @@ pub const PsyModel = struct {
         self: *PsyModel,
         ch: usize,
         mdct_spec: *const [1024]f32,
-        mdst_spec: *const [1024]f32,
+        mdst_spec: ?*const [1024]f32,
         swb_offsets: []const u16,
         max_sfb: usize,
     ) void {
@@ -383,16 +407,28 @@ pub const PsyModel = struct {
                 const end: usize = swb_offsets[b + 1];
                 var sum_m: f32 = 0.0;
                 var sum_p: f32 = 0.0;
-                for (start..end) |k| {
-                    const raw_r = mdct_spec[base + k];
-                    const raw_im = mdst_spec[base + k];
-                    const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                    const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
-                    const m2 = r * r;
-                    const p = m2 + im * im;
-                    if (!std.math.isFinite(p)) continue;
-                    sum_m += m2;
-                    sum_p += p;
+                if (mdst_spec) |mdst| {
+                    for (start..end) |k| {
+                        const raw_r = mdct_spec[base + k];
+                        const raw_im = mdst[base + k];
+                        const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
+                        const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
+                        const m2 = r * r;
+                        const p = m2 + im * im;
+                        if (!std.math.isFinite(p)) continue;
+                        sum_m += m2;
+                        sum_p += p;
+                    }
+                } else {
+                    for (start..end) |k| {
+                        const raw_r = mdct_spec[base + k];
+                        const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
+                        const m2 = r * r;
+                        const p = 2.0 * m2;
+                        if (!std.math.isFinite(p)) continue;
+                        sum_m += m2;
+                        sum_p += p;
+                    }
                 }
                 self.short_band_energy[ch][w][b] = if (std.math.isFinite(sum_m)) sum_m else 0.0;
                 complex_e[w][b] = if (std.math.isFinite(sum_p)) sum_p else 0.0;

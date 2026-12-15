@@ -271,6 +271,7 @@ const ConverterObject = struct {
     src_asbd: t.AudioStreamBasicDescription,
     dst_asbd: t.AudioStreamBasicDescription,
     cfg: libpomaac.Config,
+    codec_quality: u32 = 64,
     encoder: ?libpomaac.Encoder = null,
     flushed: bool = false,
     trailing_frames: u32 = 0,
@@ -778,7 +779,7 @@ pub export fn AudioConverterNew(
         .bitrate_mode = .abr,
         .bitrate_bps = defaultBitrateForChannels(channels),
         .vbr_quality = 91,
-        .encoder_quality = .normal,
+        .fast = true,
         .output_format = .raw,
     };
     _ = cfg.validate() catch return t.kAudioConverterErr_FormatNotSupported;
@@ -860,12 +861,14 @@ pub export fn AudioConverterSetProperty(
             if (inPropertyDataSize < @sizeOf(u32)) return t.kAudio_ParamError;
             const val = readValue(u32, data);
             if (val > 127) return t.kAudio_ParamError;
-            obj.cfg.encoder_quality = if (val < 48)
-                .fast
+            obj.codec_quality = if (val < 48)
+                32
             else if (val < 80)
-                .normal
+                64
             else
-                .high;
+                96;
+            // q32 (-q 0) and q64 (-q 1) both route to our regular fast path; q96 (-q 2) uses max quality.
+            obj.cfg.fast = obj.codec_quality < 80;
             obj.invalidateEncoder();
             return t.noErr;
         },
@@ -979,12 +982,7 @@ pub export fn AudioConverterGetProperty(
         },
         t.kAudioConverterCodecQuality => {
             if (size_ptr.* < @sizeOf(u32)) return t.kAudio_ParamError;
-            const val: u32 = switch (obj.cfg.encoder_quality) {
-                .fast => 32,
-                .normal => 64,
-                .high => 96,
-            };
-            writeValue(u32, dst, val);
+            writeValue(u32, dst, obj.codec_quality);
             size_ptr.* = @sizeOf(u32);
             return t.noErr;
         },

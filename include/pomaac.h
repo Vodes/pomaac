@@ -51,12 +51,6 @@ typedef enum pomaac_bitrate_mode {
     POMAAC_MODE_TVBR = 3
 } pomaac_bitrate_mode;
 
-typedef enum pomaac_encoder_quality {
-    POMAAC_QUALITY_FAST = 0,   /* Reference q32 tier */
-    POMAAC_QUALITY_NORMAL = 1, /* Reference q64 tier */
-    POMAAC_QUALITY_HIGH = 2    /* Reference q96 tier */
-} pomaac_encoder_quality;
-
 typedef enum pomaac_output_format {
     POMAAC_OUTPUT_RAW = 0,  /* Raw AAC access units (for MP4/M4A muxing) */
     POMAAC_OUTPUT_ADTS = 1  /* 7-byte ADTS header + raw AAC access unit */
@@ -88,7 +82,7 @@ typedef struct pomaac_config {
     uint8_t bitrate_mode;       /* pomaac_bitrate_mode */
     uint32_t bitrate_bps;       /* Target bitrate in bits/sec (CBR/ABR/CVBR) */
     uint8_t vbr_quality;        /* 0..127 for TVBR */
-    uint8_t encoder_quality;    /* pomaac_encoder_quality */
+    uint8_t fast;               /* 0 = max quality (default), 1 = faster encoding */
     uint8_t output_format;      /* pomaac_output_format */
     uint8_t reserved;           /* Must be 0 */
 } pomaac_config;

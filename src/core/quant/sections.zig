@@ -31,12 +31,15 @@ fn sectionHeaderBits(run_len: usize, is_short: bool) u32 {
 
 /// Optimizes spectral Huffman codebooks (`0..11`) across all bands and window
 /// groups of `ch` using exact dynamic programming minimizing `section_bits + spectral_bits`.
+/// When `fast` is true, evaluates only the nearest 3 legal codebooks per band (`min_cb..min_cb+2`)
+/// instead of all 11 while preserving optimal DP section merging.
 ///
 /// Bands already assigned Intensity Stereo (`14` or `15`) in `ch.codebooks` are
 /// preserved verbatim and act as fixed section constraints.
 pub fn optimizeChannelSections(
     ch: *frame.ChannelStream,
     swb_offsets: []const u16,
+    fast: bool,
 ) SectionResult {
     const is_short = ch.isShort();
     const max_sfb: usize = ch.max_sfb;
@@ -63,7 +66,7 @@ pub fn optimizeChannelSections(
         const g_len: usize = g_len_u8;
         const cb_base = g * max_sfb;
 
-        // 1. Precompute exact spectral bit cost per (band, codebook 0..11).
+        // 1. Precompute spectral bit cost per (band, codebook 0..11).
         for (0..max_sfb) |b| {
             const existing_cb = ch.codebooks[cb_base + b];
             if (existing_cb == 14 or existing_cb == 15) {
@@ -88,9 +91,10 @@ pub fn optimizeChannelSections(
             band_cost[b][0] = if (max_abs == 0) 0 else inf_bits;
 
             const min_cb = huffman.minCodebookForMaxAbs(max_abs);
+            const max_cb: u4 = if (fast) @min(@as(u4, 11), min_cb + 2) else 11;
             for (1..12) |cb_idx| {
                 const cb: u4 = @intCast(cb_idx);
-                if (cb < min_cb) {
+                if (cb < min_cb or cb > max_cb) {
                     band_cost[b][cb_idx] = inf_bits;
                     continue;
                 }
@@ -127,21 +131,25 @@ pub fn optimizeChannelSections(
                     start_b -= 1;
                 }
             } else {
-                // Try all spectral codebooks 0..11 extending backwards from `end_b - 1`.
+                // Try all spectral codebooks 0..11 extending backwards from `end_b - 1`,
+                // tracking surviving codebooks in a 12-bit mask to skip dead codebooks immediately.
                 var run_spec: [12]u32 = @splat(0);
+                var active_mask: u12 = 0xFFF;
                 var start_b = end_b - 1;
                 while (true) {
                     if (band_fixed_is[start_b] != 0) break;
                     const hdr = sectionHeaderBits(end_b - start_b, is_short);
                     const base_dp = dp[start_b];
-                    var any_valid = false;
-                    for (0..12) |cb_idx| {
+                    var m = active_mask;
+                    while (m != 0) {
+                        const cb_idx: usize = @ctz(m);
+                        const bit = @as(u12, 1) << @intCast(cb_idx);
+                        m &= ~bit;
                         const b_cost = band_cost[start_b][cb_idx];
-                        if (b_cost >= inf_bits or run_spec[cb_idx] >= inf_bits) {
-                            run_spec[cb_idx] = inf_bits;
+                        if (b_cost >= inf_bits) {
+                            active_mask &= ~bit;
                             continue;
                         }
-                        any_valid = true;
                         run_spec[cb_idx] += b_cost;
                         const cand = base_dp + hdr + run_spec[cb_idx];
                         if (cand < dp[end_b]) {
@@ -150,7 +158,7 @@ pub fn optimizeChannelSections(
                             chosen_cb[end_b] = @intCast(cb_idx);
                         }
                     }
-                    if (!any_valid or start_b == 0) break;
+                    if (active_mask == 0 or start_b == 0) break;
                     start_b -= 1;
                 }
             }
@@ -280,7 +288,7 @@ test "DP section optimizer beats or equals naive per-band codebook selection" {
     const naive_sect = frame.countSectionDataBits(&naive_cbs, 1, 16, false);
     const naive_total = naive_spec + naive_sect;
 
-    const res = optimizeChannelSections(&ch, long_tbl.offsets);
+    const res = optimizeChannelSections(&ch, long_tbl.offsets, false);
     try std.testing.expect(res.totalBits() <= naive_total);
 
     // Exact match against bitstream counter

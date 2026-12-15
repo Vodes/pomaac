@@ -20,12 +20,6 @@ pub const BitrateMode = enum(u8) {
     tvbr = 3,
 };
 
-pub const EncoderQuality = enum(u8) {
-    fast = 0, // Reference q32 tier
-    normal = 1, // Reference q64 tier
-    high = 2, // Reference q96 tier
-};
-
 pub const OutputFormat = enum(u8) {
     raw = 0,
     adts = 1,
@@ -155,7 +149,7 @@ pub const Config = struct {
     bitrate_mode: BitrateMode = .tvbr,
     bitrate_bps: u32 = 128_000,
     vbr_quality: u8 = 91,
-    encoder_quality: EncoderQuality = .high,
+    fast: bool = false,
     output_format: OutputFormat = .raw,
 
     pub fn validate(self: Config) ConfigError!ResolvedConfig {
@@ -198,7 +192,7 @@ pub const Config = struct {
             .bitrate_mode = self.bitrate_mode,
             .bitrate_bps = self.bitrate_bps,
             .vbr_quality = self.vbr_quality,
-            .encoder_quality = self.encoder_quality,
+            .fast = self.fast,
             .output_format = self.output_format,
         };
     }
@@ -213,7 +207,7 @@ pub const ResolvedConfig = struct {
     bitrate_mode: BitrateMode,
     bitrate_bps: u32,
     vbr_quality: u8,
-    encoder_quality: EncoderQuality,
+    fast: bool,
     output_format: OutputFormat,
 
     pub fn frameSizeSamples(self: ResolvedConfig) u32 {

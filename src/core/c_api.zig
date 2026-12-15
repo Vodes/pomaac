@@ -27,7 +27,7 @@ pub const CConfig = extern struct {
     bitrate_mode: u8,
     bitrate_bps: u32,
     vbr_quality: u8,
-    encoder_quality: u8,
+    fast: u8,
     output_format: u8,
     reserved: u8,
 };
@@ -90,7 +90,7 @@ pub export fn pomaac_config_init_default(cfg: ?*CConfig) Status {
         .bitrate_mode = @backingInt(def.bitrate_mode),
         .bitrate_bps = def.bitrate_bps,
         .vbr_quality = def.vbr_quality,
-        .encoder_quality = @backingInt(def.encoder_quality),
+        .fast = @intFromBool(def.fast),
         .output_format = @backingInt(def.output_format),
         .reserved = 0,
     };
@@ -112,7 +112,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHa
 
     const profile = parseEnum(libpomaac.Profile, c_cfg.profile) orelse return .err_unsupported_config;
     const mode = parseEnum(libpomaac.BitrateMode, c_cfg.bitrate_mode) orelse return .err_invalid_arg;
-    const quality = parseEnum(libpomaac.EncoderQuality, c_cfg.encoder_quality) orelse return .err_invalid_arg;
+    if (c_cfg.fast > 1) return .err_invalid_arg;
     const layout = parseEnum(libpomaac.ChannelLayout, c_cfg.channel_layout) orelse return .err_invalid_arg;
     const format = parseEnum(libpomaac.OutputFormat, c_cfg.output_format) orelse return .err_invalid_arg;
 
@@ -124,7 +124,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHa
         .bitrate_mode = mode,
         .bitrate_bps = c_cfg.bitrate_bps,
         .vbr_quality = c_cfg.vbr_quality,
-        .encoder_quality = quality,
+        .fast = c_cfg.fast != 0,
         .output_format = format,
     };
 

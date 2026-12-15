@@ -166,7 +166,7 @@ pub fn runEncode(allocator: std.mem.Allocator, io_ctx: Io, opts: args.EncodeOpti
         .bitrate_mode = opts.bitrate_mode,
         .bitrate_bps = opts.bitrate_bps,
         .vbr_quality = opts.vbr_quality,
-        .encoder_quality = opts.quality,
+        .fast = opts.fast,
         .output_format = if (container == .adts) .adts else .raw,
     };
 

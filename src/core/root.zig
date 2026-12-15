@@ -32,7 +32,6 @@ pub const Config = config.Config;
 pub const ResolvedConfig = config.ResolvedConfig;
 pub const Profile = config.Profile;
 pub const BitrateMode = config.BitrateMode;
-pub const EncoderQuality = config.EncoderQuality;
 pub const OutputFormat = config.OutputFormat;
 pub const ChannelLayout = config.ChannelLayout;
 pub const StreamInfo = config.StreamInfo;
