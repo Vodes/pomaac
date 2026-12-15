@@ -16,35 +16,23 @@ pub const SectionResult = struct {
     }
 };
 
-const long_section_header_bits: [frame.max_sfb_long + 1]u8 = blk: {
-    var tbl: [frame.max_sfb_long + 1]u8 = undefined;
+fn makeSectionHeaderBits(comptime max_sfb: usize, comptime esc_bits: u8, comptime esc_val: usize) [max_sfb + 1]u8 {
+    var tbl: [max_sfb + 1]u8 = undefined;
     tbl[0] = 0;
     for (1..tbl.len) |run_len| {
-        var bits: u8 = 4 + 5;
+        var bits: u8 = 4 + esc_bits;
         var rem = run_len;
-        while (rem >= 31) {
-            bits += 5;
-            rem -= 31;
+        while (rem >= esc_val) {
+            bits += esc_bits;
+            rem -= esc_val;
         }
         tbl[run_len] = bits;
     }
-    break :blk tbl;
-};
+    return tbl;
+}
 
-const short_section_header_bits: [frame.max_sfb_long + 1]u8 = blk: {
-    var tbl: [frame.max_sfb_long + 1]u8 = undefined;
-    tbl[0] = 0;
-    for (1..tbl.len) |run_len| {
-        var bits: u8 = 4 + 3;
-        var rem = run_len;
-        while (rem >= 7) {
-            bits += 3;
-            rem -= 7;
-        }
-        tbl[run_len] = bits;
-    }
-    break :blk tbl;
-};
+const long_section_header_bits = makeSectionHeaderBits(frame.max_sfb_long, 5, 31);
+const short_section_header_bits = makeSectionHeaderBits(frame.max_sfb_short, 3, 7);
 
 /// Computes the section header bit cost for a run of `run_len` bands.
 inline fn sectionHeaderBits(run_len: usize, is_short: bool) u32 {
@@ -77,6 +65,7 @@ pub fn optimizeChannelSections(
     // DP buffers sized for the maximum possible single-group SFB count (51).
     var band_cost: [frame.max_sfb_long][12]u32 = undefined;
     var band_fixed_is: [frame.max_sfb_long]u4 = undefined;
+    var band_is_zero: [frame.max_sfb_long]bool = undefined;
 
     // `dp[b]` = optimal total cost (section + spectral) covering bands `0..b`.
     var dp: [frame.max_sfb_long + 1]u32 = undefined;
@@ -93,6 +82,7 @@ pub fn optimizeChannelSections(
             const existing_cb = ch.codebooks[cb_base + b];
             if (existing_cb == 14 or existing_cb == 15) {
                 band_fixed_is[b] = existing_cb;
+                band_is_zero[b] = false;
                 @memset(&band_cost[b], inf_bits);
                 continue;
             }
@@ -111,16 +101,20 @@ pub fn optimizeChannelSections(
             }
 
             if (max_abs == 0) {
+                band_is_zero[b] = true;
                 band_cost[b][0] = 0;
                 const max_cb: usize = if (fast) 2 else 11;
                 const line_count = (end - start) * g_len;
                 for (1..12) |cb_idx| {
+                    // Merging an all-zero band into a non-zero section also emits a
+                    // 1-bit `sf_delta = 0` codeword in `scalefactor_data`.
                     band_cost[b][cb_idx] = if (cb_idx <= max_cb)
-                        huffman.zeroBandBits(@intCast(cb_idx), line_count)
+                        huffman.zeroBandBits(@intCast(cb_idx), line_count) + 1
                     else
                         inf_bits;
                 }
             } else {
+                band_is_zero[b] = false;
                 band_cost[b][0] = inf_bits;
                 const min_cb = huffman.minCodebookForMaxAbs(max_abs);
                 const max_cb: u4 = if (fast) @min(@as(u4, 11), min_cb + 2) else 11;
@@ -208,7 +202,8 @@ pub fn optimizeChannelSections(
             for (start_b..cur) |b| {
                 ch.codebooks[cb_base + b] = cb;
                 if (cb <= 11) {
-                    total_spectral += band_cost[b][cb];
+                    const sf_merge_bit: u32 = @intFromBool(cb != 0 and band_is_zero[b]);
+                    total_spectral += band_cost[b][cb] - sf_merge_bit;
                 }
             }
             cur = start_b;
@@ -329,4 +324,51 @@ test "DP section optimizer beats or equals naive per-band codebook selection" {
     // Exact match against bitstream counter
     const sect_verify = frame.countSectionDataBits(&ch.codebooks, 1, 16, false);
     try std.testing.expectEqual(sect_verify, res.section_bits);
+}
+
+test "DP section optimizer charges merged zero-band scalefactor bit and matches or beats split/merged layouts" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    // Sweep zero-run lengths between two CB 3 active bands across the merge/split crossover.
+    for (1..10) |zero_run| {
+        const n_sfb: u8 = @intCast(zero_run + 2);
+        var ch: frame.ChannelStream = .{};
+        ch.window_sequence = .only_long;
+        ch.max_sfb = n_sfb;
+        ch.global_gain = 150;
+        @memset(ch.scalefactors[0..n_sfb], 150);
+
+        // First and last bands have magnitude 2 (unsigned 4-tuple CB 3 optimal).
+        for (long_tbl.offsets[0]..long_tbl.offsets[1]) |k| ch.quantized[k] = 2;
+        for (long_tbl.offsets[n_sfb - 1]..long_tbl.offsets[n_sfb]) |k| ch.quantized[k] = 2;
+
+        // Baseline A: split with CB 0 over the zero run.
+        var split_ch = ch;
+        split_ch.codebooks[0] = 3;
+        for (1..n_sfb - 1) |b| split_ch.codebooks[b] = 0;
+        split_ch.codebooks[n_sfb - 1] = 3;
+        const split_bits = frame.countChannelStreamBits(&split_ch, long_tbl.offsets, true);
+
+        // Baseline B: single merged CB 3 section covering the zero run (incurs +1 sf bit per zero band).
+        var merged_ch = ch;
+        for (0..n_sfb) |b| merged_ch.codebooks[b] = 3;
+        const merged_bits = frame.countChannelStreamBits(&merged_ch, long_tbl.offsets, true);
+
+        // Full DP must achieve <= min(split_bits, merged_bits) on total bitstream bits.
+        var dp_ch = ch;
+        const dp_res = optimizeChannelSections(&dp_ch, long_tbl.offsets, false);
+        const dp_bits = frame.countChannelStreamBits(&dp_ch, long_tbl.offsets, true);
+        try std.testing.expectEqual(
+            dp_bits,
+            frame.countChannelStreamBitsWithSections(&dp_ch, true, dp_res.section_bits, dp_res.spectral_bits),
+        );
+        try std.testing.expect(dp_bits <= @min(split_bits, merged_bits));
+
+        // Full 11-CB DP must never exceed fast 3-CB DP on total bitstream bits.
+        var fast_ch = ch;
+        _ = optimizeChannelSections(&fast_ch, long_tbl.offsets, true);
+        const fast_bits = frame.countChannelStreamBits(&fast_ch, long_tbl.offsets, true);
+        try std.testing.expect(dp_bits <= fast_bits);
+    }
 }

@@ -295,7 +295,6 @@ pub const PsyModel = struct {
         const n_sfb = @min(max_sfb, self.num_long_sfb);
         var complex_energy: [max_sfb_long]f32 = @splat(0.0);
         var mdct_energy: [max_sfb_long]f32 = @splat(0.0);
-        var tonality: [max_sfb_long]f32 = @splat(0.0);
 
         // 1. Compute per-SFB complex power, MDCT power, and spectral-flatness tonality using SIMD.
         var tonal_energy: [max_sfb_long]f32 = @splat(0.0);
@@ -306,6 +305,7 @@ pub const PsyModel = struct {
         for (0..n_sfb) |b| {
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
+            std.debug.assert((end - start) % 4 == 0);
             const width_f: f32 = @floatFromInt(end - start);
 
             var sum_p: f32 = 0.0;
@@ -321,7 +321,7 @@ pub const PsyModel = struct {
                 while (k + 8 <= end) : (k += 8) {
                     const r = simd.sanitizeFiniteVector(8, mdct_spec[k..][0..8].*);
                     const im = simd.sanitizeFiniteVector(8, mdst[k..][0..8].*);
-                    const m2 = r * r;
+                    const m2 = simd.sanitizeFiniteVector(8, r * r);
                     const p = simd.sanitizeFiniteVector(8, @mulAdd(simd.F32x8, im, im, m2));
                     acc_m8 += m2;
                     acc_p8 += p;
@@ -334,31 +334,15 @@ pub const PsyModel = struct {
                 if (k + 4 <= end) {
                     const r = simd.sanitizeFiniteVector(4, mdct_spec[k..][0..4].*);
                     const im = simd.sanitizeFiniteVector(4, mdst[k..][0..4].*);
-                    const m2 = r * r;
+                    const m2 = simd.sanitizeFiniteVector(4, r * r);
                     const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
                     sum_m += @reduce(.Add, m2);
                     sum_p += @reduce(.Add, p);
                     sum_log_p += @reduce(.Add, simd.fastLnVector(4, p + eps4));
-                    k += 4;
-                }
-                while (k < end) : (k += 1) {
-                    const raw_r = mdct_spec[k];
-                    const raw_im = mdst[k];
-                    const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                    const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
-                    const m2 = r * r;
-                    const p = m2 + im * im;
-                    if (!std.math.isFinite(p)) continue;
-                    sum_m += m2;
-                    sum_p += p;
-                    sum_log_p += @log(p + eps);
                 }
                 if (!std.math.isFinite(sum_p)) sum_p = 0.0;
                 if (!std.math.isFinite(sum_m)) sum_m = 0.0;
-                const am = (sum_p / width_f) + eps;
-                const gm = @exp(sum_log_p / width_f);
-                const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
-                sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
+                sfm = computeBandSfm(sum_p, sum_log_p, width_f, eps);
             } else {
                 // Single-plane (MDCT-only) fast path: pair adjacent MDCT lines `r[2j]^2 + r[2j+1]^2`
                 // so noise follows the same chi-squared(2) flatness distribution as `MDCT^2 + MDST^2`
@@ -386,24 +370,11 @@ pub const PsyModel = struct {
                     sum_m += pair_e[0] + pair_e[1];
                     const l2 = simd.fastLnVector(2, pair_e + @as(@Vector(2, f32), @splat(eps)));
                     sum_log_p += l2[0] + l2[1];
-                    k += 4;
-                }
-                while (k + 1 < end) : (k += 2) {
-                    const raw0 = mdct_spec[k];
-                    const raw1 = mdct_spec[k + 1];
-                    const r0: f32 = if (std.math.isFinite(raw0)) raw0 else 0.0;
-                    const r1: f32 = if (std.math.isFinite(raw1)) raw1 else 0.0;
-                    const pair_e = r0 * r0 + r1 * r1;
-                    if (!std.math.isFinite(pair_e)) continue;
-                    sum_m += pair_e;
-                    sum_log_p += @log(pair_e + eps);
                 }
                 if (!std.math.isFinite(sum_m)) sum_m = 0.0;
                 sum_p = 2.0 * sum_m;
-                const am = (sum_m / pairs_f) + eps;
-                const gm = @exp(sum_log_p / pairs_f);
-                const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
-                sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
+                if (!std.math.isFinite(sum_p)) sum_p = 0.0;
+                sfm = computeBandSfm(sum_m, sum_log_p, pairs_f, eps);
             }
 
             complex_energy[b] = sum_p;
@@ -418,7 +389,6 @@ pub const PsyModel = struct {
                     t_est = @min(1.0, t_est + 0.15);
                 }
             }
-            tonality[b] = t_est;
             tonal_energy[b] = sum_p * t_est;
         }
 
@@ -505,6 +475,7 @@ pub const PsyModel = struct {
             for (0..n_sfb) |b| {
                 const start: usize = swb_offsets[b];
                 const end: usize = swb_offsets[b + 1];
+                std.debug.assert((end - start) % 4 == 0);
                 var sum_m: f32 = 0.0;
                 var sum_p: f32 = 0.0;
                 if (mdst_spec) |mdst| {
@@ -514,37 +485,21 @@ pub const PsyModel = struct {
                     while (k + 4 <= end) : (k += 4) {
                         const r = simd.sanitizeFiniteVector(4, mdct_spec[base + k ..][0..4].*);
                         const im = simd.sanitizeFiniteVector(4, mdst[base + k ..][0..4].*);
-                        const m2 = r * r;
+                        const m2 = simd.sanitizeFiniteVector(4, r * r);
                         const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
                         acc_m4 += m2;
                         acc_p4 += p;
                     }
                     sum_m = @reduce(.Add, acc_m4);
                     sum_p = @reduce(.Add, acc_p4);
-                    while (k < end) : (k += 1) {
-                        const raw_r = mdct_spec[base + k];
-                        const raw_im = mdst[base + k];
-                        const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                        const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
-                        const m2 = r * r;
-                        const p = m2 + im * im;
-                        if (!std.math.isFinite(p)) continue;
-                        sum_m += m2;
-                        sum_p += p;
-                    }
                 } else {
                     var acc_m4: simd.F32x4 = @splat(0.0);
                     var k: usize = start;
                     while (k + 4 <= end) : (k += 4) {
                         const r = simd.sanitizeFiniteVector(4, mdct_spec[base + k ..][0..4].*);
-                        acc_m4 = @mulAdd(simd.F32x4, r, r, acc_m4);
+                        acc_m4 += simd.sanitizeFiniteVector(4, r * r);
                     }
                     sum_m = @reduce(.Add, acc_m4);
-                    while (k < end) : (k += 1) {
-                        const raw_r = mdct_spec[base + k];
-                        const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                        sum_m += r * r;
-                    }
                     sum_p = 2.0 * sum_m;
                 }
                 self.short_band_energy[ch][w][b] = if (std.math.isFinite(sum_m)) sum_m else 0.0;
@@ -621,6 +576,13 @@ pub const PsyModel = struct {
         return pe;
     }
 };
+
+inline fn computeBandSfm(sum_energy: f32, sum_log: f32, count: f32, eps: f32) f32 {
+    const am = (sum_energy / count) + eps;
+    const gm = @exp(sum_log / count);
+    const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
+    return std.math.clamp(raw_sfm, 0.0, 1.0);
+}
 
 test "PsyModel ATH rises at low/high extremes and Bark spreading protects tonal peaks without crushing highs" {
     const ath_mid = athFloorDbSpl(2000.0, 48000, 128000);

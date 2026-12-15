@@ -401,3 +401,24 @@ test "pomaac_encoder_push_* guards overflow, flushed state, and fails atomically
     try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_planar(handle, &planes, 512));
     try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_planar(handle, null, 0));
 }
+
+test "pomaac_encoder_create validates fast boolean field (0/1 accepted, >=2 rejected)" {
+    var cfg: CConfig = undefined;
+    try std.testing.expectEqual(Status.ok, pomaac_config_init_default(&cfg));
+    try std.testing.expectEqual(@as(u8, 0), cfg.fast);
+
+    // fast = 1 must succeed and propagate to encoder config.
+    cfg.fast = 1;
+    var handle: ?*CEncoderHandle = null;
+    try std.testing.expectEqual(Status.ok, pomaac_encoder_create(&cfg, &handle));
+    defer pomaac_encoder_destroy(handle);
+    try std.testing.expect(fromHandle(handle).?.cfg.fast);
+
+    // Non-boolean values (>= 2) must fail with err_invalid_arg.
+    for ([_]u8{ 2, 3, 255 }) |bad_fast| {
+        cfg.fast = bad_fast;
+        var bad_handle: ?*CEncoderHandle = null;
+        try std.testing.expectEqual(Status.err_invalid_arg, pomaac_encoder_create(&cfg, &bad_handle));
+        try std.testing.expect(bad_handle == null);
+    }
+}

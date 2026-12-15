@@ -15,6 +15,9 @@ fn offsetsFromWidths(comptime widths: []const u16, comptime expected_total: u16)
     var acc: u16 = 0;
     out[0] = 0;
     for (widths, 0..) |w, i| {
+        if (w == 0 or (w % 4) != 0) {
+            @compileError("ISO/IEC 14496-3 AAC-LC SFB widths must be non-zero multiples of 4");
+        }
         acc += w;
         out[i + 1] = acc;
     }

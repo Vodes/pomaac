@@ -385,18 +385,8 @@ pub fn countChannelStreamBits(
     const wg = ch.windowGroups();
     const bands: usize = ch.max_sfb;
 
-    var bits: u32 = 8; // global_gain
-    if (include_ics_info) {
-        bits += countIcsInfoBits(is_short);
-    }
-
-    bits += countSectionDataBits(&ch.codebooks, wg.count, bands, is_short);
-    bits += countScalefactorDataBits(ch, wg.count);
-
-    bits += 1; // pulse_data_present = 0
-    bits += countTnsBits(&ch.tns, is_short);
-    bits += 1; // gain_control_data_present = 0
-
+    const section_bits = countSectionDataBits(&ch.codebooks, wg.count, bands, is_short);
+    var spectral_bits: u32 = 0;
     var win_base: usize = 0;
     for (wg.slice(), 0..) |g_len, g| {
         for (0..bands) |b| {
@@ -406,13 +396,13 @@ pub fn countChannelStreamBits(
             const end: usize = swb_offsets[b + 1];
             for (0..g_len) |w| {
                 const offset = (win_base + w) * 128;
-                bits += huffman.spectralBandBits(cb, ch.quantized[offset + start .. offset + end]).?;
+                spectral_bits += huffman.spectralBandBits(cb, ch.quantized[offset + start .. offset + end]).?;
             }
         }
         win_base += g_len;
     }
 
-    return bits;
+    return countChannelStreamBitsWithSections(ch, include_ics_info, section_bits, spectral_bits);
 }
 
 pub fn writeChannelStream(

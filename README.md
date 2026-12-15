@@ -31,7 +31,8 @@ zig build fmt-check
 ```powershell
 zig-out/bin/pomaac --version
 zig-out/bin/pomaac --inspect input.flac
-zig-out/bin/pomaac input.wav -o output.m4a --vbr 91 --quality high
+zig-out/bin/pomaac input.wav -o output.m4a --vbr 91
+zig-out/bin/pomaac input.wav -o output_fast.m4a --vbr 91 --fast
 zig-out/bin/pomaac input.flac -o output.aac --cbr 192 --format adts
 ```
 

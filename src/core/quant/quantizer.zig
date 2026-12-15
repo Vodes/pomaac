@@ -28,10 +28,6 @@ pub const ChannelQuantScratch = struct {
     band_lines: [max_grouped_sfb]u16 = @splat(0),
 };
 
-inline fn finiteOrZero(x: f32) f32 {
-    return if (std.math.isFinite(x)) x else 0.0;
-}
-
 fn zeroBand(quantized: *[1024]i16, win_base: usize, g_len: usize, start: usize, end: usize) void {
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
@@ -85,11 +81,13 @@ inline fn dequantDistortionVec(
         @as(F, @splat(-gain)),
         @as(F, @splat(gain)),
     );
-    const d = @mulAdd(F, -p43, signed_gain, spec);
+    const clean_spec = simd.sanitizeFiniteVector(N, spec);
+    const d = @mulAdd(F, -p43, signed_gain, clean_spec);
     return d * d;
 }
 
-fn requantizeBand(
+/// Quantizes every spectral line in one `(group, band)` span and returns `max(|q|)`.
+fn quantizeBand(
     quantized: *[1024]i16,
     scratch: *const ChannelQuantScratch,
     win_base: usize,
@@ -97,11 +95,11 @@ fn requantizeBand(
     start: usize,
     end: usize,
     sf: u8,
-) bool {
+) i16 {
+    std.debug.assert((end - start) % 4 == 0);
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
     var max_mag8: @Vector(8, i16) = @splat(0);
     var max_mag4: @Vector(4, i16) = @splat(0);
-    var any_nz = false;
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
         var k: usize = start;
@@ -110,18 +108,13 @@ fn requantizeBand(
             quantized[base + k ..][0..8].* = res.q;
             max_mag8 = @max(max_mag8, res.mag);
         }
-        while (k + 4 <= end) : (k += 4) {
+        if (k + 4 <= end) {
             const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
             quantized[base + k ..][0..4].* = res.q;
             max_mag4 = @max(max_mag4, res.mag);
         }
-        while (k < end) : (k += 1) {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
-            quantized[base + k] = q;
-            if (q != 0) any_nz = true;
-        }
     }
-    return any_nz or (@reduce(.Max, max_mag8) != 0) or (@reduce(.Max, max_mag4) != 0);
+    return @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
 }
 
 /// Enforces `|sfs[i] - sfs[i-1]| <= 60` by strictly lifting overly-low neighbors
@@ -192,6 +185,7 @@ pub fn prepareChannel(
             const start: usize = input.swb_offsets[b];
             const end: usize = input.swb_offsets[b + 1];
             const width: usize = end - start;
+            std.debug.assert(width % 4 == 0);
             scratch.band_lines[idx] = @intCast(width * g_len);
 
             var energy_v8: simd.F32x8 = @splat(0.0);
@@ -200,9 +194,6 @@ pub fn prepareChannel(
             var energy_v4: simd.F32x4 = @splat(0.0);
             var sqrt_v4: simd.F32x4 = @splat(0.0);
             var peak_v4: simd.F32x4 = @splat(0.0);
-            var energy: f32 = 0.0;
-            var sum_sqrt: f32 = 0.0;
-            var peak_pow34: f32 = 0.0;
             const zero8: simd.F32x8 = @splat(0.0);
             const zero4: simd.F32x4 = @splat(0.0);
 
@@ -225,7 +216,7 @@ pub fn prepareChannel(
                     sqrt_v8 += s;
                     peak_v8 = @max(peak_v8, p34);
                 }
-                while (k + 4 <= end) : (k += 4) {
+                if (k + 4 <= end) {
                     const vx = simd.sanitizeFiniteVector(4, input.spectrum[base + k ..][0..4].*);
                     const ax = @abs(vx);
                     const s = @sqrt(ax);
@@ -241,21 +232,10 @@ pub fn prepareChannel(
                     sqrt_v4 += s;
                     peak_v4 = @max(peak_v4, p34);
                 }
-                while (k < end) : (k += 1) {
-                    const x = finiteOrZero(input.spectrum[base + k]);
-                    const ax = @abs(x);
-                    const s = @sqrt(ax);
-                    const p34 = s * @sqrt(s);
-                    scratch.neg_mask[base + k] = if (x < 0.0) -1 else 0;
-                    scratch.abs_pow34[base + k] = p34;
-                    energy += x * x;
-                    sum_sqrt += s;
-                    peak_pow34 = @max(peak_pow34, p34);
-                }
             }
-            energy += @reduce(.Add, energy_v8) + @reduce(.Add, energy_v4);
-            sum_sqrt += @reduce(.Add, sqrt_v8) + @reduce(.Add, sqrt_v4);
-            peak_pow34 = @max(peak_pow34, @max(@reduce(.Max, peak_v8), @reduce(.Max, peak_v4)));
+            var energy: f32 = @reduce(.Add, energy_v8) + @reduce(.Add, energy_v4);
+            var sum_sqrt: f32 = @reduce(.Add, sqrt_v8) + @reduce(.Add, sqrt_v4);
+            const peak_pow34: f32 = @max(@reduce(.Max, peak_v8), @reduce(.Max, peak_v4));
 
             if (!std.math.isFinite(energy)) energy = std.math.floatMax(f32);
             if (!std.math.isFinite(sum_sqrt)) sum_sqrt = std.math.floatMax(f32);
@@ -357,16 +337,15 @@ fn evalBandRateDistortion(
     end: usize,
     sf: u8,
 ) struct { dist: f32, spec_bits: u32 } {
+    std.debug.assert((end - start) % 4 == 0);
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
     const gain = quant_tables.gain_table[sf];
     var q_buf: [256]i16 = undefined;
     var count: usize = 0;
     var dist_v8: simd.F32x8 = @splat(0.0);
     var dist_v4: simd.F32x4 = @splat(0.0);
-    var dist: f32 = 0.0;
     var max_mag8: @Vector(8, i16) = @splat(0);
     var max_mag4: @Vector(4, i16) = @splat(0);
-    var max_abs: u32 = 0;
 
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
@@ -379,7 +358,7 @@ fn evalBandRateDistortion(
             max_mag8 = @max(max_mag8, res.mag);
             dist_v8 += dequantDistortionVec(8, spectrum[base + k ..][0..8].*, res.mag, neg, gain);
         }
-        while (k + 4 <= end) : (k += 4) {
+        if (k + 4 <= end) {
             const neg: @Vector(4, i16) = scratch.neg_mask[base + k ..][0..4].*;
             const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, neg, inv_gain);
             q_buf[count..][0..4].* = res.q;
@@ -387,20 +366,10 @@ fn evalBandRateDistortion(
             max_mag4 = @max(max_mag4, res.mag);
             dist_v4 += dequantDistortionVec(4, spectrum[base + k ..][0..4].*, res.mag, neg, gain);
         }
-        while (k < end) : (k += 1) {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
-            q_buf[count] = q;
-            count += 1;
-            const aq: u32 = @abs(q);
-            if (aq > max_abs) max_abs = aq;
-            const d = spectrum[base + k] - quant_tables.dequantizeLineWithGain(q, gain);
-            dist += d * d;
-        }
     }
 
-    const vec_max: u32 = @intCast(@max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4)));
-    if (vec_max > max_abs) max_abs = vec_max;
-    dist += @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
+    const max_abs: u32 = @intCast(@max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4)));
+    const dist: f32 = @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
 
     const best_bits = huffman.bestSpectralBandBitsNear(fast_cb, q_buf[0..count], max_abs);
     return .{ .dist = dist, .spec_bits = best_bits };
@@ -545,11 +514,11 @@ fn bandDistortion(
     end: usize,
     sf: u8,
 ) f32 {
+    std.debug.assert((end - start) % 4 == 0);
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
     const gain = quant_tables.gain_table[sf];
     var dist_v8: simd.F32x8 = @splat(0.0);
     var dist_v4: simd.F32x4 = @splat(0.0);
-    var dist: f32 = 0.0;
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
         var k: usize = start;
@@ -558,19 +527,13 @@ fn bandDistortion(
             const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, neg, inv_gain);
             dist_v8 += dequantDistortionVec(8, spectrum[base + k ..][0..8].*, res.mag, neg, gain);
         }
-        while (k + 4 <= end) : (k += 4) {
+        if (k + 4 <= end) {
             const neg: @Vector(4, i16) = scratch.neg_mask[base + k ..][0..4].*;
             const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, neg, inv_gain);
             dist_v4 += dequantDistortionVec(4, spectrum[base + k ..][0..4].*, res.mag, neg, gain);
         }
-        while (k < end) : (k += 1) {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
-            const recon = quant_tables.dequantizeLineWithGain(q, gain);
-            const d = spectrum[base + k] - recon;
-            dist += d * d;
-        }
     }
-    return dist + @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
+    return @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
 }
 
 /// Quantizes `ch` at global offset `delta_sf` applied to `scratch.base_sf`,
@@ -657,35 +620,10 @@ fn quantizeChannelAtOffsetWithModes(
             }
 
             const sf_u8 = planned_sf[idx];
-            const inv_gain = quant_tables.inv_gain_pow34_table[sf_u8];
             const start: usize = input.swb_offsets[b];
             const end: usize = input.swb_offsets[b + 1];
 
-            var max_mag8: @Vector(8, i16) = @splat(0);
-            var max_mag4: @Vector(4, i16) = @splat(0);
-            var max_abs_q: i32 = 0;
-            for (0..g_len) |w| {
-                const base = (win_base + w) * 128;
-                var k: usize = start;
-                while (k + 8 <= end) : (k += 8) {
-                    const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain);
-                    ch.quantized[base + k ..][0..8].* = res.q;
-                    max_mag8 = @max(max_mag8, res.mag);
-                }
-                while (k + 4 <= end) : (k += 4) {
-                    const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
-                    ch.quantized[base + k ..][0..4].* = res.q;
-                    max_mag4 = @max(max_mag4, res.mag);
-                }
-                while (k < end) : (k += 1) {
-                    const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
-                    ch.quantized[base + k] = q;
-                    const aq: i32 = @abs(q);
-                    if (aq > max_abs_q) max_abs_q = aq;
-                }
-            }
-            const vec_max: i32 = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
-            if (vec_max > max_abs_q) max_abs_q = vec_max;
+            const max_abs_q = quantizeBand(&ch.quantized, scratch, win_base, g_len, start, end, sf_u8);
             var any_nonzero = max_abs_q != 0;
 
             if (!fast_quant and max_abs_q == 1) {
@@ -698,31 +636,25 @@ fn quantizeChannelAtOffsetWithModes(
                 const neg_gain4: simd.F32x4 = @splat(-gain);
                 var dist_v8: simd.F32x8 = @splat(0.0);
                 var dist_v4: simd.F32x4 = @splat(0.0);
-                var band_dist: f32 = 0.0;
                 for (0..g_len) |w| {
                     const base = (win_base + w) * 128;
                     var k: usize = start;
                     while (k + 8 <= end) : (k += 8) {
                         const qv: @Vector(8, i16) = ch.quantized[base + k ..][0..8].*;
                         const qf: simd.F32x8 = @floatFromInt(qv);
-                        const sv: simd.F32x8 = input.spectrum[base + k ..][0..8].*;
+                        const sv = simd.sanitizeFiniteVector(8, input.spectrum[base + k ..][0..8].*);
                         const d = @mulAdd(simd.F32x8, qf, neg_gain8, sv);
                         dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
                     }
-                    while (k + 4 <= end) : (k += 4) {
+                    if (k + 4 <= end) {
                         const qv: @Vector(4, i16) = ch.quantized[base + k ..][0..4].*;
                         const qf: simd.F32x4 = @floatFromInt(qv);
-                        const sv: simd.F32x4 = input.spectrum[base + k ..][0..4].*;
+                        const sv = simd.sanitizeFiniteVector(4, input.spectrum[base + k ..][0..4].*);
                         const d = @mulAdd(simd.F32x4, qf, neg_gain4, sv);
                         dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
                     }
-                    while (k < end) : (k += 1) {
-                        const q: f32 = @floatFromInt(ch.quantized[base + k]);
-                        const d = input.spectrum[base + k] - q * gain;
-                        band_dist += d * d;
-                    }
                 }
-                band_dist += @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
+                const band_dist: f32 = @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
                 if (band_dist >= 0.95 * scratch.band_energy[idx]) {
                     zeroBand(&ch.quantized, win_base, g_len, start, end);
                     any_nonzero = false;
@@ -774,7 +706,7 @@ fn quantizeChannelAtOffsetWithModes(
             const start: usize = input.swb_offsets[b];
             const end: usize = input.swb_offsets[b + 1];
 
-            if (requantizeBand(&ch.quantized, scratch, wb, g_len, start, end, sf_u8)) {
+            if (quantizeBand(&ch.quantized, scratch, wb, g_len, start, end, sf_u8) != 0) {
                 nonzero_indices[new_nonzero_count] = idx;
                 nonzero_sfs[new_nonzero_count] = sf_u8;
                 new_nonzero_count += 1;
@@ -788,22 +720,12 @@ fn quantizeChannelAtOffsetWithModes(
         if (!any_zeroed) break;
     }
 
-    // Set `global_gain` to the first surviving non-zero band's scalefactor.
-    var first_sf: ?u8 = null;
-    for (0..wg.count * max_sfb) |idx| {
-        const cb = ch.codebooks[idx];
-        if (cb != 0 and cb != 14 and cb != 15) {
-            first_sf = ch.scalefactors[idx];
-            break;
-        }
-    }
-    ch.global_gain = first_sf orelse 104;
-
-    // Remember which bands genuinely had non-zero lines BEFORE section DP.
+    // `nonzero_indices[0..nonzero_count]` holds all surviving non-zero spectral bands in
+    // ascending scan order; derive `global_gain` and `had_nonzero` directly without rescanning.
+    ch.global_gain = if (nonzero_count > 0) @intCast(nonzero_sfs[0]) else 104;
     var had_nonzero: [max_grouped_sfb]bool = @splat(false);
-    for (0..wg.count * max_sfb) |idx| {
-        const cb = ch.codebooks[idx];
-        had_nonzero[idx] = (cb != 0 and cb != 14 and cb != 15);
+    for (nonzero_indices[0..nonzero_count]) |idx| {
+        had_nonzero[idx] = true;
     }
 
     // Run section + codebook optimizer (full 11-CB DP or fast 3-CB DP).
@@ -886,39 +808,142 @@ const JointEvalCtx = struct {
         return self.evalWithSections(delta, self.fast);
     }
 
-    /// Binary search invariant: `hi` is feasible (`<= limit` if possible), `lo` is finer (`> limit`).
-    fn searchDeltaProbe(self: *JointEvalCtx, lo_init: i32, hi_init: i32, lo_bits_init: u32, limit: u32) struct { hi: i32, lo_bits: u32 } {
-        var lo = lo_init;
-        var hi = hi_init;
-        var lo_bits = lo_bits_init;
+    /// Exponential warm-start bracketing + bisection on fast 3-CB `evalProbe` for the
+    /// monotone transition where `pred(evalProbe(delta))` flips from `true` (`lo`) to
+    /// `false` (`hi`), where `pred(b)` is `b > limit` (`search_up`) or `b >= limit` (`!search_up`).
+    fn bracketAndBisect(
+        self: *JointEvalCtx,
+        comptime search_up: bool,
+        est: i32,
+        bits0: u32,
+        limit: u32,
+    ) struct { lo: i32, hi: i32, lo_bits: u32, reached_min: bool } {
+        const pred = struct {
+            inline fn isAbove(b: u32, lim: u32) bool {
+                return if (search_up) b > lim else b >= lim;
+            }
+        }.isAbove;
+
+        var lo: i32 = if (search_up) 0 else -64;
+        var hi: i32 = if (search_up) 255 else 0;
+        var lo_bits: u32 = bits0;
+
+        const b_est = self.evalProbe(est);
+        if (search_up) {
+            if (!pred(b_est, limit)) {
+                hi = est;
+                var step: i32 = 4;
+                while (hi > 1) {
+                    const cand = @max(@as(i32, 0), hi - step);
+                    if (cand == 0) {
+                        lo = 0;
+                        lo_bits = bits0;
+                        break;
+                    }
+                    const b_cand = self.evalProbe(cand);
+                    if (pred(b_cand, limit)) {
+                        lo = cand;
+                        lo_bits = b_cand;
+                        break;
+                    }
+                    hi = cand;
+                    step *= 2;
+                }
+            } else {
+                lo = est;
+                lo_bits = b_est;
+                var step: i32 = 4;
+                while (lo < 255) {
+                    const cand = @min(@as(i32, 255), lo + step);
+                    const b_cand = self.evalProbe(cand);
+                    if (!pred(b_cand, limit)) {
+                        hi = cand;
+                        break;
+                    }
+                    lo = cand;
+                    lo_bits = b_cand;
+                    if (cand == 255) {
+                        hi = 255;
+                        break;
+                    }
+                    step *= 2;
+                }
+            }
+        } else {
+            if (pred(b_est, limit)) {
+                lo = est;
+                lo_bits = b_est;
+                var step: i32 = 4;
+                while (lo < -1) {
+                    const cand = @min(@as(i32, 0), lo + step);
+                    if (cand == 0) {
+                        hi = 0;
+                        break;
+                    }
+                    const b_cand = self.evalProbe(cand);
+                    if (!pred(b_cand, limit)) {
+                        hi = cand;
+                        break;
+                    }
+                    lo = cand;
+                    lo_bits = b_cand;
+                    step *= 2;
+                }
+            } else {
+                if (est == -64) {
+                    return .{ .lo = -64, .hi = -64, .lo_bits = b_est, .reached_min = true };
+                }
+                hi = est;
+                var step: i32 = 4;
+                while (true) {
+                    const cand = @max(@as(i32, -64), hi - step);
+                    const b_cand = self.evalProbe(cand);
+                    if (pred(b_cand, limit)) {
+                        lo = cand;
+                        lo_bits = b_cand;
+                        break;
+                    }
+                    hi = cand;
+                    if (cand == -64) {
+                        return .{ .lo = -64, .hi = -64, .lo_bits = b_cand, .reached_min = true };
+                    }
+                    step *= 2;
+                }
+            }
+        }
+
         while (lo + 1 < hi) {
             const mid = @divFloor(lo + hi, 2);
             const b = self.evalProbe(mid);
-            if (b <= limit) {
-                hi = mid;
-            } else {
+            if (pred(b, limit)) {
                 lo = mid;
                 lo_bits = b;
+            } else {
+                hi = mid;
             }
         }
-        return .{ .hi = hi, .lo_bits = lo_bits };
+        return .{ .lo = lo, .hi = hi, .lo_bits = lo_bits, .reached_min = false };
     }
 
-    /// Enforces `<= max_bits` by searching coarsening offsets up to 255 and falling back
-    /// to progressive high-band zeroing if even `delta = 255` exceeds `max_bits`.
+    /// Enforces `<= max_bits` using exact DP binary search over `(start_delta, 255]` and
+    /// falling back to progressive high-band zeroing only if even `delta = 255` exceeds `max_bits`.
     fn capToMaxBits(self: *JointEvalCtx, start_delta: i32, max_bits: u32) u32 {
         if (start_delta < 255) {
             const next_bits = self.evalExact(start_delta + 1);
             if (next_bits <= max_bits) return next_bits;
             if (start_delta + 1 < 255) {
-                const res = self.searchDeltaProbe(start_delta + 1, 255, next_bits, max_bits);
-                const chosen = res.hi;
-                const capped_bits = self.evalExact(chosen);
-                if (capped_bits <= max_bits) return capped_bits;
-                if (chosen < 255) {
-                    const step_bits = self.evalExact(chosen + 1);
-                    if (step_bits <= max_bits) return step_bits;
+                var lo: i32 = start_delta + 1;
+                var hi: i32 = 255;
+                while (lo + 1 < hi) {
+                    const mid = @divFloor(lo + hi, 2);
+                    if (self.evalExact(mid) <= max_bits) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
                 }
+                const capped_bits = self.evalExact(hi);
+                if (capped_bits <= max_bits) return capped_bits;
             }
         }
         _ = self.evalExact(255);
@@ -1015,52 +1040,7 @@ pub fn quantizeChannelsJoint(
         // Over upper bound: warm-start positive `delta` (`1..255`) to bring bits `<= upper`.
         const est_raw: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(bits0 - upper)) / slope));
         const est: i32 = std.math.clamp(est_raw, 1, 255);
-
-        var lo: i32 = 0;
-        var hi: i32 = 255;
-        var lo_bits: u32 = bits0;
-        const b_est = ctx.evalProbe(est);
-        if (b_est <= upper) {
-            hi = est;
-            var step: i32 = 4;
-            while (hi > 1) {
-                const cand = @max(@as(i32, 0), hi - step);
-                if (cand == 0) {
-                    lo = 0;
-                    lo_bits = bits0;
-                    break;
-                }
-                const b_cand = ctx.evalProbe(cand);
-                if (b_cand > upper) {
-                    lo = cand;
-                    lo_bits = b_cand;
-                    break;
-                }
-                hi = cand;
-                step *= 2;
-            }
-        } else {
-            lo = est;
-            lo_bits = b_est;
-            var step: i32 = 4;
-            while (lo < 255) {
-                const cand = @min(@as(i32, 255), lo + step);
-                const b_cand = ctx.evalProbe(cand);
-                if (b_cand <= upper) {
-                    hi = cand;
-                    break;
-                }
-                lo = cand;
-                lo_bits = b_cand;
-                if (cand == 255) {
-                    hi = 255;
-                    break;
-                }
-                step *= 2;
-            }
-        }
-
-        const res = ctx.searchDeltaProbe(lo, hi, lo_bits, upper);
+        const res = ctx.bracketAndBisect(true, est, bits0, upper);
         const chosen = res.hi;
         // On borderline frames where the 3-CB probe at `chosen - 1` was only slightly
         // above `upper`, check if full 11-CB DP fits `chosen - 1` within `upper`.
@@ -1079,68 +1059,22 @@ pub fn quantizeChannelsJoint(
     // toward `lower` (stopping before exceeding `upper`) rather than wasting bits on `ID_FIL`.
     const est_raw: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(lower - bits0)) / slope));
     const est: i32 = -std.math.clamp(est_raw, 1, 64);
-
-    var lo: i32 = -64;
-    var hi: i32 = 0;
-    if (ctx.evalProbe(est) >= lower) {
-        lo = est;
-        var step: i32 = 4;
-        while (lo < -1) {
-            const cand = @min(@as(i32, 0), lo + step);
-            if (cand == 0) {
-                hi = 0;
-                break;
-            }
-            if (ctx.evalProbe(cand) < lower) {
-                hi = cand;
-                break;
-            }
-            lo = cand;
-            step *= 2;
-        }
-    } else {
-        if (est == -64) {
-            const b_min = ctx.evalExact(-64);
-            if (b_min <= upper) return b_min;
-            return ctx.capToMaxBits(-64, upper);
-        }
-        hi = est;
-        var step: i32 = 4;
-        while (true) {
-            const cand = @max(@as(i32, -64), hi - step);
-            if (ctx.evalProbe(cand) >= lower) {
-                lo = cand;
-                break;
-            }
-            hi = cand;
-            if (cand == -64) {
-                const b_min = ctx.evalExact(-64);
-                if (b_min <= upper) return b_min;
-                return ctx.capToMaxBits(-64, upper);
-            }
-            step *= 2;
-        }
+    const res = ctx.bracketAndBisect(false, est, bits0, lower);
+    if (res.reached_min) {
+        const b_min = ctx.evalExact(-64);
+        if (b_min <= upper) return b_min;
+        return ctx.capToMaxBits(-64, upper);
     }
-
-    // Invariant: `evalProbe(lo) >= lower`, `evalProbe(hi) < lower`.
-    while (lo + 1 < hi) {
-        const mid = @divFloor(lo + hi, 2);
-        if (ctx.evalProbe(mid) >= lower) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    const bits_lo = ctx.evalExact(lo);
+    const bits_lo = ctx.evalExact(res.lo);
     if (bits_lo <= upper) {
         return bits_lo;
     }
-    // A single -1 step jumped past `upper`; keep `hi` (`< lower <= upper`).
-    const bits_hi = ctx.evalExact(hi);
+    // A single -1 step jumped past `upper`; keep `res.hi` (`< lower <= upper`).
+    const bits_hi = ctx.evalExact(res.hi);
     if (bits_hi <= upper) {
         return bits_hi;
     }
-    return ctx.capToMaxBits(hi, upper);
+    return ctx.capToMaxBits(res.hi, upper);
 }
 
 /// Deterministic hard-cap fallback: when even `delta_sf = 255` exceeds `max_bits`,
@@ -1444,4 +1378,53 @@ test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy s
         try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
         try std.testing.expectEqual(@as(usize, bits - 10), bw.totalBitsWritten());
     }
+}
+
+test "capToMaxBits finds non-muted delta via exact search and sanitizes non-finite spectrum lines" {
+    const sfb = @import("../tables/sfb.zig");
+    const bit_writer = @import("../bitstream/writer.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    var spec: [1024]f32 = @splat(0.0);
+    for (0..320) |k| {
+        const kf: f32 = @floatFromInt(k);
+        spec[k] = 16000.0 * @sin(kf * 0.17) / (1.0 + kf * 0.015);
+    }
+    // Inject non-finite lines to verify raw spectrum sanitization in distortion/quantization paths.
+    spec[8] = std.math.nan(f32);
+    spec[9] = std.math.inf(f32);
+    spec[10] = -std.math.inf(f32);
+
+    var thresholds: [max_grouped_sfb]f32 = @splat(100.0);
+    const inps = [_]ChannelQuantInput{.{
+        .spectrum = &spec,
+        .thresholds = &thresholds,
+        .swb_offsets = long_tbl.offsets,
+        .max_sfb = 40,
+    }};
+    const incs = [_]bool{true};
+
+    // Uncapped TVBR needs > 1500 bits; capping at 700 forces `capToMaxBits` to search
+    // an intermediate delta (well below 255) rather than collapsing/muting the channel.
+    var ch: frame.ChannelStream = .{};
+    var chs = [_]*frame.ChannelStream{&ch};
+    var scs = [_]ChannelQuantScratch{.{}};
+    const cap_bits: u32 = 700;
+    const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, cap_bits, false);
+    try std.testing.expect(bits <= cap_bits);
+    try std.testing.expect(bits >= 450);
+
+    var nonzero: usize = 0;
+    for (ch.quantized[0..320]) |q| {
+        if (q != 0) nonzero += 1;
+    }
+    try std.testing.expect(nonzero > 40);
+    try std.testing.expectEqual(@as(i16, 0), ch.quantized[8]);
+    try std.testing.expectEqual(@as(i16, 0), ch.quantized[9]);
+    try std.testing.expectEqual(@as(i16, 0), ch.quantized[10]);
+
+    var buf: [256]u8 = undefined;
+    var bw = bit_writer.BitWriter.init(&buf);
+    try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
+    try std.testing.expectEqual(@as(usize, bits - 10), bw.totalBitsWritten());
 }

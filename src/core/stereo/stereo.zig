@@ -147,8 +147,7 @@ pub fn applyJointStereo(
     std.debug.assert(total_bands <= frame.max_grouped_sfb);
 
     var ms_flags: [frame.max_grouped_sfb]u1 = @splat(0);
-    var thr_m_buf: [frame.max_grouped_sfb]f32 = @splat(min_threshold);
-    var thr_s_buf: [frame.max_grouped_sfb]f32 = @splat(min_threshold);
+    var ms_thr_buf: [frame.max_grouped_sfb]f32 = @splat(min_threshold);
     var is_used: [frame.max_grouped_sfb]bool = @splat(false);
 
     const is_allowed_rate = effective_per_ch_bps <= is_max_bitrate_per_ch_bps;
@@ -287,16 +286,12 @@ pub fn applyJointStereo(
                 @as(f32, @floatCast(t_budget_f64 * (0.70710678 / (1.0 + 0.41421356 * (min_ms / (max_ms + 1.0)))))),
                 min_threshold,
             );
-            const thr_m = ms_thr;
-            const thr_s = ms_thr;
-            thr_m_buf[idx] = thr_m;
-            thr_s_buf[idx] = thr_s;
+            ms_thr_buf[idx] = ms_thr;
 
-            const thr_m_eff = @max(thr_m * thr_scale, min_threshold);
-            const thr_s_eff = @max(thr_s * thr_scale, min_threshold);
+            const ms_thr_eff = @max(ms_thr * thr_scale, min_threshold);
             const n_lines: f32 = @floatFromInt((end - start) * g_len);
             const cost_lr = bandPeBits(stats.e_l, thr_l_eff, n_lines) + bandPeBits(stats.e_r, thr_r_eff, n_lines);
-            const cost_ms = bandPeBits(stats.e_m, thr_m_eff, n_lines) + bandPeBits(stats.e_s, thr_s_eff, n_lines);
+            const cost_ms = bandPeBits(stats.e_m, ms_thr_eff, n_lines) + bandPeBits(stats.e_s, ms_thr_eff, n_lines);
 
             const balanced = (max_e <= min_energy) or (@abs(stats.e_l - stats.e_r) < max_e * @as(f64, ms_energy_agreement));
             const prefer_ms = balanced and (cost_ms + 1e-3 < cost_lr);
@@ -341,8 +336,8 @@ pub fn applyJointStereo(
             const end: usize = swb_offsets[b + 1];
             applyMidSideBand(left_spec, right_spec, win_base, g_len, start, end);
 
-            left_thr[idx] = thr_m_buf[idx];
-            right_thr[idx] = thr_s_buf[idx];
+            left_thr[idx] = ms_thr_buf[idx];
+            right_thr[idx] = ms_thr_buf[idx];
         }
         win_base += g_len;
     }
@@ -393,18 +388,13 @@ fn computeBandStats(
     start: usize,
     end: usize,
 ) BandStats {
+    std.debug.assert((end - start) % 4 == 0);
     var e_l_v: simd.F64x4 = @splat(0.0);
     var e_r_v: simd.F64x4 = @splat(0.0);
     var e_m_v: simd.F64x4 = @splat(0.0);
     var e_s_v: simd.F64x4 = @splat(0.0);
     var dot_v: simd.F64x4 = @splat(0.0);
     const half_v: simd.F64x4 = @splat(0.5);
-
-    var e_l: f64 = 0.0;
-    var e_r: f64 = 0.0;
-    var e_m: f64 = 0.0;
-    var e_s: f64 = 0.0;
-    var dot: f64 = 0.0;
 
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
@@ -422,25 +412,14 @@ fn computeBandStats(
             e_s_v = @mulAdd(simd.F64x4, s, s, e_s_v);
             dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
         }
-        while (k < end) : (k += 1) {
-            const l: f64 = left_spec[base + k];
-            const r: f64 = right_spec[base + k];
-            const m = 0.5 * (l + r);
-            const s = 0.5 * (l - r);
-            e_l += l * l;
-            e_r += r * r;
-            e_m += m * m;
-            e_s += s * s;
-            dot += l * r;
-        }
     }
 
     return .{
-        .e_l = e_l + @reduce(.Add, e_l_v),
-        .e_r = e_r + @reduce(.Add, e_r_v),
-        .e_m = e_m + @reduce(.Add, e_m_v),
-        .e_s = e_s + @reduce(.Add, e_s_v),
-        .dot = dot + @reduce(.Add, dot_v),
+        .e_l = @reduce(.Add, e_l_v),
+        .e_r = @reduce(.Add, e_r_v),
+        .e_m = @reduce(.Add, e_m_v),
+        .e_s = @reduce(.Add, e_s_v),
+        .dot = @reduce(.Add, dot_v),
     };
 }
 
@@ -452,6 +431,7 @@ fn applyMidSideBand(
     start: usize,
     end: usize,
 ) void {
+    std.debug.assert((end - start) % 4 == 0);
     const half8: simd.F32x8 = @splat(0.5);
     const half4: simd.F32x4 = @splat(0.5);
     for (0..g_len) |w| {
@@ -463,17 +443,11 @@ fn applyMidSideBand(
             left_spec[base + k ..][0..8].* = half8 * (l + r);
             right_spec[base + k ..][0..8].* = half8 * (l - r);
         }
-        while (k + 4 <= end) : (k += 4) {
+        if (k + 4 <= end) {
             const l: simd.F32x4 = left_spec[base + k ..][0..4].*;
             const r: simd.F32x4 = right_spec[base + k ..][0..4].*;
             left_spec[base + k ..][0..4].* = half4 * (l + r);
             right_spec[base + k ..][0..4].* = half4 * (l - r);
-        }
-        while (k < end) : (k += 1) {
-            const l = left_spec[base + k];
-            const r = right_spec[base + k];
-            left_spec[base + k] = 0.5 * (l + r);
-            right_spec[base + k] = 0.5 * (l - r);
         }
     }
 }
@@ -488,6 +462,7 @@ fn foldIntensityBand(
     invert: f64,
     fold_scale: f64,
 ) void {
+    std.debug.assert((end - start) % 4 == 0);
     const inv_v: simd.F64x4 = @splat(invert);
     const scale_v: simd.F64x4 = @splat(fold_scale);
     for (0..g_len) |w| {
@@ -502,12 +477,6 @@ fn foldIntensityBand(
             const out_f: simd.F32x4 = @floatCast(out_d);
             left_spec[base + k ..][0..4].* = out_f;
             right_spec[base + k ..][0..4].* = @splat(0.0);
-        }
-        while (k < end) : (k += 1) {
-            const l: f64 = left_spec[base + k];
-            const r: f64 = right_spec[base + k];
-            left_spec[base + k] = @floatCast((l + invert * r) * fold_scale);
-            right_spec[base + k] = 0.0;
         }
     }
 }

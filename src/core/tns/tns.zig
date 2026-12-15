@@ -240,51 +240,8 @@ pub fn reflectionToLpc(reflections: []const f32, out_lpc: []f32) void {
     }
 }
 
-/// Applies the all-zero TNS analysis FIR filter in place:
-///   `y[n] = x[n] + sum_{i=1..order} lpc[i - 1] * x[n - i * inc]`
-/// where `inc = +1` when `direction_down == false` (upward) and `inc = -1` when
-/// `direction_down == true` (downward).
-pub fn applyAnalysisFir(spec: []f32, lpc: []const f32, direction_down: bool) void {
-    const order = lpc.len;
-    std.debug.assert(order <= max_order);
-    if (order == 0 or spec.len == 0) return;
-
-    var delay: [max_order]f32 = @splat(0.0);
-    if (!direction_down) {
-        for (spec) |*sample_ptr| {
-            const x = sample_ptr.*;
-            var y = x;
-            for (0..order) |i| {
-                y += lpc[i] * delay[i];
-            }
-            var i: usize = order - 1;
-            while (i > 0) : (i -= 1) {
-                delay[i] = delay[i - 1];
-            }
-            delay[0] = x;
-            sample_ptr.* = y;
-        }
-    } else {
-        var idx: usize = spec.len;
-        while (idx > 0) {
-            idx -= 1;
-            const x = spec[idx];
-            var y = x;
-            for (0..order) |i| {
-                y += lpc[i] * delay[i];
-            }
-            var i: usize = order - 1;
-            while (i > 0) : (i -= 1) {
-                delay[i] = delay[i - 1];
-            }
-            delay[0] = x;
-            spec[idx] = y;
-        }
-    }
-}
-
 /// Applies the all-pole TNS synthesis IIR filter (exact ISO/IEC 14496-3 decoder
-/// inverse of `applyAnalysisFir`) in place:
+/// inverse of TNS analysis FIR) in place:
 ///   `x[n] = y[n] - sum_{i=1..order} lpc[i - 1] * x[n - i * inc]`
 pub fn applyInverseIir(spec: []f32, lpc: []const f32, direction_down: bool) void {
     const order = lpc.len;

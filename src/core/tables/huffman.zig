@@ -493,6 +493,61 @@ pub fn spectralBandBits(codebook: u4, values: []const i16) ?u32 {
 /// (with known `max_abs > 0` and `values.len % 4 == 0`), fusing shared tuple/sign calculations
 /// across paired codebooks.
 ///
+inline fn accumulatePairs(
+    comptime min_cb: u4,
+    comptime max_cb: u4,
+    comptime count_signs: bool,
+    values: []const i16,
+    precomputed_signs: u32,
+    out_costs: *[12]u32,
+) void {
+    var c5: u32 = 0;
+    var c6: u32 = 0;
+    var c7: u32 = 0;
+    var c8: u32 = 0;
+    var c9: u32 = 0;
+    var c10: u32 = 0;
+    var c11: u32 = 0;
+    var signs: u32 = if (count_signs) 0 else precomputed_signs;
+    var at: usize = 0;
+    while (at < values.len) : (at += 2) {
+        const v0: i32 = values[at];
+        const v1: i32 = values[at + 1];
+        if (min_cb <= 5 and max_cb >= 5) {
+            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
+            c5 += lengths_5[sym56];
+            if (max_cb >= 6) c6 += lengths_6[sym56];
+        }
+        if (max_cb >= 7) {
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            if (count_signs) {
+                signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            }
+            if (min_cb <= 7) {
+                const sym78 = (a0 << 3) | a1;
+                c7 += lengths_7[sym78];
+                if (max_cb >= 8) c8 += lengths_8[sym78];
+            }
+            if (min_cb <= 9 and max_cb >= 9) {
+                const sym910 = a0 * 13 + a1;
+                c9 += lengths_9[sym910];
+                if (max_cb >= 10) c10 += lengths_10[sym910];
+            }
+            if (max_cb >= 11) {
+                c11 += lengths_11[a0 * 17 + a1];
+            }
+        }
+    }
+    if (min_cb <= 5 and max_cb >= 5) out_costs[5] += c5;
+    if (min_cb <= 6 and max_cb >= 6) out_costs[6] += c6;
+    if (min_cb <= 7 and max_cb >= 7) out_costs[7] += c7 + signs;
+    if (min_cb <= 8 and max_cb >= 8) out_costs[8] += c8 + signs;
+    if (min_cb <= 9 and max_cb >= 9) out_costs[9] += c9 + signs;
+    if (min_cb <= 10 and max_cb >= 10) out_costs[10] += c10 + signs;
+    if (max_cb >= 11) out_costs[11] += c11 + signs;
+}
+
 /// When `fast == true`, accumulates only the nearest 3 legal codebooks (`min_cb .. min(11, min_cb + 2)`);
 /// when `fast == false`, accumulates all legal codebooks (`min_cb .. 11`).
 pub fn accumulateSpectralBandBits(
@@ -539,39 +594,7 @@ pub fn accumulateSpectralBandBits(
         out_costs[3] += c3 + signs;
         if (fast) return;
         out_costs[4] += c4 + signs;
-
-        var c5: u32 = 0;
-        var c6: u32 = 0;
-        var c7: u32 = 0;
-        var c8: u32 = 0;
-        var c9: u32 = 0;
-        var c10: u32 = 0;
-        var c11: u32 = 0;
-        at = 0;
-        while (at < values.len) : (at += 2) {
-            const v0: i32 = values[at];
-            const v1: i32 = values[at + 1];
-            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
-            c5 += lengths_5[sym56];
-            c6 += lengths_6[sym56];
-
-            const a0: usize = @abs(v0);
-            const a1: usize = @abs(v1);
-            const sym78 = (a0 << 3) | a1;
-            c7 += lengths_7[sym78];
-            c8 += lengths_8[sym78];
-            const sym910 = a0 * 13 + a1;
-            c9 += lengths_9[sym910];
-            c10 += lengths_10[sym910];
-            c11 += lengths_11[a0 * 17 + a1];
-        }
-        out_costs[5] += c5;
-        out_costs[6] += c6;
-        out_costs[7] += c7 + signs;
-        out_costs[8] += c8 + signs;
-        out_costs[9] += c9 + signs;
-        out_costs[10] += c10 + signs;
-        out_costs[11] += c11 + signs;
+        accumulatePairs(5, 11, false, values, signs, out_costs);
         return;
     }
 
@@ -593,151 +616,28 @@ pub fn accumulateSpectralBandBits(
         }
         out_costs[3] += c3 + signs;
         out_costs[4] += c4 + signs;
-
         if (fast) {
             out_costs[5] += spectralBandBitsSingle(5, values);
             return;
         }
-
-        var c5: u32 = 0;
-        var c6: u32 = 0;
-        var c7: u32 = 0;
-        var c8: u32 = 0;
-        var c9: u32 = 0;
-        var c10: u32 = 0;
-        var c11: u32 = 0;
-        at = 0;
-        while (at < values.len) : (at += 2) {
-            const v0: i32 = values[at];
-            const v1: i32 = values[at + 1];
-            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
-            c5 += lengths_5[sym56];
-            c6 += lengths_6[sym56];
-
-            const a0: usize = @abs(v0);
-            const a1: usize = @abs(v1);
-            const sym78 = (a0 << 3) | a1;
-            c7 += lengths_7[sym78];
-            c8 += lengths_8[sym78];
-            const sym910 = a0 * 13 + a1;
-            c9 += lengths_9[sym910];
-            c10 += lengths_10[sym910];
-            c11 += lengths_11[a0 * 17 + a1];
-        }
-        out_costs[5] += c5;
-        out_costs[6] += c6;
-        out_costs[7] += c7 + signs;
-        out_costs[8] += c8 + signs;
-        out_costs[9] += c9 + signs;
-        out_costs[10] += c10 + signs;
-        out_costs[11] += c11 + signs;
+        accumulatePairs(5, 11, false, values, signs, out_costs);
         return;
     }
 
     if (max_abs <= 4) {
-        var c5: u32 = 0;
-        var c6: u32 = 0;
-        var c7: u32 = 0;
-        var c8: u32 = 0;
-        var c9: u32 = 0;
-        var c10: u32 = 0;
-        var c11: u32 = 0;
-        var signs: u32 = 0;
-        var at: usize = 0;
-        while (at < values.len) : (at += 2) {
-            const v0: i32 = values[at];
-            const v1: i32 = values[at + 1];
-            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
-            c5 += lengths_5[sym56];
-            c6 += lengths_6[sym56];
-
-            const a0: usize = @abs(v0);
-            const a1: usize = @abs(v1);
-            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
-            const sym78 = (a0 << 3) | a1;
-            c7 += lengths_7[sym78];
-            if (!fast) {
-                c8 += lengths_8[sym78];
-                const sym910 = a0 * 13 + a1;
-                c9 += lengths_9[sym910];
-                c10 += lengths_10[sym910];
-                c11 += lengths_11[a0 * 17 + a1];
-            }
-        }
-        out_costs[5] += c5;
-        out_costs[6] += c6;
-        out_costs[7] += c7 + signs;
-        if (!fast) {
-            out_costs[8] += c8 + signs;
-            out_costs[9] += c9 + signs;
-            out_costs[10] += c10 + signs;
-            out_costs[11] += c11 + signs;
-        }
+        accumulatePairs(5, if (fast) 7 else 11, true, values, 0, out_costs);
         return;
     }
-
     if (max_abs <= 7) {
-        var c7: u32 = 0;
-        var c8: u32 = 0;
-        var c9: u32 = 0;
-        var c10: u32 = 0;
-        var c11: u32 = 0;
-        var signs: u32 = 0;
-        var at: usize = 0;
-        while (at < values.len) : (at += 2) {
-            const a0: usize = @abs(values[at]);
-            const a1: usize = @abs(values[at + 1]);
-            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
-            const sym78 = (a0 << 3) | a1;
-            c7 += lengths_7[sym78];
-            c8 += lengths_8[sym78];
-            const sym910 = a0 * 13 + a1;
-            c9 += lengths_9[sym910];
-            if (!fast) {
-                c10 += lengths_10[sym910];
-                c11 += lengths_11[a0 * 17 + a1];
-            }
-        }
-        out_costs[7] += c7 + signs;
-        out_costs[8] += c8 + signs;
-        out_costs[9] += c9 + signs;
-        if (!fast) {
-            out_costs[10] += c10 + signs;
-            out_costs[11] += c11 + signs;
-        }
+        accumulatePairs(7, if (fast) 9 else 11, true, values, 0, out_costs);
         return;
     }
-
     if (max_abs <= 12) {
-        var c9: u32 = 0;
-        var c10: u32 = 0;
-        var c11: u32 = 0;
-        var signs: u32 = 0;
-        var at: usize = 0;
-        while (at < values.len) : (at += 2) {
-            const a0: usize = @abs(values[at]);
-            const a1: usize = @abs(values[at + 1]);
-            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
-            const sym910 = a0 * 13 + a1;
-            c9 += lengths_9[sym910];
-            c10 += lengths_10[sym910];
-            c11 += lengths_11[a0 * 17 + a1];
-        }
-        out_costs[9] += c9 + signs;
-        out_costs[10] += c10 + signs;
-        out_costs[11] += c11 + signs;
+        accumulatePairs(9, 11, true, values, 0, out_costs);
         return;
     }
-
     if (max_abs <= 15) {
-        var c11: u32 = 0;
-        var at: usize = 0;
-        while (at < values.len) : (at += 2) {
-            const a0: usize = @abs(values[at]);
-            const a1: usize = @abs(values[at + 1]);
-            c11 += lengths_11[a0 * 17 + a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
-        }
-        out_costs[11] += c11;
+        accumulatePairs(11, 11, true, values, 0, out_costs);
         return;
     }
 

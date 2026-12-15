@@ -138,6 +138,38 @@ pub const BlockSwitcher = struct {
         };
     }
 
+    inline fn finalizeSubblock(
+        self: *const BlockSwitcher,
+        sub: *const [samples_per_subblock]f32,
+        sub_e_in: f32,
+        sub_p_in: f32,
+        z1: *f32,
+        z2: *f32,
+        z1_saved: f32,
+        z2_saved: f32,
+        avg_e: *f32,
+        avg_p: *f32,
+    ) bool {
+        var sub_e = sub_e_in;
+        var sub_p = sub_p_in;
+        if (!std.math.isFinite(sub_e) or !std.math.isFinite(sub_p) or !std.math.isFinite(z1.*) or !std.math.isFinite(z2.*)) {
+            z1.* = z1_saved;
+            z2.* = z2_saved;
+            const clean = runBiquadSubblockSanitized(self.hpf, sub, z1, z2);
+            sub_e = clean.sub_e;
+            sub_p = clean.sub_p;
+        }
+
+        const energy_hit = (sub_e > self.min_energy_gate) and (sub_e > self.energy_ratio * avg_e.*);
+        const peak_hit = (sub_p > self.min_peak_gate) and (sub_p > self.peak_ratio * avg_p.*) and (sub_e > self.min_energy_gate * 0.5);
+
+        // Asymmetric follower: fast attack rise, responsive decay (~4 ms half-life at 48 kHz)
+        // so crisp drum/percussion hits inside dense mixes still trigger short blocks.
+        avg_e.* = followAsymmetric(avg_e.*, sub_e, 5e4, 5e5);
+        avg_p.* = followAsymmetric(avg_p.*, sub_p, 80.0, 100.0);
+        return energy_hit or peak_hit;
+    }
+
     /// Analyzes the lookahead hop (`next_hop`, scaled to 16-bit PCM domain) for channel `ch`
     /// and returns true if a transient attack was detected in `next_hop`.
     pub fn detectAttack(self: *BlockSwitcher, ch: usize, next_hop: *const [1024]f32) bool {
@@ -166,24 +198,9 @@ pub const BlockSwitcher = struct {
                 sub_p = @max(sub_p, @abs(y));
             }
 
-            if (!std.math.isFinite(sub_e) or !std.math.isFinite(sub_p) or !std.math.isFinite(z1) or !std.math.isFinite(z2)) {
-                z1 = z1_saved;
-                z2 = z2_saved;
-                const clean = runBiquadSubblockSanitized(c, sub, &z1, &z2);
-                sub_e = clean.sub_e;
-                sub_p = clean.sub_p;
-            }
-
-            const energy_hit = (sub_e > self.min_energy_gate) and (sub_e > self.energy_ratio * avg_e);
-            const peak_hit = (sub_p > self.min_peak_gate) and (sub_p > self.peak_ratio * avg_p) and (sub_e > self.min_energy_gate * 0.5);
-            if (energy_hit or peak_hit) {
+            if (self.finalizeSubblock(sub, sub_e, sub_p, &z1, &z2, z1_saved, z2_saved, &avg_e, &avg_p)) {
                 attack = true;
             }
-
-            // Asymmetric follower: fast attack rise, responsive decay (~4 ms half-life at 48 kHz)
-            // so crisp drum/percussion hits inside dense mixes still trigger short blocks.
-            avg_e = followAsymmetric(avg_e, sub_e, 5e4, 5e5);
-            avg_p = followAsymmetric(avg_p, sub_p, 80.0, 100.0);
         }
 
         st.z1 = z1;
@@ -238,39 +255,15 @@ pub const BlockSwitcher = struct {
                 sub_p = @max(sub_p, @abs(y));
             }
 
-            var se_l = sub_e[0];
-            var sp_l = sub_p[0];
-            var se_r = sub_e[1];
-            var sp_r = sub_p[1];
-            if (!std.math.isFinite(se_l) or !std.math.isFinite(sp_l) or !std.math.isFinite(z1[0]) or !std.math.isFinite(z2[0])) {
-                var zl1 = z1_saved[0];
-                var zl2 = z2_saved[0];
-                const clean = runBiquadSubblockSanitized(c, sub_l, &zl1, &zl2);
-                z1[0] = zl1;
-                z2[0] = zl2;
-                se_l = clean.sub_e;
-                sp_l = clean.sub_p;
-            }
-            if (!std.math.isFinite(se_r) or !std.math.isFinite(sp_r) or !std.math.isFinite(z1[1]) or !std.math.isFinite(z2[1])) {
-                var zr1 = z1_saved[1];
-                var zr2 = z2_saved[1];
-                const clean = runBiquadSubblockSanitized(c, sub_r, &zr1, &zr2);
-                z1[1] = zr1;
-                z2[1] = zr2;
-                se_r = clean.sub_e;
-                sp_r = clean.sub_p;
-            }
-
-            const hit_l = ((se_l > self.min_energy_gate) and (se_l > self.energy_ratio * avg_e_l)) or
-                ((sp_l > self.min_peak_gate) and (sp_l > self.peak_ratio * avg_p_l) and (se_l > self.min_energy_gate * 0.5));
-            const hit_r = ((se_r > self.min_energy_gate) and (se_r > self.energy_ratio * avg_e_r)) or
-                ((sp_r > self.min_peak_gate) and (sp_r > self.peak_ratio * avg_p_r) and (se_r > self.min_energy_gate * 0.5));
+            var zl1 = z1[0];
+            var zl2 = z2[0];
+            var zr1 = z1[1];
+            var zr2 = z2[1];
+            const hit_l = self.finalizeSubblock(sub_l, sub_e[0], sub_p[0], &zl1, &zl2, z1_saved[0], z2_saved[0], &avg_e_l, &avg_p_l);
+            const hit_r = self.finalizeSubblock(sub_r, sub_e[1], sub_p[1], &zr1, &zr2, z1_saved[1], z2_saved[1], &avg_e_r, &avg_p_r);
+            z1 = .{ zl1, zr1 };
+            z2 = .{ zl2, zr2 };
             if (hit_l or hit_r) attack = true;
-
-            avg_e_l = followAsymmetric(avg_e_l, se_l, 5e4, 5e5);
-            avg_p_l = followAsymmetric(avg_p_l, sp_l, 80.0, 100.0);
-            avg_e_r = followAsymmetric(avg_e_r, se_r, 5e4, 5e5);
-            avg_p_r = followAsymmetric(avg_p_r, sp_r, 80.0, 100.0);
         }
 
         st_l.z1 = z1[0];

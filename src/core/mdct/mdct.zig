@@ -233,14 +233,12 @@ pub const Filterbank = struct {
         );
     }
 
-    fn transformBlock(
-        self: *Filterbank,
+    fn foldInput(
         comptime n: usize,
-        plan: *pffft.Plan,
+        comptime is_mdst: bool,
         twiddles: *const TwiddleTable(n),
         input: *const [2 * n]f32,
-        mdct_out: *[n]f32,
-        mdst_out: ?*[n]f32,
+        fft_in: *[n]f32,
     ) void {
         const m = n / 2;
         const q = n / 4;
@@ -248,7 +246,6 @@ pub const Filterbank = struct {
         const u = input[0..n];
         const v = input[n .. 2 * n];
 
-        // 1. Fold 2*N real samples into M = N/2 interleaved complex values for MDCT (4 pairs/iter).
         var j: usize = 0;
         while (j < q) : (j += 4) {
             const u_lo: simd.F32x8 = u[m - 8 - 2 * j ..][0..8].*;
@@ -270,60 +267,38 @@ pub const Filterbank = struct {
             const w21: simd.F32x4 = twiddles.rev_im_x2[j..][0..4].*;
             const w17: simd.F32x4 = twiddles.rev_re_x2[j..][0..4].*;
 
-            const e13 = a - c;
-            const e15 = -(va + vc);
-            const e16 = b - d;
-            const e14 = -(vb + vd);
+            const x0 = if (is_mdst) vc - va else a - c;
+            const y0 = if (is_mdst) -(a + c) else -(va + vc);
+            const x1 = if (is_mdst) -(b + d) else -(vb + vd);
+            const y1 = if (is_mdst) vd - vb else b - d;
 
-            const re0 = @mulAdd(simd.F32x4, e13, w18, e15 * w19);
-            const im0 = @mulAdd(simd.F32x4, e13, w19, -(e15 * w18));
-            const re1 = @mulAdd(simd.F32x4, e14, w21, e16 * w17);
-            const im1 = @mulAdd(simd.F32x4, e14, w17, -(e16 * w21));
+            const re0 = @mulAdd(simd.F32x4, x0, w18, y0 * w19);
+            const im0 = @mulAdd(simd.F32x4, x0, w19, -(y0 * w18));
+            const re1 = @mulAdd(simd.F32x4, x1, w21, y1 * w17);
+            const im1 = @mulAdd(simd.F32x4, x1, w17, -(y1 * w21));
 
-            self.fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
-            self.fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
+            fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
+            fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
         }
+    }
 
+    fn transformBlock(
+        self: *Filterbank,
+        comptime n: usize,
+        plan: *pffft.Plan,
+        twiddles: *const TwiddleTable(n),
+        input: *const [2 * n]f32,
+        mdct_out: *[n]f32,
+        mdst_out: ?*[n]f32,
+    ) void {
+        // 1. Fold 2*N real samples into M = N/2 interleaved complex values for MDCT.
+        foldInput(n, false, twiddles, input, self.fft_in[0..n]);
         plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
         postRotate(n, false, twiddles, self.fft_out[0..n], mdct_out);
 
         // 2. Optional MDST via second fold using the same twiddles and FFT plan.
         if (mdst_out) |dst| {
-            j = 0;
-            while (j < q) : (j += 4) {
-                const u_lo: simd.F32x8 = u[m - 8 - 2 * j ..][0..8].*;
-                const u_hi: simd.F32x8 = u[m + 2 * j ..][0..8].*;
-                const v_lo: simd.F32x8 = v[m - 8 - 2 * j ..][0..8].*;
-                const v_hi: simd.F32x8 = v[m + 2 * j ..][0..8].*;
-
-                const a: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 7, 5, 3, 1 });
-                const b: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 6, 4, 2, 0 });
-                const c: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 0, 2, 4, 6 });
-                const d: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 1, 3, 5, 7 });
-                const va: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 7, 5, 3, 1 });
-                const vb: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 6, 4, 2, 0 });
-                const vc: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 0, 2, 4, 6 });
-                const vd: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 1, 3, 5, 7 });
-
-                const w18: simd.F32x4 = twiddles.im_x2[j..][0..4].*;
-                const w19: simd.F32x4 = twiddles.re_x2[j..][0..4].*;
-                const w21: simd.F32x4 = twiddles.rev_im_x2[j..][0..4].*;
-                const w17: simd.F32x4 = twiddles.rev_re_x2[j..][0..4].*;
-
-                const e20 = -(a + c);
-                const e21 = vc - va;
-                const e22 = -(b + d);
-                const e23 = vd - vb;
-
-                const re0 = @mulAdd(simd.F32x4, e21, w18, e20 * w19);
-                const im0 = @mulAdd(simd.F32x4, e21, w19, -(e20 * w18));
-                const re1 = @mulAdd(simd.F32x4, e22, w21, e23 * w17);
-                const im1 = @mulAdd(simd.F32x4, e22, w17, -(e23 * w21));
-
-                self.fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
-                self.fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
-            }
-
+            foldInput(n, true, twiddles, input, self.fft_in[0..n]);
             plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
             postRotate(n, true, twiddles, self.fft_out[0..n], dst);
         }

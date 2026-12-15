@@ -1009,9 +1009,9 @@ pub const Encoder = struct {
             for (0..max_sfb) |b| {
                 const start: usize = offsets[b];
                 const end: usize = offsets[b + 1];
+                std.debug.assert((end - start) % 4 == 0);
                 var e_v8: simd.F32x8 = @splat(0.0);
                 var e_v4: simd.F32x4 = @splat(0.0);
-                var e: f32 = 0.0;
                 for (0..g_len) |w| {
                     const base = (win_base + w) * 128;
                     var k: usize = start;
@@ -1019,16 +1019,12 @@ pub const Encoder = struct {
                         const v: simd.F32x8 = spec[base + k ..][0..8].*;
                         e_v8 = @mulAdd(simd.F32x8, v, v, e_v8);
                     }
-                    while (k + 4 <= end) : (k += 4) {
+                    if (k + 4 <= end) {
                         const v: simd.F32x4 = spec[base + k ..][0..4].*;
                         e_v4 = @mulAdd(simd.F32x4, v, v, e_v4);
                     }
-                    while (k < end) : (k += 1) {
-                        const v = spec[base + k];
-                        e += v * v;
-                    }
                 }
-                out_energy[g * max_sfb + b] = e + @reduce(.Add, e_v8) + @reduce(.Add, e_v4);
+                out_energy[g * max_sfb + b] = @reduce(.Add, e_v8) + @reduce(.Add, e_v4);
             }
             win_base += g_len;
         }
