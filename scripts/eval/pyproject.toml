@@ -1,0 +1,15 @@
+[project]
+name = "pomaac-eval"
+version = "0.1.0"
+description = "Perceptual audio quality evaluation harness for pomaac"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+zimtohrli = [
+    "zimtohrli>=0.1",
+]

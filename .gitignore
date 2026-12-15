@@ -7,7 +7,7 @@ zig-pkg/
 *.pdb
 
 # Python evaluation harness
-scripts/eval/.venv/
+.venv/
 scripts/eval/__pycache__/
 **/__pycache__/
 *.pyc
@@ -27,8 +27,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
-/docs
-/scripts/eval
 AGENTS.md
 /context
 /dist
