@@ -24,14 +24,6 @@ pub const EncoderQuality = enum(u8) {
     fast = 0, // Reference q32 tier
     normal = 1, // Reference q64 tier
     high = 2, // Reference q96 tier
-
-    pub fn toReferenceTier(self: EncoderQuality) u8 {
-        return switch (self) {
-            .fast => 32,
-            .normal => 64,
-            .high => 96,
-        };
-    }
 };
 
 pub const OutputFormat = enum(u8) {
@@ -216,10 +208,6 @@ pub const ResolvedConfig = struct {
     encoder_quality: EncoderQuality,
     output_format: OutputFormat,
 
-    pub fn resolvedChannelLayout(self: ResolvedConfig) ChannelLayout {
-        return self.channel_layout;
-    }
-
     pub fn frameSizeSamples(self: ResolvedConfig) u32 {
         return switch (self.profile) {
             .aac_lc => 1024,
@@ -287,12 +275,12 @@ test "config validates all MPEG channel configs and rejects non-MPEG layouts" {
 
     for (valid_cases) |tc| {
         const auto_res = try (Config{ .channels = tc.ch, .channel_layout = .auto }).validate();
-        try std.testing.expectEqual(tc.layout, auto_res.resolvedChannelLayout());
-        try std.testing.expectEqual(tc.mpeg_cfg, auto_res.resolvedChannelLayout().mpegChannelConfig());
+        try std.testing.expectEqual(tc.layout, auto_res.channel_layout);
+        try std.testing.expectEqual(tc.mpeg_cfg, auto_res.channel_layout.mpegChannelConfig());
 
         const explicit_res = try (Config{ .channels = tc.ch, .channel_layout = tc.layout }).validate();
-        try std.testing.expectEqual(tc.layout, explicit_res.resolvedChannelLayout());
-        try std.testing.expectEqual(tc.mpeg_cfg, explicit_res.resolvedChannelLayout().mpegChannelConfig());
+        try std.testing.expectEqual(tc.layout, explicit_res.channel_layout);
+        try std.testing.expectEqual(tc.mpeg_cfg, explicit_res.channel_layout.mpegChannelConfig());
     }
 
     // Non-MPEG layouts (channelConfiguration == 0 / PCE) must be rejected cleanly.

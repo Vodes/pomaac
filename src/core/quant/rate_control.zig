@@ -19,7 +19,6 @@ const tvbr_per_ch_rate_48k = [15]u32{
 pub const BandwidthPolicy = struct {
     long_max_sfb: u8,
     short_max_sfb: u8,
-    cutoff_hz: f32,
     effective_per_ch_bps: u32,
     prefer_kbd: bool,
 };
@@ -41,7 +40,7 @@ pub fn tvbrNominalPerChannelBps(sample_rate: u32, quality: u8) u32 {
     return @max(@as(u32, 8000), @as(u32, @intFromFloat(@round(rate_48k * std.math.pow(f32, sr_scale, 0.7)))));
 }
 
-/// Computes the AAC-LC bandwidth cutoff (`long_max_sfb`, `short_max_sfb`, `cutoff_hz`)
+/// Computes the AAC-LC bandwidth cutoff (`long_max_sfb`, `short_max_sfb`)
 /// and default window shape preference for any canonical rate, channel count, and rate mode.
 pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
     const ch: u32 = @max(@as(u32, cfg.channels), 1);
@@ -75,7 +74,6 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
     return .{
         .long_max_sfb = long_max,
         .short_max_sfb = short_max,
-        .cutoff_hz = cutoff_hz,
         .effective_per_ch_bps = eff_per_ch,
         .prefer_kbd = eff_per_ch <= 32000,
     };
@@ -99,10 +97,10 @@ fn sfbCountForCutoff(tbl: sfb_tables.BandTable, sample_rate: u32, num_lines: u32
 /// Bit-reservoir and frame-budget controller supporting `TVBR`, `CBR`, `ABR`, and `CVBR`.
 pub const RateController = struct {
     mode: config.BitrateMode,
-    sample_rate: u32,
     channels: u8,
-    tvbr_quality: u8,
     policy: BandwidthPolicy,
+    /// Precomputed perceptual masking threshold multiplier (`10^(offset_db / 10)`).
+    base_threshold_scale: f32,
 
     /// Nominal average bits per AAC frame (1024 samples).
     avg_frame_bits: f64,
@@ -136,12 +134,26 @@ pub const RateController = struct {
             .tvbr => iso_res,
         };
 
+        const offset_db: f32 = switch (cfg.bitrate_mode) {
+            // Map TVBR quality `0..127` to a perceptual masking offset in dB:
+            // q=0   -> +11.0 dB (coarser, ~32-48 kbps stereo)
+            // q=64  -> +0.4 dB  (~130-140 kbps stereo)
+            // q=91  -> -4.05 dB (~190 kbps stereo, transparent default)
+            // q=127 -> -10.0 dB (~260-320 kbps stereo, archival transparency)
+            .tvbr => 11.0 - 21.0 * (@as(f32, @floatFromInt(cfg.vbr_quality)) / 127.0),
+            // Anchor `threshold_scale` to per-channel bitrate so `prepareChannel` gates
+            // masked bands appropriately (64 kbps/ch -> 0 dB, 160 kbps/ch -> -10 dB, 32 kbps/ch -> +4.5 dB).
+            .cbr, .abr, .cvbr => blk: {
+                const eff_kbps: f32 = @as(f32, @floatFromInt(policy.effective_per_ch_bps)) / 1000.0;
+                break :blk std.math.clamp(6.0 - 0.10 * eff_kbps, -11.0, 6.0);
+            },
+        };
+
         return .{
             .mode = cfg.bitrate_mode,
-            .sample_rate = cfg.sample_rate,
             .channels = cfg.channels,
-            .tvbr_quality = cfg.vbr_quality,
             .policy = policy,
+            .base_threshold_scale = std.math.pow(f32, 10.0, offset_db * 0.1),
             .avg_frame_bits = avg_bits,
             .max_frame_bits = hard_max,
             .reservoir_bits = max_res * 0.5,
@@ -168,20 +180,10 @@ pub const RateController = struct {
     /// and whether any channel uses short blocks (transients need extra bits).
     pub fn planFrame(self: *const RateController, pe: f32, has_short_window: bool) FrameBudget {
         switch (self.mode) {
-            .tvbr => {
-                // Map TVBR quality `0..127` to a perceptual masking offset in dB:
-                // q=0   -> +11.0 dB (coarser, ~32-48 kbps stereo)
-                // q=64  -> +0.4 dB  (~130-140 kbps stereo)
-                // q=91  -> -4.05 dB (~190 kbps stereo, transparent default)
-                // q=127 -> -10.0 dB (~260-320 kbps stereo, archival transparency)
-                const q_norm: f32 = @as(f32, @floatFromInt(self.tvbr_quality)) / 127.0;
-                const offset_db: f32 = 11.0 - 21.0 * q_norm;
-                const scale = std.math.pow(f32, 10.0, offset_db * 0.1);
-                return .{
-                    .threshold_scale = scale,
-                    .target_bits = null,
-                    .max_bits = self.max_frame_bits,
-                };
+            .tvbr => return .{
+                .threshold_scale = self.base_threshold_scale,
+                .target_bits = null,
+                .max_bits = self.max_frame_bits,
             },
             .cbr, .abr, .cvbr => {
                 // Demand factor from perceptual entropy (`pe` normalized around ~1000/ch) and short blocks.
@@ -209,7 +211,7 @@ pub const RateController = struct {
                     .cbr => 0.65 + 0.50 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.9),
                     .abr => 0.62 + 0.52 * std.math.clamp(pe_ratio * transient_boost, 0.55, 2.0),
                     .cvbr => 0.65 + 0.48 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.85),
-                    .tvbr => 1.0,
+                    .tvbr => unreachable,
                 };
 
                 var target = self.avg_frame_bits * demand_factor + drift_adj;
@@ -237,16 +239,8 @@ pub const RateController = struct {
                     @as(u32, @intFromFloat(cap_f64)),
                 );
 
-                // Anchor `threshold_scale` to per-channel bitrate so `prepareChannel` gates
-                // masked bands appropriately (e.g. high bitrates preserve subtle high-freq detail
-                // instead of prematurely zeroing bands at the 128k masking threshold).
-                const eff_kbps: f32 = @as(f32, @floatFromInt(self.policy.effective_per_ch_bps)) / 1000.0;
-                // 64 kbps/ch -> 0 dB, 160 kbps/ch -> -10 dB, 32 kbps/ch -> +4.5 dB.
-                const cbr_offset_db: f32 = std.math.clamp(6.0 - 0.10 * eff_kbps, -11.0, 6.0);
-                const cbr_thr_scale = std.math.pow(f32, 10.0, cbr_offset_db * 0.1);
-
                 return .{
-                    .threshold_scale = cbr_thr_scale,
+                    .threshold_scale = self.base_threshold_scale,
                     .target_bits = @intFromFloat(@round(target)),
                     .max_bits = hard_cap,
                 };

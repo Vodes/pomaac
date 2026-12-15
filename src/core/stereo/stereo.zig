@@ -25,29 +25,6 @@ pub const ms_energy_agreement: f32 = 0.9;
 const min_energy: f64 = 1e-12;
 const min_threshold: f32 = 1e-12;
 
-pub const StereoMode = enum(u2) {
-    lr = 0,
-    ms_mask = 1,
-    ms_all = 2,
-};
-
-pub const StereoDecision = struct {
-    mode: StereoMode = .lr,
-    intensity_used: bool = false,
-
-    pub fn fromMidSideInfo(ms_info: frame.MidSideInfo, intensity_used: bool) StereoDecision {
-        return .{
-            .mode = switch (ms_info.mask_present) {
-                0 => .lr,
-                1 => .ms_mask,
-                2 => .ms_all,
-                else => .lr,
-            },
-            .intensity_used = intensity_used,
-        };
-    }
-};
-
 const ActiveBandTns = struct {
     coef_res: u4,
     start_band: usize,
@@ -164,12 +141,8 @@ pub fn applyJointStereo(
     if (bands == 0) return .{};
     std.debug.assert(swb_offsets.len > bands);
 
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(left_ch.scale_factor_grouping, &group_lens)
-    else
-        1;
-    const total_bands = num_groups * bands;
+    const wg = left_ch.windowGroups();
+    const total_bands = wg.count * bands;
     std.debug.assert(total_bands <= frame.max_grouped_sfb);
 
     var ms_flags: [frame.max_grouped_sfb]u1 = @splat(0);
@@ -193,8 +166,8 @@ pub fn applyJointStereo(
     // Pass 1: Evaluate per-(group, band) energies, select & apply IS on eligible HF bands,
     // and compute L/R vs M/S perceptual bit demand on remaining bands.
     var win_base: usize = 0;
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         for (0..bands) |b| {
             const idx = g * bands + b;
             const start: usize = swb_offsets[b];
@@ -210,7 +183,7 @@ pub fn applyJointStereo(
                 right_ch.intensity_positions[idx] = 0;
             }
 
-            const stats = computeBandStats(left_spec, right_spec, is_short, win_base, g_len, start, end);
+            const stats = computeBandStats(left_spec, right_spec, win_base, g_len, start, end);
             const thr_l = @max(left_thr[idx], min_threshold);
             const thr_r = @max(right_thr[idx], min_threshold);
             const thr_l_eff = @max(thr_l * thr_scale, min_threshold);
@@ -220,19 +193,19 @@ pub fn applyJointStereo(
             // 1. Intensity Stereo on correlated high-frequency bands at low bitrates,
             //    only when L and R TNS filters match (or are inactive) on this band.
             const band_above_is_freq = (@as(u64, start) * @as(u64, sample_rate)) >= is_freq_limit;
-            const tns_compatible = tnsCompatibleForBand(
-                &left_ch.tns,
-                &right_ch.tns,
-                is_short,
-                win_base,
-                g_len,
-                b,
-                swb_offsets.len - 1,
-                max_sfb,
-                sample_rate,
-            );
-            if (is_allowed_rate and band_above_is_freq and tns_compatible and is_audible and
-                stats.e_l > min_energy and stats.e_r > min_energy)
+            if (is_allowed_rate and band_above_is_freq and is_audible and
+                stats.e_l > min_energy and stats.e_r > min_energy and
+                tnsCompatibleForBand(
+                    &left_ch.tns,
+                    &right_ch.tns,
+                    is_short,
+                    win_base,
+                    g_len,
+                    b,
+                    swb_offsets.len - 1,
+                    max_sfb,
+                    sample_rate,
+                ))
             {
                 const denom = @sqrt(stats.e_l * stats.e_r);
                 const corr: f32 = if (denom > 0.0) @floatCast(@abs(stats.dot) / denom) else 0.0;
@@ -259,7 +232,6 @@ pub fn applyJointStereo(
                     foldIntensityBand(
                         left_spec,
                         right_spec,
-                        is_short,
                         win_base,
                         g_len,
                         start,
@@ -354,8 +326,8 @@ pub fn applyJointStereo(
 
     // Pass 2: Apply M/S transform and updated thresholds to all selected bands.
     win_base = 0;
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         for (0..bands) |b| {
             const idx = g * bands + b;
             if (ms_flags[idx] == 0) continue;
@@ -363,7 +335,7 @@ pub fn applyJointStereo(
 
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
-            applyMidSideBand(left_spec, right_spec, is_short, win_base, g_len, start, end);
+            applyMidSideBand(left_spec, right_spec, win_base, g_len, start, end);
 
             left_thr[idx] = thr_m_buf[idx];
             right_thr[idx] = thr_s_buf[idx];
@@ -412,7 +384,6 @@ const BandStats = struct {
 fn computeBandStats(
     left_spec: *const [1024]f32,
     right_spec: *const [1024]f32,
-    is_short: bool,
     win_base: usize,
     g_len: usize,
     start: usize,
@@ -424,25 +395,11 @@ fn computeBandStats(
     var e_s: f64 = 0.0;
     var dot: f64 = 0.0;
 
-    if (is_short) {
-        for (0..g_len) |w| {
-            const base = (win_base + w) * 128;
-            for (start..end) |k| {
-                const l: f64 = left_spec[base + k];
-                const r: f64 = right_spec[base + k];
-                const m = 0.5 * (l + r);
-                const s = 0.5 * (l - r);
-                e_l += l * l;
-                e_r += r * r;
-                e_m += m * m;
-                e_s += s * s;
-                dot += l * r;
-            }
-        }
-    } else {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
         for (start..end) |k| {
-            const l: f64 = left_spec[k];
-            const r: f64 = right_spec[k];
+            const l: f64 = left_spec[base + k];
+            const r: f64 = right_spec[base + k];
             const m = 0.5 * (l + r);
             const s = 0.5 * (l - r);
             e_l += l * l;
@@ -465,28 +422,18 @@ fn computeBandStats(
 fn applyMidSideBand(
     left_spec: *[1024]f32,
     right_spec: *[1024]f32,
-    is_short: bool,
     win_base: usize,
     g_len: usize,
     start: usize,
     end: usize,
 ) void {
-    if (is_short) {
-        for (0..g_len) |w| {
-            const base = (win_base + w) * 128;
-            for (start..end) |k| {
-                const l = left_spec[base + k];
-                const r = right_spec[base + k];
-                left_spec[base + k] = 0.5 * (l + r);
-                right_spec[base + k] = 0.5 * (l - r);
-            }
-        }
-    } else {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
         for (start..end) |k| {
-            const l = left_spec[k];
-            const r = right_spec[k];
-            left_spec[k] = 0.5 * (l + r);
-            right_spec[k] = 0.5 * (l - r);
+            const l = left_spec[base + k];
+            const r = right_spec[base + k];
+            left_spec[base + k] = 0.5 * (l + r);
+            right_spec[base + k] = 0.5 * (l - r);
         }
     }
 }
@@ -494,7 +441,6 @@ fn applyMidSideBand(
 fn foldIntensityBand(
     left_spec: *[1024]f32,
     right_spec: *[1024]f32,
-    is_short: bool,
     win_base: usize,
     g_len: usize,
     start: usize,
@@ -502,22 +448,13 @@ fn foldIntensityBand(
     invert: f64,
     fold_scale: f64,
 ) void {
-    if (is_short) {
-        for (0..g_len) |w| {
-            const base = (win_base + w) * 128;
-            for (start..end) |k| {
-                const l: f64 = left_spec[base + k];
-                const r: f64 = right_spec[base + k];
-                left_spec[base + k] = @floatCast((l + invert * r) * fold_scale);
-                right_spec[base + k] = 0.0;
-            }
-        }
-    } else {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
         for (start..end) |k| {
-            const l: f64 = left_spec[k];
-            const r: f64 = right_spec[k];
-            left_spec[k] = @floatCast((l + invert * r) * fold_scale);
-            right_spec[k] = 0.0;
+            const l: f64 = left_spec[base + k];
+            const r: f64 = right_spec[base + k];
+            left_spec[base + k] = @floatCast((l + invert * r) * fold_scale);
+            right_spec[base + k] = 0.0;
         }
     }
 }
@@ -557,7 +494,7 @@ test "M/S stereo long block: exact ISO round-trip and bit-demand reduction on co
     for (0..max_sfb) |b| {
         const start = long_tbl.offsets[b];
         const end = long_tbl.offsets[b + 1];
-        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, start, end);
+        const stats = computeBandStats(&left_orig, &right_orig, 0, 1, start, end);
         left_thr[b] = @max(@as(f32, @floatCast(stats.e_l * 0.002)), 1.0);
         right_thr[b] = @max(@as(f32, @floatCast(stats.e_r * 0.002)), 1.0);
         const n_lines: f32 = @floatFromInt(end - start);
@@ -591,7 +528,7 @@ test "M/S stereo long block: exact ISO round-trip and bit-demand reduction on co
     for (0..max_sfb) |b| {
         const start = long_tbl.offsets[b];
         const end = long_tbl.offsets[b + 1];
-        const stats = computeBandStats(&left_spec, &right_spec, false, 0, 1, start, end);
+        const stats = computeBandStats(&left_spec, &right_spec, 0, 1, start, end);
         const n_lines: f32 = @floatFromInt(end - start);
         pe_after += bandPeBits(stats.e_l, left_thr[b], n_lines) + bandPeBits(stats.e_r, right_thr[b], n_lines);
 
@@ -635,7 +572,7 @@ test "M/S stereo mixed long block selects per-band mask and protects hard-panned
     var left_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     var right_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     for (0..max_sfb) |b| {
-        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
+        const stats = computeBandStats(&left_orig, &right_orig, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
         left_thr[b] = @max(@as(f32, @floatCast(stats.e_l * 0.003)), 1.0);
         right_thr[b] = @max(@as(f32, @floatCast(stats.e_r * 0.003)), 1.0);
     }
@@ -719,7 +656,7 @@ test "M/S stereo grouped short blocks: exact round-trip, bit reduction, and mask
             const idx = g * max_sfb + b;
             const start = short_tbl.offsets[b];
             const end = short_tbl.offsets[b + 1];
-            const stats = computeBandStats(&left_orig, &right_orig, true, win_base, group_lens[g], start, end);
+            const stats = computeBandStats(&left_orig, &right_orig, win_base, group_lens[g], start, end);
             left_thr[idx] = @max(@as(f32, @floatCast(stats.e_l * 0.002)), 1.0);
             right_thr[idx] = @max(@as(f32, @floatCast(stats.e_r * 0.002)), 1.0);
             const n_lines: f32 = @floatFromInt((end - start) * group_lens[g]);
@@ -763,7 +700,7 @@ test "M/S stereo grouped short blocks: exact round-trip, bit reduction, and mask
             const idx = g * max_sfb + b;
             const start = short_tbl.offsets[b];
             const end = short_tbl.offsets[b + 1];
-            const stats = computeBandStats(&left_spec, &right_spec, true, win_base, group_lens[g], start, end);
+            const stats = computeBandStats(&left_spec, &right_spec, win_base, group_lens[g], start, end);
             const n_lines: f32 = @floatFromInt((end - start) * group_lens[g]);
             pe_after += bandPeBits(stats.e_l, left_thr[idx], n_lines) + bandPeBits(stats.e_r, right_thr[idx], n_lines);
 
@@ -818,7 +755,7 @@ test "uncorrelated stereo stays pure L/R (mask_present == 0)" {
     var left_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     var right_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     for (0..max_sfb) |b| {
-        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
+        const stats = computeBandStats(&left_orig, &right_orig, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
         left_thr[b] = @max(@as(f32, @floatCast(stats.e_l * 0.005)), 1.0);
         right_thr[b] = @max(@as(f32, @floatCast(stats.e_r * 0.005)), 1.0);
     }
@@ -880,7 +817,7 @@ test "Intensity Stereo triggers at <= 48 kbps/ch above 6 kHz, matches ISO §4.6.
     var left_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
     var right_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
     for (0..max_sfb) |b| {
-        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
+        const stats = computeBandStats(&left_orig, &right_orig, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
         left_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_l * 0.005)), 1e-6);
         right_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_r * 0.005)), 1e-6);
     }
@@ -940,7 +877,7 @@ test "Intensity Stereo triggers at <= 48 kbps/ch above 6 kHz, matches ISO §4.6.
 
             // On non-clamped bands, verify exact ISO §4.6.8.2 reconstructed energy & polarity.
             if (b != 35 and b != 36) {
-                const orig_stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, start, end);
+                const orig_stats = computeBandStats(&left_orig, &right_orig, 0, 1, start, end);
                 const expected_cb: u4 = if (orig_stats.dot >= 0.0) 15 else 14;
                 try std.testing.expectEqual(expected_cb, cb);
 
@@ -1028,7 +965,7 @@ test "Intensity Stereo works on grouped short blocks at low bitrate" {
     for (0..num_groups) |g| {
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
-            const stats = computeBandStats(&left_orig, &right_orig, true, win_base, group_lens[g], short_tbl.offsets[b], short_tbl.offsets[b + 1]);
+            const stats = computeBandStats(&left_orig, &right_orig, win_base, group_lens[g], short_tbl.offsets[b], short_tbl.offsets[b + 1]);
             left_thr[idx] = @max(@as(f32, @floatCast(stats.e_l * 0.004)), 1.0);
             right_thr[idx] = @max(@as(f32, @floatCast(stats.e_r * 0.004)), 1.0);
         }
@@ -1114,7 +1051,7 @@ test "Intensity Stereo is suppressed when L and R TNS filters differ and allowed
     var left_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
     var right_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
     for (0..max_sfb) |b| {
-        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
+        const stats = computeBandStats(&left_orig, &right_orig, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
         left_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_l * 0.005)), 1.0);
         right_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_r * 0.005)), 1.0);
     }

@@ -34,7 +34,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "libpomaac", .module = libpomaac_mod },
         },
     });
-    c_api_static_mod.linkLibrary(pffft_lib);
 
     const libpomaac_static = b.addLibrary(.{
         .linkage = .static,
@@ -52,7 +51,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "libpomaac", .module = libpomaac_mod },
         },
     });
-    c_api_shared_mod.linkLibrary(pffft_lib);
 
     // Setting `.version` on POSIX shared libraries causes Zig to create soname
     // symlinks (`.so` -> `.so.0` -> `.so.0.1.0`), which fails without Developer
@@ -135,8 +133,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "c_flac", .module = media.c_flac },
             },
         });
-        io_mod.linkLibrary(media.dr_wav_lib);
-        io_mod.linkLibrary(media.flac_lib);
 
         const resample_mod = b.createModule(.{
             .root_source_file = b.path("src/resample/resampler.zig"),
@@ -157,7 +153,6 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "c_lsmash", .module = media.c_lsmash },
             },
         });
-        mux_mod.linkLibrary(media.lsmash_lib);
 
         const clap_dep = b.lazyDependency("clap", .{
             .target = target,

@@ -92,6 +92,21 @@ pub const MidSideInfo = struct {
     }
 };
 
+pub const WindowGroups = struct {
+    lengths: [max_short_windows]u8 = @splat(1),
+    count: usize = 1,
+
+    pub fn slice(self: *const WindowGroups) []const u8 {
+        return self.lengths[0..self.count];
+    }
+
+    pub fn winBase(self: *const WindowGroups, group: usize) usize {
+        var wb: usize = 0;
+        for (self.lengths[0..group]) |len| wb += len;
+        return wb;
+    }
+};
+
 pub const ChannelStream = struct {
     window_sequence: mdct.WindowSequence = .only_long,
     window_shape: mdct.WindowShape = .sine,
@@ -111,6 +126,14 @@ pub const ChannelStream = struct {
 
     pub fn isShort(self: *const ChannelStream) bool {
         return self.window_sequence == .eight_short;
+    }
+
+    pub fn windowGroups(self: *const ChannelStream) WindowGroups {
+        var wg: WindowGroups = .{};
+        if (self.isShort()) {
+            wg.count = decodeGroupLengths(self.scale_factor_grouping, &wg.lengths);
+        }
+        return wg;
     }
 
     pub fn resetSilent(self: *ChannelStream, seq: mdct.WindowSequence, shape: mdct.WindowShape) void {
@@ -186,33 +209,50 @@ fn writeIcsInfo(bw: *bit_writer.BitWriter, ch: *const ChannelStream) bit_writer.
     }
 }
 
+const TnsSyntax = struct {
+    num_windows: usize,
+    n_filt_bits: u6,
+    len_bits: u6,
+    order_bits: u6,
+    max_n_filt: u2,
+    max_len: u6,
+    max_order: u5,
+
+    fn forWindow(is_short: bool) TnsSyntax {
+        return if (is_short) .{
+            .num_windows = max_short_windows,
+            .n_filt_bits = 1,
+            .len_bits = 4,
+            .order_bits = 3,
+            .max_n_filt = 1,
+            .max_len = 15,
+            .max_order = 7,
+        } else .{
+            .num_windows = 1,
+            .n_filt_bits = 2,
+            .len_bits = 6,
+            .order_bits = 5,
+            .max_n_filt = 3,
+            .max_len = 63,
+            .max_order = 20,
+        };
+    }
+};
+
 pub fn countTnsBits(tns: *const TnsData, is_short: bool) u32 {
     if (!tns.present) return 1;
+    const syn = TnsSyntax.forWindow(is_short);
     var bits: u32 = 1;
-    if (is_short) {
-        for (0..max_short_windows) |w| {
-            const n_filt = tns.num_filters[w];
-            bits += 1; // n_filt (1 bit)
-            if (n_filt == 0) continue;
-            bits += 1; // coef_res (1 bit)
-            for (0..n_filt) |f| {
-                const flt = &tns.filters[w][f];
-                bits += 4 + 3; // length (4) + order (3)
-                if (flt.order == 0) continue;
-                const width = flt.coefficientWidth(tns.coef_res[w]);
-                bits += 1 + 1 + @as(u32, flt.order) * @as(u32, width);
-            }
-        }
-    } else {
-        const n_filt = tns.num_filters[0];
-        bits += 2; // n_filt (2 bits)
-        if (n_filt == 0) return bits;
+    for (0..syn.num_windows) |w| {
+        const n_filt = tns.num_filters[w];
+        bits += syn.n_filt_bits;
+        if (n_filt == 0) continue;
         bits += 1; // coef_res (1 bit)
         for (0..n_filt) |f| {
-            const flt = &tns.filters[0][f];
-            bits += 6 + 5; // length (6) + order (5)
+            const flt = &tns.filters[w][f];
+            bits += @as(u32, syn.len_bits) + @as(u32, syn.order_bits);
             if (flt.order == 0) continue;
-            const width = flt.coefficientWidth(tns.coef_res[0]);
+            const width = flt.coefficientWidth(tns.coef_res[w]);
             bits += 1 + 1 + @as(u32, flt.order) * @as(u32, width);
         }
     }
@@ -226,41 +266,19 @@ fn writeTnsData(bw: *bit_writer.BitWriter, tns: *const TnsData, is_short: bool) 
     }
     try bw.writeBits(1, 1);
 
-    if (is_short) {
-        for (0..max_short_windows) |w| {
-            const n_filt = tns.num_filters[w];
-            std.debug.assert(n_filt <= 1);
-            try bw.writeBits(n_filt, 1);
-            if (n_filt == 0) continue;
-            const res = tns.coef_res[w];
-            try bw.writeBits(if (res != 3) 1 else 0, 1);
-            for (0..n_filt) |f| {
-                const flt = &tns.filters[w][f];
-                std.debug.assert(flt.length <= 15 and flt.order <= 7);
-                try bw.writeBits(flt.length, 4);
-                try bw.writeBits(flt.order, 3);
-                if (flt.order == 0) continue;
-                const width = flt.coefficientWidth(res);
-                try bw.writeBits(if (flt.direction) 1 else 0, 1);
-                try bw.writeBits(res - width, 1); // coef_compress
-                for (flt.coefs[0..flt.order]) |c| {
-                    const bits_val: u32 = @bitCast(@as(i32, c));
-                    try bw.writeBits(bits_val, @intCast(width));
-                }
-            }
-        }
-    } else {
-        const n_filt = tns.num_filters[0];
-        std.debug.assert(n_filt <= 3);
-        try bw.writeBits(n_filt, 2);
-        if (n_filt == 0) return;
-        const res = tns.coef_res[0];
+    const syn = TnsSyntax.forWindow(is_short);
+    for (0..syn.num_windows) |w| {
+        const n_filt = tns.num_filters[w];
+        std.debug.assert(n_filt <= syn.max_n_filt);
+        try bw.writeBits(n_filt, syn.n_filt_bits);
+        if (n_filt == 0) continue;
+        const res = tns.coef_res[w];
         try bw.writeBits(if (res != 3) 1 else 0, 1);
         for (0..n_filt) |f| {
-            const flt = &tns.filters[0][f];
-            std.debug.assert(flt.length <= 63 and flt.order <= 20);
-            try bw.writeBits(flt.length, 6);
-            try bw.writeBits(flt.order, 5);
+            const flt = &tns.filters[w][f];
+            std.debug.assert(flt.length <= syn.max_len and flt.order <= syn.max_order);
+            try bw.writeBits(flt.length, syn.len_bits);
+            try bw.writeBits(flt.order, syn.order_bits);
             if (flt.order == 0) continue;
             const width = flt.coefficientWidth(res);
             try bw.writeBits(if (flt.direction) 1 else 0, 1);
@@ -337,8 +355,7 @@ pub fn countChannelStreamBits(
     include_ics_info: bool,
 ) u32 {
     const is_short = ch.isShort();
-    var group_lens: [max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short) decodeGroupLengths(ch.scale_factor_grouping, &group_lens) else 1;
+    const wg = ch.windowGroups();
     const bands: usize = ch.max_sfb;
 
     var bits: u32 = 8; // global_gain
@@ -346,36 +363,26 @@ pub fn countChannelStreamBits(
         bits += countIcsInfoBits(is_short);
     }
 
-    bits += countSectionDataBits(&ch.codebooks, num_groups, bands, is_short);
-    bits += countScalefactorDataBits(ch, num_groups);
+    bits += countSectionDataBits(&ch.codebooks, wg.count, bands, is_short);
+    bits += countScalefactorDataBits(ch, wg.count);
 
     bits += 1; // pulse_data_present = 0
     bits += countTnsBits(&ch.tns, is_short);
     bits += 1; // gain_control_data_present = 0
 
-    if (is_short) {
-        var win_base: usize = 0;
-        for (0..num_groups) |g| {
-            for (0..bands) |b| {
-                const cb = ch.codebooks[g * bands + b];
-                if (cb == 0 or cb == 14 or cb == 15) continue;
-                const start: usize = swb_offsets[b];
-                const end: usize = swb_offsets[b + 1];
-                for (0..group_lens[g]) |w| {
-                    const offset = (win_base + w) * 128;
-                    bits += huffman.spectralBandBits(cb, ch.quantized[offset + start .. offset + end]).?;
-                }
-            }
-            win_base += group_lens[g];
-        }
-    } else {
+    var win_base: usize = 0;
+    for (wg.slice(), 0..) |g_len, g| {
         for (0..bands) |b| {
-            const cb = ch.codebooks[b];
+            const cb = ch.codebooks[g * bands + b];
             if (cb == 0 or cb == 14 or cb == 15) continue;
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
-            bits += huffman.spectralBandBits(cb, ch.quantized[start..end]).?;
+            for (0..g_len) |w| {
+                const offset = (win_base + w) * 128;
+                bits += huffman.spectralBandBits(cb, ch.quantized[offset + start .. offset + end]).?;
+            }
         }
+        win_base += g_len;
     }
 
     return bits;
@@ -388,8 +395,7 @@ pub fn writeChannelStream(
     include_ics_info: bool,
 ) bit_writer.Error!void {
     const is_short = ch.isShort();
-    var group_lens: [max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short) decodeGroupLengths(ch.scale_factor_grouping, &group_lens) else 1;
+    const wg = ch.windowGroups();
     const bands: usize = ch.max_sfb;
 
     try bw.writeBits(ch.global_gain, 8);
@@ -400,7 +406,7 @@ pub fn writeChannelStream(
     // section_data
     const sect_len_bits: u6 = if (is_short) 3 else 5;
     const sect_esc: usize = if (is_short) 7 else 31;
-    for (0..num_groups) |g| {
+    for (0..wg.count) |g| {
         const base = g * bands;
         var band: usize = 0;
         while (band < bands) {
@@ -423,7 +429,7 @@ pub fn writeChannelStream(
     // scale_factor_data
     var prev_sf: i32 = ch.global_gain;
     var prev_is: i32 = 0;
-    for (0..num_groups) |g| {
+    for (0..wg.count) |g| {
         for (0..bands) |b| {
             const idx = g * bands + b;
             const cb = ch.codebooks[idx];
@@ -446,29 +452,19 @@ pub fn writeChannelStream(
     try bw.writeBits(0, 1); // gain_control_data_present
 
     // spectral_data
-    if (is_short) {
-        var win_base: usize = 0;
-        for (0..num_groups) |g| {
-            for (0..bands) |b| {
-                const cb = ch.codebooks[g * bands + b];
-                if (cb == 0 or cb == 14 or cb == 15) continue;
-                const start: usize = swb_offsets[b];
-                const end: usize = swb_offsets[b + 1];
-                for (0..group_lens[g]) |w| {
-                    const offset = (win_base + w) * 128;
-                    try huffman.writeSpectralBand(bw, cb, ch.quantized[offset + start .. offset + end]);
-                }
-            }
-            win_base += group_lens[g];
-        }
-    } else {
+    var win_base: usize = 0;
+    for (wg.slice(), 0..) |g_len, g| {
         for (0..bands) |b| {
-            const cb = ch.codebooks[b];
+            const cb = ch.codebooks[g * bands + b];
             if (cb == 0 or cb == 14 or cb == 15) continue;
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
-            try huffman.writeSpectralBand(bw, cb, ch.quantized[start..end]);
+            for (0..g_len) |w| {
+                const offset = (win_base + w) * 128;
+                try huffman.writeSpectralBand(bw, cb, ch.quantized[offset + start .. offset + end]);
+            }
         }
+        win_base += g_len;
     }
 }
 
@@ -521,12 +517,7 @@ pub fn writeCpe(
         try writeIcsInfo(bw, left);
         try bw.writeBits(ms_info.mask_present, 2);
         if (ms_info.mask_present == 1) {
-            var group_lens: [max_short_windows]u8 = @splat(1);
-            const num_groups: usize = if (left.isShort())
-                decodeGroupLengths(left.scale_factor_grouping, &group_lens)
-            else
-                1;
-            const total = num_groups * @as(usize, left.max_sfb);
+            const total = left.windowGroups().count * @as(usize, left.max_sfb);
             for (0..total) |i| {
                 try bw.writeBits(ms_info.used[i], 1);
             }
@@ -559,6 +550,10 @@ pub fn writeFillElement(bw: *bit_writer.BitWriter, payload_bytes: usize) bit_wri
     }
 }
 
+pub fn alignUp8(bits: usize) usize {
+    return ((bits + 7) / 8) * 8;
+}
+
 /// Emits one or more ISO/IEC 14496-3 `ID_FIL` zero-fill elements before `ID_END`
 /// so the final byte-aligned `raw_data_block` (including the trailing 3-bit `ID_END`)
 /// reaches `target_aligned_bits` without ever exceeding `max_aligned_bits`.
@@ -568,43 +563,26 @@ pub fn writeFillToTargetBits(
     max_aligned_bits: usize,
 ) bit_writer.Error!void {
     const cap_bits = (max_aligned_bits / 8) * 8;
-    const goal_bits = @min(((target_aligned_bits + 7) / 8) * 8, cap_bits);
+    const goal_bits = @min(alignUp8(target_aligned_bits), cap_bits);
 
     while (true) {
         const cur_raw = bw.totalBitsWritten() + 3; // includes trailing ID_END
-        const cur_aligned = ((cur_raw + 7) / 8) * 8;
-        if (cur_aligned >= goal_bits) break;
+        if (alignUp8(cur_raw) >= goal_bits) break;
 
-        const min_next_aligned = ((cur_raw + 7 + 7) / 8) * 8;
-        if (min_next_aligned > cap_bits) break;
+        const base_short = alignUp8(cur_raw + 7);
+        if (base_short > cap_bits) break;
 
-        const base_esc = ((cur_raw + 15 + 7) / 8) * 8;
-        var payload_bytes: usize = 0;
-
-        if (base_esc + 15 * 8 <= goal_bits) {
+        const base_esc = alignUp8(cur_raw + 15);
+        const payload_bytes: usize = if (base_esc + 15 * 8 <= goal_bits)
             // Escaped ID_FIL form (15-bit header + 15..269 payload bytes) fits within goal_bits.
-            const needed_p = (goal_bits - base_esc) / 8;
-            payload_bytes = std.math.clamp(needed_p, 15, max_fil_payload_bytes);
-            while (payload_bytes > 15 and ((cur_raw + 15 + payload_bytes * 8 + 7) / 8) * 8 > cap_bits) {
-                payload_bytes -= 1;
-            }
-        } else {
+            std.math.clamp((goal_bits - base_esc) / 8, 15, max_fil_payload_bytes)
+        else if (base_short >= goal_bits)
+            0
+        else
             // Short ID_FIL form (7-bit header + 0..14 payload bytes).
-            const base_short = ((cur_raw + 7 + 7) / 8) * 8;
-            if (base_short >= goal_bits) {
-                payload_bytes = 0;
-            } else {
-                const extra_bytes = (goal_bits - base_short) / 8;
-                payload_bytes = @min(extra_bytes, 14);
-            }
-            while (payload_bytes > 0 and ((cur_raw + 7 + payload_bytes * 8 + 7) / 8) * 8 > cap_bits) {
-                payload_bytes -= 1;
-            }
-        }
+            @min((goal_bits - base_short) / 8, 14);
 
-        const before_bits = bw.totalBitsWritten();
         try writeFillElement(bw, payload_bytes);
-        if (bw.totalBitsWritten() == before_bits) break;
     }
 }
 

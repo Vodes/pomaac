@@ -21,6 +21,56 @@ struct pomaac_r8b_resampler {
     }
 };
 
+static int64_t process_interleaved_impl(
+    pomaac_r8b_resampler *r,
+    const float *in_pcm,
+    size_t in_frames,
+    float *out_pcm,
+    size_t out_cap_frames
+) {
+    if (!r || !out_pcm || in_frames > r->max_in_frames) {
+        return -1;
+    }
+    if (in_frames == 0) return 0;
+
+    int out_frames = 0;
+    const uint8_t ch_count = r->channels;
+
+    for (uint8_t ch = 0; ch < ch_count; ++ch) {
+        if (in_pcm != nullptr) {
+            for (size_t i = 0; i < in_frames; ++i) {
+                r->in_scratch[i] = static_cast<double>(in_pcm[i * ch_count + ch]);
+            }
+        } else {
+            std::fill_n(r->in_scratch.data(), in_frames, 0.0);
+        }
+        double *op = nullptr;
+        const int produced = r->resamplers[ch]->process(
+            r->in_scratch.data(),
+            static_cast<int>(in_frames),
+            op
+        );
+        if (ch == 0) {
+            out_frames = produced;
+        } else if (produced != out_frames) {
+            return -1;
+        }
+        r->out_ptrs[ch] = op;
+    }
+
+    if (out_frames < 0 || static_cast<size_t>(out_frames) > out_cap_frames) {
+        return -1;
+    }
+
+    for (int i = 0; i < out_frames; ++i) {
+        for (uint8_t ch = 0; ch < ch_count; ++ch) {
+            out_pcm[static_cast<size_t>(i) * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
+        }
+    }
+
+    return static_cast<int64_t>(out_frames);
+}
+
 extern "C" {
 
 pomaac_r8b_resampler *pomaac_r8b_create(
@@ -101,43 +151,8 @@ int64_t pomaac_r8b_process_interleaved_f32(
     float *out_pcm,
     size_t out_cap_frames
 ) {
-    if (!r || !in_pcm || !out_pcm || in_frames > r->max_in_frames) {
-        return -1;
-    }
-    if (in_frames == 0) return 0;
-
-    int out_frames = 0;
-    const uint8_t ch_count = r->channels;
-
-    for (uint8_t ch = 0; ch < ch_count; ++ch) {
-        for (size_t i = 0; i < in_frames; ++i) {
-            r->in_scratch[i] = static_cast<double>(in_pcm[i * ch_count + ch]);
-        }
-        double *op = nullptr;
-        const int produced = r->resamplers[ch]->process(
-            r->in_scratch.data(),
-            static_cast<int>(in_frames),
-            op
-        );
-        if (ch == 0) {
-            out_frames = produced;
-        } else if (produced != out_frames) {
-            return -1;
-        }
-        r->out_ptrs[ch] = op;
-    }
-
-    if (static_cast<size_t>(out_frames) > out_cap_frames) {
-        return -1;
-    }
-
-    for (int i = 0; i < out_frames; ++i) {
-        for (uint8_t ch = 0; ch < ch_count; ++ch) {
-            out_pcm[static_cast<size_t>(i) * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
-        }
-    }
-
-    return static_cast<int64_t>(out_frames);
+    if (!in_pcm) return -1;
+    return process_interleaved_impl(r, in_pcm, in_frames, out_pcm, out_cap_frames);
 }
 
 int64_t pomaac_r8b_process_zeros_interleaved_f32(
@@ -146,41 +161,7 @@ int64_t pomaac_r8b_process_zeros_interleaved_f32(
     float *out_pcm,
     size_t out_cap_frames
 ) {
-    if (!r || !out_pcm || zero_in_frames > r->max_in_frames) {
-        return -1;
-    }
-    if (zero_in_frames == 0) return 0;
-
-    int out_frames = 0;
-    const uint8_t ch_count = r->channels;
-
-    for (uint8_t ch = 0; ch < ch_count; ++ch) {
-        std::fill_n(r->in_scratch.data(), zero_in_frames, 0.0);
-        double *op = nullptr;
-        const int produced = r->resamplers[ch]->process(
-            r->in_scratch.data(),
-            static_cast<int>(zero_in_frames),
-            op
-        );
-        if (ch == 0) {
-            out_frames = produced;
-        } else if (produced != out_frames) {
-            return -1;
-        }
-        r->out_ptrs[ch] = op;
-    }
-
-    if (static_cast<size_t>(out_frames) > out_cap_frames) {
-        return -1;
-    }
-
-    for (int i = 0; i < out_frames; ++i) {
-        for (uint8_t ch = 0; ch < ch_count; ++ch) {
-            out_pcm[static_cast<size_t>(i) * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
-        }
-    }
-
-    return static_cast<int64_t>(out_frames);
+    return process_interleaved_impl(r, nullptr, zero_in_frames, out_pcm, out_cap_frames);
 }
 
 } // extern "C"

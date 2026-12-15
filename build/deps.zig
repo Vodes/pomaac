@@ -7,10 +7,7 @@ pub const r8brain = @import("r8brain.zig");
 pub const lsmash = @import("lsmash.zig");
 
 pub const MediaDeps = struct {
-    dr_wav_lib: *std.Build.Step.Compile,
-    flac_lib: *std.Build.Step.Compile,
     r8brain_lib: *std.Build.Step.Compile,
-    lsmash_lib: *std.Build.Step.Compile,
     c_dr_wav: *std.Build.Module,
     c_flac: *std.Build.Module,
     c_lsmash: *std.Build.Module,
@@ -58,10 +55,7 @@ pub fn buildMedia(
     c_lsmash.linkLibrary(lsmash_lib);
 
     return .{
-        .dr_wav_lib = dr_wav_lib,
-        .flac_lib = flac_lib,
         .r8brain_lib = r8brain_lib,
-        .lsmash_lib = lsmash_lib,
         .c_dr_wav = c_dr_wav,
         .c_flac = c_flac,
         .c_lsmash = c_lsmash,

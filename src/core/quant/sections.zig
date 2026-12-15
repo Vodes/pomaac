@@ -44,11 +44,7 @@ pub fn optimizeChannelSections(
         return .{ .spectral_bits = 0, .section_bits = 0 };
     }
 
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(ch.scale_factor_grouping, &group_lens)
-    else
-        1;
+    const wg = ch.windowGroups();
 
     var total_spectral: u32 = 0;
     var total_section: u32 = 0;
@@ -63,8 +59,8 @@ pub fn optimizeChannelSections(
     var chosen_cb: [frame.max_sfb_long + 1]u4 = undefined;
 
     var win_base: usize = 0;
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         const cb_base = g * max_sfb;
 
         // 1. Precompute exact spectral bit cost per (band, codebook 0..11).
@@ -82,24 +78,14 @@ pub fn optimizeChannelSections(
 
             // Find max magnitude across all windows in this group for this band.
             var max_abs: u32 = 0;
-            if (is_short) {
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    for (ch.quantized[base + start .. base + end]) |v| {
-                        max_abs = @max(max_abs, @abs(v));
-                    }
-                }
-            } else {
-                for (ch.quantized[start..end]) |v| {
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
+                for (ch.quantized[base + start .. base + end]) |v| {
                     max_abs = @max(max_abs, @abs(v));
                 }
             }
 
-            if (max_abs == 0) {
-                band_cost[b][0] = 0;
-            } else {
-                band_cost[b][0] = inf_bits;
-            }
+            band_cost[b][0] = if (max_abs == 0) 0 else inf_bits;
 
             const min_cb = huffman.minCodebookForMaxAbs(max_abs);
             for (1..12) |cb_idx| {
@@ -109,13 +95,9 @@ pub fn optimizeChannelSections(
                     continue;
                 }
                 var bits: u32 = 0;
-                if (is_short) {
-                    for (0..g_len) |w| {
-                        const base = (win_base + w) * 128;
-                        bits += huffman.spectralBandBits(cb, ch.quantized[base + start .. base + end]).?;
-                    }
-                } else {
-                    bits = huffman.spectralBandBits(cb, ch.quantized[start..end]).?;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    bits += huffman.spectralBandBits(cb, ch.quantized[base + start .. base + end]).?;
                 }
                 band_cost[b][cb_idx] = bits;
             }
@@ -198,27 +180,26 @@ pub fn optimizeChannelSections(
     };
 }
 
-/// Trims trailing zero-codebook SFBs to reduce `max_sfb` and save section/MS header bits.
-/// For short blocks, trims only bands that are zero across ALL window groups.
-pub fn trimTrailingZeroBands(ch: *frame.ChannelStream) void {
-    const is_short = ch.isShort();
-    const old_max: usize = ch.max_sfb;
+/// Trims trailing zero-codebook SFBs jointly across `channels` (1 for SCE/LFE, 2 for
+/// common-window CPE), preserving identical `max_sfb` and group-major stride on all channels.
+fn trimTrailingZeroBandsSlice(channels: []const *frame.ChannelStream) void {
+    const first = channels[0];
+    const old_max: usize = first.max_sfb;
     if (old_max == 0) return;
 
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(ch.scale_factor_grouping, &group_lens)
-    else
-        1;
+    const num_groups = first.windowGroups().count;
 
     var new_max = old_max;
     while (new_max > 0) {
         const b = new_max - 1;
         var all_zero = true;
-        for (0..num_groups) |g| {
-            if (ch.codebooks[g * old_max + b] != 0) {
-                all_zero = false;
-                break;
+        outer: for (0..num_groups) |g| {
+            const idx = g * old_max + b;
+            for (channels) |ch| {
+                if (ch.codebooks[idx] != 0) {
+                    all_zero = false;
+                    break :outer;
+                }
             }
         }
         if (!all_zero) break;
@@ -227,9 +208,17 @@ pub fn trimTrailingZeroBands(ch: *frame.ChannelStream) void {
 
     if (new_max == old_max) return;
 
-    // Compact group-major arrays if multi-group short block.
-    compactGroupedArrays(ch, old_max, new_max, num_groups);
-    ch.max_sfb = @intCast(new_max);
+    for (channels) |ch| {
+        compactGroupedArrays(ch, old_max, new_max, num_groups);
+        ch.max_sfb = @intCast(new_max);
+    }
+}
+
+/// Trims trailing zero-codebook SFBs to reduce `max_sfb` and save section/MS header bits.
+/// For short blocks, trims only bands that are zero across ALL window groups.
+pub fn trimTrailingZeroBands(ch: *frame.ChannelStream) void {
+    const single = [_]*frame.ChannelStream{ch};
+    trimTrailingZeroBandsSlice(&single);
 }
 
 /// Trims trailing zero-codebook SFBs jointly for a common-window CPE pair (`left`, `right`),
@@ -237,36 +226,8 @@ pub fn trimTrailingZeroBands(ch: *frame.ChannelStream) void {
 pub fn trimTrailingZeroBandsPair(left: *frame.ChannelStream, right: *frame.ChannelStream) void {
     std.debug.assert(left.max_sfb == right.max_sfb);
     std.debug.assert(left.window_sequence == right.window_sequence);
-    const is_short = left.isShort();
-    const old_max: usize = left.max_sfb;
-    if (old_max == 0) return;
-
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(left.scale_factor_grouping, &group_lens)
-    else
-        1;
-
-    var new_max = old_max;
-    while (new_max > 0) {
-        const b = new_max - 1;
-        var all_zero = true;
-        for (0..num_groups) |g| {
-            const idx = g * old_max + b;
-            if (left.codebooks[idx] != 0 or right.codebooks[idx] != 0) {
-                all_zero = false;
-                break;
-            }
-        }
-        if (!all_zero) break;
-        new_max -= 1;
-    }
-
-    if (new_max == old_max) return;
-    compactGroupedArrays(left, old_max, new_max, num_groups);
-    compactGroupedArrays(right, old_max, new_max, num_groups);
-    left.max_sfb = @intCast(new_max);
-    right.max_sfb = @intCast(new_max);
+    const pair = [_]*frame.ChannelStream{ left, right };
+    trimTrailingZeroBandsSlice(&pair);
 }
 
 fn compactGroupedArrays(ch: *frame.ChannelStream, old_max: usize, new_max: usize, num_groups: usize) void {

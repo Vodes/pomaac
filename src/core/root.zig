@@ -11,9 +11,6 @@ pub const fft = struct {
     pub const reference = @import("fft/reference.zig");
 };
 pub const tables = @import("tables/root.zig");
-pub const filter = struct {
-    pub const fir = @import("filter/fir.zig");
-};
 pub const mdct = @import("mdct/mdct.zig");
 pub const psy = @import("psy/model.zig");
 pub const tns = @import("tns/tns.zig");

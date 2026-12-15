@@ -210,6 +210,11 @@ pub const FlacReader = struct {
         return written_samples / ch;
     }
 
+    fn abortWrite(ctx: *DecodeContext) c.FLAC__StreamDecoderWriteStatus {
+        ctx.had_error = true;
+        return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+
     fn writeCallback(
         _: ?*const c.FLAC__StreamDecoder,
         frame: ?*const c.FLAC__Frame,
@@ -217,40 +222,22 @@ pub const FlacReader = struct {
         client_data: ?*anyopaque,
     ) callconv(.c) c.FLAC__StreamDecoderWriteStatus {
         const ctx: *DecodeContext = @ptrCast(@alignCast(client_data orelse return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT));
-        const fr = frame orelse {
-            ctx.had_error = true;
-            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-        };
+        const fr = frame orelse return abortWrite(ctx);
 
         const blocksize: usize = fr.header.blocksize;
         const channels: usize = fr.header.channels;
-        if (channels == 0 or channels != ctx.info.channels) {
-            ctx.had_error = true;
-            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-        }
+        if (channels == 0 or channels != ctx.info.channels) return abortWrite(ctx);
 
-        const inv_scale = pcmInvScale(fr.header.bits_per_sample) orelse {
-            ctx.had_error = true;
-            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-        };
+        const inv_scale = pcmInvScale(fr.header.bits_per_sample) orelse return abortWrite(ctx);
 
         if (blocksize > 0) {
-            if (buffer == null) {
-                ctx.had_error = true;
-                return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-            }
+            if (buffer == null) return abortWrite(ctx);
             for (0..channels) |ch| {
-                if (buffer[ch] == null) {
-                    ctx.had_error = true;
-                    return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-                }
+                if (buffer[ch] == null) return abortWrite(ctx);
             }
         }
 
-        ctx.pcm_queue.ensureUnusedCapacity(ctx.allocator, blocksize * channels) catch {
-            ctx.had_error = true;
-            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
-        };
+        ctx.pcm_queue.ensureUnusedCapacity(ctx.allocator, blocksize * channels) catch return abortWrite(ctx);
 
         for (0..blocksize) |i| {
             for (0..channels) |ch| {

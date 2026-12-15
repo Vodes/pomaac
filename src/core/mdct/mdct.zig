@@ -84,8 +84,6 @@ pub fn buildLongAnalysisInput(
     const prev_short = shortHalfWindow(prev_shape);
     const curr_short = shortHalfWindow(curr_shape);
 
-    @memset(out, 0.0);
-
     switch (sequence) {
         .only_long, .eight_short => {
             for (0..long_block_len) |i| {
@@ -104,10 +102,10 @@ pub fn buildLongAnalysisInput(
                 out[long_block_len + short_context_offset + i] =
                     current[short_context_offset + i] * curr_short[short_block_len - 1 - i];
             }
-            // Remaining 448 tail samples stay zero.
+            @memset(out[long_block_len + short_context_offset + short_block_len ..], 0.0);
         },
         .long_stop => {
-            // Leading 448 samples stay zero.
+            @memset(out[0..short_context_offset], 0.0);
             for (0..short_block_len) |i| {
                 out[short_context_offset + i] =
                     previous[short_context_offset + i] * prev_short[i];

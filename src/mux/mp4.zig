@@ -1,7 +1,7 @@
 //! M4A/MP4 container muxer backed by L-SMASH (ISC-licensed pure C99).
 //! Supports streaming AAC-LC access units, ISO `edts`/`elst` gapless edit lists,
-//! `sbgp`/`sgpd` roll-distance, iTunes `ilst` metadata, `iTunSMPB` gapless tags,
-//! chapters, and cover artwork.
+//! `sbgp`/`sgpd` roll-distance, iTunes `ilst` text/track/disc metadata, and
+//! `iTunSMPB` gapless tags.
 
 const std = @import("std");
 const c = @import("c_lsmash");
@@ -28,7 +28,6 @@ pub const Mp4Muxer = struct {
     file_param: c.lsmash_file_parameters_t,
     track_id: u32,
     sample_entry: u32,
-    sample_rate: u32,
     frame_size: u32,
     next_dts: u64 = 0,
     finished: bool = false,
@@ -96,25 +95,22 @@ pub const Mp4Muxer = struct {
         audio_summary.samples_in_frame = stream_info.frame_size_samples;
         audio_summary.sbr_mode = c.MP4A_AAC_SBR_NOT_SPECIFIED;
 
-        if (asc_bytes) |asc| {
-            if (asc.len > 0) {
-                const cs: *c.lsmash_codec_specific_t = c.lsmash_create_codec_specific_data(
-                    c.LSMASH_CODEC_SPECIFIC_DATA_TYPE_MP4SYS_DECODER_CONFIG,
-                    c.LSMASH_CODEC_SPECIFIC_FORMAT_STRUCTURED,
-                ) orelse return error.OutOfMemory;
-                defer c.lsmash_destroy_codec_specific_data(cs);
+        const asc: []const u8 = asc_bytes orelse &.{};
+        if (asc.len > 0) {
+            const cs: *c.lsmash_codec_specific_t = c.lsmash_create_codec_specific_data(
+                c.LSMASH_CODEC_SPECIFIC_DATA_TYPE_MP4SYS_DECODER_CONFIG,
+                c.LSMASH_CODEC_SPECIFIC_FORMAT_STRUCTURED,
+            ) orelse return error.OutOfMemory;
+            defer c.lsmash_destroy_codec_specific_data(cs);
 
-                const structured = cs.data.structured orelse return error.SetupFailed;
-                const param: *c.lsmash_mp4sys_decoder_parameters_t = @ptrCast(@alignCast(structured));
-                param.objectTypeIndication = c.MP4SYS_OBJECT_TYPE_Audio_ISO_14496_3;
-                param.streamType = c.MP4SYS_STREAM_TYPE_AudioStream;
-                if (c.lsmash_set_mp4sys_decoder_specific_info(param, @constCast(asc.ptr), @intCast(asc.len)) < 0) {
-                    return error.SetupFailed;
-                }
-                if (c.lsmash_add_codec_specific_data(raw_summary, cs) < 0) {
-                    return error.SetupFailed;
-                }
-            } else if (c.lsmash_setup_AudioSpecificConfig(audio_summary) < 0) {
+            const structured = cs.data.structured orelse return error.SetupFailed;
+            const param: *c.lsmash_mp4sys_decoder_parameters_t = @ptrCast(@alignCast(structured));
+            param.objectTypeIndication = c.MP4SYS_OBJECT_TYPE_Audio_ISO_14496_3;
+            param.streamType = c.MP4SYS_STREAM_TYPE_AudioStream;
+            if (c.lsmash_set_mp4sys_decoder_specific_info(param, @constCast(asc.ptr), @intCast(asc.len)) < 0) {
+                return error.SetupFailed;
+            }
+            if (c.lsmash_add_codec_specific_data(raw_summary, cs) < 0) {
                 return error.SetupFailed;
             }
         } else if (c.lsmash_setup_AudioSpecificConfig(audio_summary) < 0) {
@@ -130,7 +126,6 @@ pub const Mp4Muxer = struct {
             .file_param = file_param,
             .track_id = track_id,
             .sample_entry = @intCast(entry),
-            .sample_rate = stream_info.sample_rate,
             .frame_size = stream_info.frame_size_samples,
         };
     }
@@ -277,17 +272,7 @@ fn readAllFileForTest(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, nam
     defer f.close(io);
     var rbuf: [4096]u8 = undefined;
     var reader = f.reader(io, &rbuf);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var chunk: [1]u8 = undefined;
-    while (true) {
-        reader.interface.readSliceAll(&chunk) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => return err,
-        };
-        try out.append(alloc, chunk[0]);
-    }
-    return out.toOwnedSlice(alloc);
+    return try reader.interface.allocRemaining(alloc, .unlimited);
 }
 
 test "L-SMASH muxes a valid M4A container with ASC, gapless edit list, iTunSMPB, and trkn/disk tags" {

@@ -17,8 +17,6 @@ pub const ChannelQuantScratch = struct {
     is_neg: [1024]bool = @splat(false),
     /// Per-(group, band) total spectral energy `sum(X[k]^2)`.
     band_energy: [max_grouped_sfb]f32 = @splat(0.0),
-    /// Per-(group, band) sum of `sqrt(|X[k]|)` used for analytical noise seeding.
-    band_sum_sqrt: [max_grouped_sfb]f32 = @splat(0.0),
     /// Per-(group, band) minimum legal scalefactor preventing `|q| > 8191`.
     band_min_sf: [max_grouped_sfb]u8 = @splat(0),
     /// Per-(group, band) base psychoacoustic scalefactor before global offset.
@@ -28,6 +26,69 @@ pub const ChannelQuantScratch = struct {
     /// Per-(group, band) count of spectral lines in band (including group multiplier).
     band_lines: [max_grouped_sfb]u16 = @splat(0),
 };
+
+inline fn finiteOrZero(x: f32) f32 {
+    return if (std.math.isFinite(x)) x else 0.0;
+}
+
+fn zeroBand(quantized: *[1024]i16, win_base: usize, g_len: usize, start: usize, end: usize) void {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
+        @memset(quantized[base + start .. base + end], 0);
+    }
+}
+
+fn bandHasNonZero(quantized: *const [1024]i16, win_base: usize, g_len: usize, start: usize, end: usize) bool {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
+        for (quantized[base + start .. base + end]) |v| {
+            if (v != 0) return true;
+        }
+    }
+    return false;
+}
+
+fn requantizeBand(
+    quantized: *[1024]i16,
+    scratch: *const ChannelQuantScratch,
+    win_base: usize,
+    g_len: usize,
+    start: usize,
+    end: usize,
+    sf: u8,
+) bool {
+    var any_nz = false;
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
+        for (start..end) |k| {
+            const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
+            quantized[base + k] = q;
+            if (q != 0) any_nz = true;
+        }
+    }
+    return any_nz;
+}
+
+/// Enforces `|sfs[i] - sfs[i-1]| <= 60` by strictly lifting overly-low neighbors
+/// so no band ever drops below its `band_min_sf`. Returns true if any entry changed.
+fn enforceSfDeltaBounds(sfs: []i32) bool {
+    if (sfs.len <= 1) return false;
+    var changed = false;
+    var i: usize = sfs.len - 1;
+    while (i > 0) : (i -= 1) {
+        if (sfs[i - 1] < sfs[i] - 60) {
+            sfs[i - 1] = sfs[i] - 60;
+            changed = true;
+        }
+    }
+    for (1..sfs.len) |j| {
+        if (sfs[j] < sfs[j - 1] - 60) {
+            sfs[j] = sfs[j - 1] - 60;
+            changed = true;
+        }
+    }
+    return changed;
+}
 
 pub const ChannelQuantInput = struct {
     /// MDCT spectrum (`1024` lines; for short blocks, `window * 128 + k`).
@@ -49,42 +110,16 @@ pub fn prepareChannel(
     scratch: *ChannelQuantScratch,
     threshold_scale: f32,
 ) bool {
-    const is_short = ch.isShort();
     const max_sfb: usize = input.max_sfb;
     ch.max_sfb = input.max_sfb;
 
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(ch.scale_factor_grouping, &group_lens)
-    else
-        1;
-
-    // Precompute |X|^(3/4) and sign once per line (up to highest active line).
-    const max_line: usize = if (max_sfb > 0) input.swb_offsets[max_sfb] else 0;
-    if (is_short) {
-        for (0..8) |w| {
-            const base = w * 128;
-            for (0..max_line) |k| {
-                const raw_x = input.spectrum[base + k];
-                const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
-                scratch.is_neg[base + k] = x < 0.0;
-                scratch.abs_pow34[base + k] = quant_tables.pow34(@abs(x));
-            }
-        }
-    } else {
-        for (0..max_line) |k| {
-            const raw_x = input.spectrum[k];
-            const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
-            scratch.is_neg[k] = x < 0.0;
-            scratch.abs_pow34[k] = quant_tables.pow34(@abs(x));
-        }
-    }
+    const wg = ch.windowGroups();
 
     var any_active = false;
     var win_base: usize = 0;
 
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
             const existing_cb = ch.codebooks[idx];
@@ -107,33 +142,24 @@ pub fn prepareChannel(
             var sum_sqrt: f32 = 0.0;
             var peak_pow34: f32 = 0.0;
 
-            if (is_short) {
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    for (start..end) |k| {
-                        const raw_x = input.spectrum[base + k];
-                        const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
-                        const ax = @abs(x);
-                        energy += x * x;
-                        sum_sqrt += @sqrt(ax);
-                        peak_pow34 = @max(peak_pow34, scratch.abs_pow34[base + k]);
-                    }
-                }
-            } else {
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
                 for (start..end) |k| {
-                    const raw_x = input.spectrum[k];
-                    const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
+                    const x = finiteOrZero(input.spectrum[base + k]);
                     const ax = @abs(x);
+                    const s = @sqrt(ax);
+                    const p34 = s * @sqrt(s);
+                    scratch.is_neg[base + k] = x < 0.0;
+                    scratch.abs_pow34[base + k] = p34;
                     energy += x * x;
-                    sum_sqrt += @sqrt(ax);
-                    peak_pow34 = @max(peak_pow34, scratch.abs_pow34[k]);
+                    sum_sqrt += s;
+                    peak_pow34 = @max(peak_pow34, p34);
                 }
             }
 
             if (!std.math.isFinite(energy)) energy = std.math.floatMax(f32);
             if (!std.math.isFinite(sum_sqrt)) sum_sqrt = std.math.floatMax(f32);
             scratch.band_energy[idx] = energy;
-            scratch.band_sum_sqrt[idx] = sum_sqrt;
             const min_sf = quant_tables.minScalefactorForPeakPow34(peak_pow34);
             scratch.band_min_sf[idx] = min_sf;
 
@@ -163,18 +189,18 @@ pub fn prepareChannel(
                 // Quick local refinement (up to 4 steps) against exact quantized noise energy
                 // so the seed matches the masking threshold closely before global rate search.
                 var best_sf: u8 = @intCast(sf_est);
-                var err = bandDistortion(input.spectrum, scratch, is_short, win_base, g_len, start, end, best_sf);
+                var err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, best_sf);
                 var step: usize = 0;
                 while (step < 5) : (step += 1) {
                     if (err > thr and best_sf > min_sf) {
                         const cand = best_sf - 1;
-                        const cand_err = bandDistortion(input.spectrum, scratch, is_short, win_base, g_len, start, end, cand);
+                        const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
                         best_sf = cand;
                         err = cand_err;
                         if (err <= thr) break;
                     } else if (err < thr * 0.72 and best_sf < 255) {
                         const cand = best_sf + 1;
-                        const cand_err = bandDistortion(input.spectrum, scratch, is_short, win_base, g_len, start, end, cand);
+                        const cand_err = bandDistortion(input.spectrum, scratch, win_base, g_len, start, end, cand);
                         if (cand_err <= thr) {
                             best_sf = cand;
                             err = cand_err;
@@ -196,7 +222,7 @@ pub fn prepareChannel(
         ch.global_gain = 104;
         @memset(&ch.quantized, 0);
         // Preserve any IS bands only if present (otherwise empty channel).
-        for (0..num_groups * max_sfb) |i| {
+        for (0..wg.count * max_sfb) |i| {
             if (ch.codebooks[i] != 14 and ch.codebooks[i] != 15) {
                 ch.codebooks[i] = 0;
                 ch.scalefactors[i] = 104;
@@ -208,7 +234,7 @@ pub fn prepareChannel(
     // Joint Viterbi scalefactor RD trellis across active bands:
     // balances spectral Huffman bits, differential scalefactor bits, and perceptual
     // distortion so codebook jumps and sawtooth scalefactor deltas are smoothed away.
-    smoothBaseScalefactors(input, scratch, is_short, &group_lens, num_groups, threshold_scale);
+    smoothBaseScalefactors(input, scratch, wg, threshold_scale);
     return true;
 }
 
@@ -217,7 +243,6 @@ pub fn prepareChannel(
 fn evalBandRateDistortion(
     spectrum: *const [1024]f32,
     scratch: *const ChannelQuantScratch,
-    is_short: bool,
     win_base: usize,
     g_len: usize,
     start: usize,
@@ -229,27 +254,15 @@ fn evalBandRateDistortion(
     var dist: f32 = 0.0;
     var max_abs: u32 = 0;
 
-    if (is_short) {
-        for (0..g_len) |w| {
-            const base = (win_base + w) * 128;
-            for (start..end) |k| {
-                const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
-                q_buf[count] = q;
-                count += 1;
-                const aq: u32 = @abs(q);
-                if (aq > max_abs) max_abs = aq;
-                const d = spectrum[base + k] - quant_tables.dequantizeLine(q, sf);
-                dist += d * d;
-            }
-        }
-    } else {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
         for (start..end) |k| {
-            const q = quant_tables.quantizeLine(scratch.abs_pow34[k], scratch.is_neg[k], sf);
+            const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
             q_buf[count] = q;
             count += 1;
             const aq: u32 = @abs(q);
             if (aq > max_abs) max_abs = aq;
-            const d = spectrum[k] - quant_tables.dequantizeLine(q, sf);
+            const d = spectrum[base + k] - quant_tables.dequantizeLine(q, sf);
             dist += d * d;
         }
     }
@@ -276,9 +289,7 @@ fn evalBandRateDistortion(
 fn smoothBaseScalefactors(
     input: ChannelQuantInput,
     scratch: *ChannelQuantScratch,
-    is_short: bool,
-    group_lens: *const [frame.max_short_windows]u8,
-    num_groups: usize,
+    wg: frame.WindowGroups,
     threshold_scale: f32,
 ) void {
     const max_sfb: usize = input.max_sfb;
@@ -291,8 +302,8 @@ fn smoothBaseScalefactors(
     var n_active: usize = 0;
 
     var win_base: usize = 0;
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
             if (!scratch.band_active[idx]) continue;
@@ -330,7 +341,6 @@ fn smoothBaseScalefactors(
             const rd = evalBandRateDistortion(
                 input.spectrum,
                 scratch,
-                is_short,
                 active_win_base[a],
                 active_g_len[a],
                 start,
@@ -395,7 +405,6 @@ fn smoothBaseScalefactors(
 fn bandDistortion(
     spectrum: *const [1024]f32,
     scratch: *const ChannelQuantScratch,
-    is_short: bool,
     win_base: usize,
     g_len: usize,
     start: usize,
@@ -403,21 +412,12 @@ fn bandDistortion(
     sf: u8,
 ) f32 {
     var dist: f32 = 0.0;
-    if (is_short) {
-        for (0..g_len) |w| {
-            const base = (win_base + w) * 128;
-            for (start..end) |k| {
-                const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
-                const recon = quant_tables.dequantizeLine(q, sf);
-                const d = spectrum[base + k] - recon;
-                dist += d * d;
-            }
-        }
-    } else {
+    for (0..g_len) |w| {
+        const base = (win_base + w) * 128;
         for (start..end) |k| {
-            const q = quant_tables.quantizeLine(scratch.abs_pow34[k], scratch.is_neg[k], sf);
+            const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
             const recon = quant_tables.dequantizeLine(q, sf);
-            const d = spectrum[k] - recon;
+            const d = spectrum[base + k] - recon;
             dist += d * d;
         }
     }
@@ -435,15 +435,10 @@ pub fn quantizeChannelAtOffset(
     delta_sf: i32,
     include_ics_info: bool,
 ) u32 {
-    const is_short = ch.isShort();
     const max_sfb: usize = input.max_sfb;
     ch.max_sfb = input.max_sfb;
 
-    var group_lens: [frame.max_short_windows]u8 = @splat(1);
-    const num_groups: usize = if (is_short)
-        frame.decodeGroupLengths(ch.scale_factor_grouping, &group_lens)
-    else
-        1;
+    const wg = ch.windowGroups();
 
     @memset(&ch.quantized, 0);
 
@@ -454,7 +449,7 @@ pub fn quantizeChannelAtOffset(
     var active_sfs: [max_grouped_sfb]i32 = undefined;
     var active_count: usize = 0;
 
-    for (0..num_groups) |g| {
+    for (0..wg.count) |g| {
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
             const existing_cb = ch.codebooks[idx];
@@ -469,21 +464,7 @@ pub fn quantizeChannelAtOffset(
         }
     }
 
-    if (active_count > 1) {
-        // Backward pass: lift earlier bands so we never clamp a later loud band below its `min_sf`.
-        var i: usize = active_count - 1;
-        while (i > 0) : (i -= 1) {
-            if (active_sfs[i - 1] < active_sfs[i] - 60) {
-                active_sfs[i - 1] = active_sfs[i] - 60;
-            }
-        }
-        // Forward pass: lift later quiet bands within 60 of an earlier loud band.
-        for (1..active_count) |j| {
-            if (active_sfs[j] < active_sfs[j - 1] - 60) {
-                active_sfs[j] = active_sfs[j - 1] - 60;
-            }
-        }
-    }
+    _ = enforceSfDeltaBounds(active_sfs[0..active_count]);
 
     // Write target scalefactors back into a lookup array for quantization.
     var planned_sf: [max_grouped_sfb]u8 = @splat(104);
@@ -501,8 +482,8 @@ pub fn quantizeChannelAtOffset(
     var nonzero_count: usize = 0;
 
     var win_base: usize = 0;
-    for (0..num_groups) |g| {
-        const g_len: usize = if (is_short) group_lens[g] else 1;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
             const existing_cb = ch.codebooks[idx];
@@ -520,31 +501,17 @@ pub fn quantizeChannelAtOffset(
             var any_nonzero = false;
             var max_abs_q: i32 = 0;
             var band_dist: f32 = 0.0;
-            if (is_short) {
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    for (start..end) |k| {
-                        const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
-                        ch.quantized[base + k] = q;
-                        if (q != 0) {
-                            any_nonzero = true;
-                            const aq: i32 = @abs(q);
-                            if (aq > max_abs_q) max_abs_q = aq;
-                        }
-                        const d = input.spectrum[base + k] - quant_tables.dequantizeLine(q, sf_u8);
-                        band_dist += d * d;
-                    }
-                }
-            } else {
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
                 for (start..end) |k| {
-                    const q = quant_tables.quantizeLine(scratch.abs_pow34[k], scratch.is_neg[k], sf_u8);
-                    ch.quantized[k] = q;
+                    const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
+                    ch.quantized[base + k] = q;
                     if (q != 0) {
                         any_nonzero = true;
                         const aq: i32 = @abs(q);
                         if (aq > max_abs_q) max_abs_q = aq;
                     }
-                    const d = input.spectrum[k] - quant_tables.dequantizeLine(q, sf_u8);
+                    const d = input.spectrum[base + k] - quant_tables.dequantizeLine(q, sf_u8);
                     band_dist += d * d;
                 }
             }
@@ -553,14 +520,7 @@ pub fn quantizeChannelAtOffset(
             // quantized distortion is >= 95% of the band's total energy (< 0.22 dB SNR),
             // zeroing saves spectral + scalefactor + section bits without creating HF holes.
             if (any_nonzero and max_abs_q <= 1 and band_dist >= 0.95 * scratch.band_energy[idx]) {
-                if (is_short) {
-                    for (0..g_len) |w| {
-                        const base = (win_base + w) * 128;
-                        @memset(ch.quantized[base + start .. base + end], 0);
-                    }
-                } else {
-                    @memset(ch.quantized[start..end], 0);
-                }
+                zeroBand(&ch.quantized, win_base, g_len, start, end);
                 any_nonzero = false;
             }
 
@@ -583,25 +543,9 @@ pub fn quantizeChannelAtOffset(
     // making its neighbors newly adjacent, so iterate until a pass zeros no further bands
     // (converges in <= initial nonzero_count iterations).
     while (nonzero_count > 1) {
-        var needs_requant = false;
         var orig_sfs: [max_grouped_sfb]i32 = undefined;
         @memcpy(orig_sfs[0..nonzero_count], nonzero_sfs[0..nonzero_count]);
-
-        var i: usize = nonzero_count - 1;
-        while (i > 0) : (i -= 1) {
-            if (nonzero_sfs[i - 1] < nonzero_sfs[i] - 60) {
-                nonzero_sfs[i - 1] = nonzero_sfs[i] - 60;
-                needs_requant = true;
-            }
-        }
-        for (1..nonzero_count) |j| {
-            if (nonzero_sfs[j] < nonzero_sfs[j - 1] - 60) {
-                nonzero_sfs[j] = nonzero_sfs[j - 1] - 60;
-                needs_requant = true;
-            }
-        }
-
-        if (!needs_requant) break;
+        if (!enforceSfDeltaBounds(nonzero_sfs[0..nonzero_count])) break;
 
         var new_nonzero_count: usize = 0;
         var any_zeroed = false;
@@ -620,31 +564,12 @@ pub fn quantizeChannelAtOffset(
             const sf_u8: u8 = @intCast(std.math.clamp(nonzero_sfs[k], 0, 255));
             ch.scalefactors[idx] = sf_u8;
 
-            var wb: usize = 0;
-            for (0..g) |gg| wb += if (is_short) group_lens[gg] else 1;
-            const g_len: usize = if (is_short) group_lens[g] else 1;
+            const wb = wg.winBase(g);
+            const g_len: usize = wg.lengths[g];
             const start: usize = input.swb_offsets[b];
             const end: usize = input.swb_offsets[b + 1];
 
-            var any_nz = false;
-            if (is_short) {
-                for (0..g_len) |w| {
-                    const base = (wb + w) * 128;
-                    for (start..end) |line| {
-                        const q = quant_tables.quantizeLine(scratch.abs_pow34[base + line], scratch.is_neg[base + line], sf_u8);
-                        ch.quantized[base + line] = q;
-                        if (q != 0) any_nz = true;
-                    }
-                }
-            } else {
-                for (start..end) |line| {
-                    const q = quant_tables.quantizeLine(scratch.abs_pow34[line], scratch.is_neg[line], sf_u8);
-                    ch.quantized[line] = q;
-                    if (q != 0) any_nz = true;
-                }
-            }
-
-            if (any_nz) {
+            if (requantizeBand(&ch.quantized, scratch, wb, g_len, start, end, sf_u8)) {
                 nonzero_indices[new_nonzero_count] = idx;
                 nonzero_sfs[new_nonzero_count] = sf_u8;
                 new_nonzero_count += 1;
@@ -660,7 +585,7 @@ pub fn quantizeChannelAtOffset(
 
     // Set `global_gain` to the first surviving non-zero band's scalefactor.
     var first_sf: ?u8 = null;
-    for (0..num_groups * max_sfb) |idx| {
+    for (0..wg.count * max_sfb) |idx| {
         const cb = ch.codebooks[idx];
         if (cb != 0 and cb != 14 and cb != 15) {
             first_sf = ch.scalefactors[idx];
@@ -671,7 +596,7 @@ pub fn quantizeChannelAtOffset(
 
     // Remember which bands genuinely had non-zero lines BEFORE section DP.
     var had_nonzero: [max_grouped_sfb]bool = @splat(false);
-    for (0..num_groups * max_sfb) |idx| {
+    for (0..wg.count * max_sfb) |idx| {
         const cb = ch.codebooks[idx];
         had_nonzero[idx] = (cb != 0 and cb != 14 and cb != 15);
     }
@@ -681,7 +606,7 @@ pub fn quantizeChannelAtOffset(
 
     // Sync scalefactors ONLY for zero-coefficient bands that DP merged into a non-zero
     // section (setting their sf == prev_sf costs 1 bit and has zero effect on decoded audio).
-    syncMergedZeroScalefactors(ch, &had_nonzero, num_groups);
+    syncMergedZeroScalefactors(ch, &had_nonzero, wg.count);
 
     return frame.countChannelStreamBits(ch, input.swb_offsets, include_ics_info);
 }
@@ -712,6 +637,54 @@ fn syncMergedZeroScalefactors(
         }
     }
 }
+
+const JointEvalCtx = struct {
+    channels: []*frame.ChannelStream,
+    inputs: []const ChannelQuantInput,
+    scratches: []const ChannelQuantScratch,
+    include_ics_info: []const bool,
+    fixed_overhead_bits: u32,
+
+    fn eval(self: JointEvalCtx, delta: i32) u32 {
+        var bits: u32 = self.fixed_overhead_bits;
+        for (self.channels, self.inputs, self.scratches, self.include_ics_info) |ch, inp, *sc, inc| {
+            bits += quantizeChannelAtOffset(ch, inp, sc, delta, inc);
+        }
+        return bits;
+    }
+
+    /// Binary search invariant: `hi` is feasible (`<= limit` if possible), `lo` is finer (`> limit`).
+    fn searchDelta(self: JointEvalCtx, lo_init: i32, hi_init: i32, limit: u32) i32 {
+        var lo = lo_init;
+        var hi = hi_init;
+        while (lo + 1 < hi) {
+            const mid = @divFloor(lo + hi, 2);
+            if (self.eval(mid) <= limit) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return hi;
+    }
+
+    /// Enforces `<= max_bits` by searching coarsening offsets up to 255 and falling back
+    /// to progressive high-band zeroing if even `delta = 255` exceeds `max_bits`.
+    fn capToMaxBits(self: JointEvalCtx, start_delta: i32, max_bits: u32) u32 {
+        if (start_delta < 255) {
+            const chosen = self.searchDelta(start_delta, 255, max_bits);
+            const capped_bits = self.eval(chosen);
+            if (capped_bits <= max_bits) return capped_bits;
+        }
+        return enforceMaxBitsFallback(
+            self.channels,
+            self.inputs,
+            self.include_ics_info,
+            self.fixed_overhead_bits,
+            max_bits,
+        );
+    }
+};
 
 /// Solves a single channel (SCE/LFE) or a set of channels jointly to meet
 /// `target_bits` (for CBR/ABR/CVBR) or `delta_sf = 0` capped by `max_bits` (for TVBR).
@@ -746,46 +719,19 @@ pub fn quantizeChannelsJoint(
         return total;
     }
 
-    const evalAt = struct {
-        fn eval(
-            chs: []*frame.ChannelStream,
-            inps: []const ChannelQuantInput,
-            scs: []const ChannelQuantScratch,
-            incs: []const bool,
-            overhead: u32,
-            delta: i32,
-        ) u32 {
-            var bits: u32 = overhead;
-            for (chs, inps, scs, incs) |ch, inp, *sc, inc| {
-                bits += quantizeChannelAtOffset(ch, inp, sc, delta, inc);
-            }
-            return bits;
-        }
-    }.eval;
+    const ctx: JointEvalCtx = .{
+        .channels = channels,
+        .inputs = inputs,
+        .scratches = scratches,
+        .include_ics_info = include_ics_info,
+        .fixed_overhead_bits = fixed_overhead_bits,
+    };
 
     // 1. TVBR mode (`target_bits == null`): evaluate at `delta = 0`, only coarsen if > `max_bits`.
     if (target_bits == null) {
-        const bits0 = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, 0);
-        if (bits0 <= max_bits) {
-            return bits0;
-        }
-        // Exceeded hard AAC frame cap: binary search `delta > 0` up to 255 to fit `<= max_bits`.
-        var lo: i32 = 0;
-        var hi: i32 = 255;
-        while (lo + 1 < hi) {
-            const mid = @divFloor(lo + hi, 2);
-            const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, mid);
-            if (b <= max_bits) {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        const capped_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, hi);
-        if (capped_bits > max_bits) {
-            return enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
-        }
-        return capped_bits;
+        const bits0 = ctx.eval(0);
+        if (bits0 <= max_bits) return bits0;
+        return ctx.capToMaxBits(0, max_bits);
     }
 
     // 2. Bitrate-targeted mode (`CBR` / `ABR` / `CVBR`):
@@ -793,7 +739,7 @@ pub fn quantizeChannelsJoint(
     const goal = @min(target_bits.?, max_bits);
 
     // Evaluate at `delta = 0` first to pick search direction quickly.
-    const bits0 = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, 0);
+    const bits0 = ctx.eval(0);
 
     var lo: i32 = -64;
     var hi: i32 = 255;
@@ -803,8 +749,7 @@ pub fn quantizeChannelsJoint(
         hi = 0;
         lo = -8;
         while (lo > -64) {
-            const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, lo);
-            if (b > goal) break;
+            if (ctx.eval(lo) > goal) break;
             hi = lo;
             lo *= 2;
         }
@@ -814,57 +759,27 @@ pub fn quantizeChannelsJoint(
         lo = 0;
         hi = 8;
         while (hi < 255) {
-            const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, hi);
-            if (b <= goal) break;
+            if (ctx.eval(hi) <= goal) break;
             lo = hi;
             hi = @min(hi * 2, 255);
         }
     }
 
-    // Binary search invariant: `hi` is feasible (`<= goal` if possible), `lo` is finer (`> goal`).
-    while (lo + 1 < hi) {
-        const mid = @divFloor(lo + hi, 2);
-        const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, mid);
-        if (b <= goal) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-
-    // Check if `lo` fits within `max_bits` and is closer to `goal` (allowed slight overshoot within reservoir).
-    var chosen = hi;
-    var final_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen);
-    if (final_bits > max_bits and chosen < 255) {
-        // Safety fallback to strictly enforce hard ISO frame bit cap.
-        var cap_hi: i32 = 255;
-        var cap_lo: i32 = chosen;
-        while (cap_lo + 1 < cap_hi) {
-            const mid = @divFloor(cap_lo + cap_hi, 2);
-            const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, mid);
-            if (b <= max_bits) {
-                cap_hi = mid;
-            } else {
-                cap_lo = mid;
-            }
-        }
-        chosen = cap_hi;
-        final_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen);
-    }
-
+    const chosen = ctx.searchDelta(lo, hi, goal);
+    var final_bits = ctx.eval(chosen);
     if (final_bits > max_bits) {
-        return enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
+        return ctx.capToMaxBits(chosen, max_bits);
     }
 
     // One-step perceptual polish: if `chosen - 1` is still within `max_bits` and within 3% of `goal`,
     // prefer the finer quantization to avoid wasting reservoir slack.
     if (chosen > -64 and final_bits < goal) {
-        const finer_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen - 1);
+        const finer_bits = ctx.eval(chosen - 1);
         if (finer_bits <= max_bits and finer_bits <= goal + goal / 32) {
             return finer_bits;
         }
         // Restore `chosen`
-        final_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen);
+        final_bits = ctx.eval(chosen);
     }
 
     return final_bits;
@@ -883,20 +798,30 @@ fn enforceMaxBitsFallback(
 ) u32 {
     std.debug.assert(channels.len <= 8);
     var ch_bits: [8]u32 = @splat(0);
-    var ch_num_groups: [8]usize = @splat(1);
-    var ch_group_lens: [8][frame.max_short_windows]u8 = @splat(@splat(1));
+    var ch_wg: [8]frame.WindowGroups = @splat(.{});
     var ch_cursor: [8]usize = @splat(0);
+    var ch_had_nonzero: [8][max_grouped_sfb]bool = @splat(@splat(false));
 
     var total_bits: u32 = fixed_overhead_bits;
     for (channels, inputs, include_ics_info, 0..) |ch, inp, inc, c| {
-        const is_short = ch.isShort();
-        ch_num_groups[c] = if (is_short)
-            frame.decodeGroupLengths(ch.scale_factor_grouping, &ch_group_lens[c])
-        else
-            1;
-        ch_cursor[c] = ch_num_groups[c] * @as(usize, ch.max_sfb);
+        const wg = ch.windowGroups();
+        const bands: usize = ch.max_sfb;
+        ch_wg[c] = wg;
+        ch_cursor[c] = wg.count * bands;
         ch_bits[c] = frame.countChannelStreamBits(ch, inp.swb_offsets, inc);
         total_bits += ch_bits[c];
+
+        var wb: usize = 0;
+        for (wg.slice(), 0..) |g_len_u8, g| {
+            const g_len: usize = g_len_u8;
+            for (0..bands) |b| {
+                const idx = g * bands + b;
+                const cb = ch.codebooks[idx];
+                if (cb == 14 or cb == 15) continue;
+                ch_had_nonzero[c][idx] = bandHasNonZero(&ch.quantized, wb, g_len, inp.swb_offsets[b], inp.swb_offsets[b + 1]);
+            }
+            wb += g_len;
+        }
     }
 
     while (total_bits > max_bits) {
@@ -912,9 +837,8 @@ fn enforceMaxBitsFallback(
         const c = best_c orelse break;
         const ch = channels[c];
         const inp = inputs[c];
-        const is_short = ch.isShort();
         const bands: usize = ch.max_sfb;
-        const num_groups = ch_num_groups[c];
+        const wg = ch_wg[c];
         if (bands == 0) {
             ch_cursor[c] = 0;
             continue;
@@ -924,84 +848,33 @@ fn enforceMaxBitsFallback(
         while (ch_cursor[c] > 0) {
             ch_cursor[c] -= 1;
             const idx = ch_cursor[c];
+            const cb = ch.codebooks[idx];
+            const has_nz = (cb == 14 or cb == 15) or ch_had_nonzero[c][idx];
+            if (!has_nz) continue;
+
             const g = idx / bands;
             const b = idx % bands;
-            const cb = ch.codebooks[idx];
-            const start: usize = inp.swb_offsets[b];
-            const end: usize = inp.swb_offsets[b + 1];
-
-            var wb: usize = 0;
-            for (0..g) |gg| wb += if (is_short) ch_group_lens[c][gg] else 1;
-            const g_len: usize = if (is_short) ch_group_lens[c][g] else 1;
-
-            var has_nz = (cb == 14 or cb == 15);
-            if (is_short) {
-                for (0..g_len) |w| {
-                    const base = (wb + w) * 128;
-                    for (ch.quantized[base + start .. base + end]) |v| {
-                        if (v != 0) has_nz = true;
-                    }
-                    @memset(ch.quantized[base + start .. base + end], 0);
-                }
-            } else {
-                for (ch.quantized[start..end]) |v| {
-                    if (v != 0) has_nz = true;
-                }
-                @memset(ch.quantized[start..end], 0);
-            }
-
-            if (has_nz) {
-                ch.codebooks[idx] = 0;
-                ch.intensity_positions[idx] = 0;
-                zeroed_any = true;
-                break;
-            }
+            zeroBand(&ch.quantized, wg.winBase(g), wg.lengths[g], inp.swb_offsets[b], inp.swb_offsets[b + 1]);
+            ch_had_nonzero[c][idx] = false;
+            ch.codebooks[idx] = 0;
+            ch.intensity_positions[idx] = 0;
+            zeroed_any = true;
+            break;
         }
 
         if (!zeroed_any) continue;
 
-        var had_nonzero: [max_grouped_sfb]bool = @splat(false);
         var first_sf: ?u8 = null;
-        var wb: usize = 0;
-        for (0..num_groups) |g| {
-            const g_len: usize = if (is_short) ch_group_lens[c][g] else 1;
-            for (0..bands) |b| {
-                const idx = g * bands + b;
-                const cb = ch.codebooks[idx];
-                if (cb == 14 or cb == 15) continue;
-                const start: usize = inp.swb_offsets[b];
-                const end: usize = inp.swb_offsets[b + 1];
-                var any_nz = false;
-                if (is_short) {
-                    for (0..g_len) |w| {
-                        const base = (wb + w) * 128;
-                        for (ch.quantized[base + start .. base + end]) |v| {
-                            if (v != 0) {
-                                any_nz = true;
-                                break;
-                            }
-                        }
-                        if (any_nz) break;
-                    }
-                } else {
-                    for (ch.quantized[start..end]) |v| {
-                        if (v != 0) {
-                            any_nz = true;
-                            break;
-                        }
-                    }
-                }
-                had_nonzero[idx] = any_nz;
-                if (any_nz and first_sf == null) {
-                    first_sf = ch.scalefactors[idx];
-                }
+        for (0..wg.count * bands) |idx| {
+            if (ch_had_nonzero[c][idx]) {
+                first_sf = ch.scalefactors[idx];
+                break;
             }
-            wb += g_len;
         }
 
         ch.global_gain = first_sf orelse 104;
         _ = sections.optimizeChannelSections(ch, inp.swb_offsets);
-        syncMergedZeroScalefactors(ch, &had_nonzero, num_groups);
+        syncMergedZeroScalefactors(ch, &ch_had_nonzero[c], wg.count);
 
         const new_bits = frame.countChannelStreamBits(ch, inp.swb_offsets, include_ics_info[c]);
         total_bits = total_bits - ch_bits[c] + new_bits;

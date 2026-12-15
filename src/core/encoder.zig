@@ -4,8 +4,6 @@
 
 const std = @import("std");
 const config = @import("config.zig");
-const simd = @import("simd/dispatch.zig");
-const fir = @import("filter/fir.zig");
 const mdct = @import("mdct/mdct.zig");
 const psy = @import("psy/model.zig");
 const tns = @import("tns/tns.zig");
@@ -39,9 +37,14 @@ pub const EncodeError = error{
 /// Pre-allocated per-encoder working buffers so `push*`, `pullPacket`, and `flush`
 /// perform zero heap allocations.
 const Workspace = struct {
-    /// Planar pending input ring buffer: `channels * (frame_samples_lc * 4)`.
+    const queue_cap_per_ch: usize = frame_samples_lc * 4;
+    const queue_mask: usize = queue_cap_per_ch - 1;
+    comptime {
+        std.debug.assert((queue_cap_per_ch & queue_mask) == 0);
+    }
+
+    /// Planar pending input ring buffer: `channels * queue_cap_per_ch`.
     pcm_queue: []f32,
-    queue_cap_per_ch: usize,
     queue_head: usize = 0,
     queue_len: usize = 0,
 
@@ -73,9 +76,8 @@ const Workspace = struct {
 
     fn init(allocator: std.mem.Allocator, cfg: config.ResolvedConfig) !Workspace {
         const ch: usize = cfg.channels;
-        const cap_per_ch: usize = frame_samples_lc * 4;
 
-        const pcm_queue = try allocator.alloc(f32, ch * cap_per_ch);
+        const pcm_queue = try allocator.alloc(f32, ch * queue_cap_per_ch);
         errdefer allocator.free(pcm_queue);
         @memset(pcm_queue, 0.0);
 
@@ -120,7 +122,6 @@ const Workspace = struct {
 
         return .{
             .pcm_queue = pcm_queue,
-            .queue_cap_per_ch = cap_per_ch,
             .prev_hop = prev_hop,
             .curr_hop = curr_hop,
             .next_hop = next_hop,
@@ -164,12 +165,12 @@ const Workspace = struct {
     }
 
     fn availableSpace(self: *const Workspace) usize {
-        return self.queue_cap_per_ch - self.queue_len;
+        return queue_cap_per_ch - self.queue_len;
     }
 
     fn channelBuf(self: *Workspace, ch: usize) []f32 {
-        const start = ch * self.queue_cap_per_ch;
-        return self.pcm_queue[start .. start + self.queue_cap_per_ch];
+        const start = ch * queue_cap_per_ch;
+        return self.pcm_queue[start .. start + queue_cap_per_ch];
     }
 };
 
@@ -188,18 +189,16 @@ pub const Encoder = struct {
     allocator: std.mem.Allocator,
     cfg: config.ResolvedConfig,
     layout_map: frame.LayoutMap,
-    kernels: simd.KernelTable,
+    is_lfe: [max_channels]bool,
+    lfe_max_sfb: u8,
     workspace: Workspace,
-    frontend: fir.FirFilter,
     filterbank: mdct.Filterbank,
     psy_model: psy.PsyModel,
     block_switcher: psy.block_switch.BlockSwitcher,
     tns_state: tns.TnsState,
-    stereo_decision: stereo.StereoDecision,
     rate_controller: rate_control.RateController,
 
     total_input_samples: u64 = 0,
-    priming_remaining: u32 = 0,
     packets_emitted: u64 = 0,
     target_total_packets: ?u64 = null,
     flushed: bool = false,
@@ -215,24 +214,28 @@ pub const Encoder = struct {
         const rc = rate_control.RateController.init(cfg);
         @memset(workspace.prev_window_shape, rc.defaultWindowShape());
 
-        // Decoder IMDCT overlap-add contributes 1024 samples of the 2112-sample delay;
-        // seed the remaining `2112 - 1024 = 1088` priming zero samples before input[0].
-        const pre_mdct_priming: u32 = cfg.encoderDelaySamples() - cfg.frameSizeSamples();
+        const layout_map = frame.layoutForChannelLayout(cfg.channel_layout);
+        const long_tbl = sfb_tables.longTableForRate(cfg.sample_rate);
+        var is_lfe: [max_channels]bool = @splat(false);
+        for (layout_map.slice()) |elem| {
+            switch (elem) {
+                .lfe => |l| is_lfe[l.ch] = true,
+                else => {},
+            }
+        }
 
         var enc: Encoder = .{
             .allocator = allocator,
             .cfg = cfg,
-            .layout_map = frame.layoutForChannelLayout(cfg.resolvedChannelLayout()),
-            .kernels = simd.KernelTable.detect(),
+            .layout_map = layout_map,
+            .is_lfe = is_lfe,
+            .lfe_max_sfb = @min(rc.policy.long_max_sfb, lfeMaxSfb(long_tbl)),
             .workspace = workspace,
-            .frontend = fir.FirFilter.init(),
             .filterbank = filterbank,
-            .psy_model = psy.PsyModel.init(cfg.sample_rate, cfg.channels, rc.policy.effective_per_ch_bps),
+            .psy_model = psy.PsyModel.init(cfg.sample_rate, rc.policy.effective_per_ch_bps),
             .block_switcher = psy.block_switch.BlockSwitcher.init(cfg.sample_rate, rc.policy.effective_per_ch_bps),
             .tns_state = tns.TnsState.init(true),
-            .stereo_decision = .{},
             .rate_controller = rc,
-            .priming_remaining = pre_mdct_priming,
         };
         enc.seedPrimingSilence();
         return enc;
@@ -246,13 +249,11 @@ pub const Encoder = struct {
 
     pub fn reset(self: *Encoder) void {
         self.workspace.reset();
-        self.frontend.reset();
         self.psy_model.reset();
         self.block_switcher.reset();
         self.rate_controller.reset();
         @memset(self.workspace.prev_window_shape, self.rate_controller.defaultWindowShape());
         self.total_input_samples = 0;
-        self.priming_remaining = self.cfg.encoderDelaySamples() - self.cfg.frameSizeSamples();
         self.packets_emitted = 0;
         self.target_total_packets = null;
         self.flushed = false;
@@ -295,10 +296,10 @@ pub const Encoder = struct {
         const frames_avail = pcm.len / ch;
         const space = self.workspace.availableSpace();
         const to_copy = @min(frames_avail, space);
-        const cap = self.workspace.queue_cap_per_ch;
+        const write_base = self.workspace.queue_head + self.workspace.queue_len;
 
         for (0..to_copy) |f| {
-            const dst_idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
+            const dst_idx = (write_base + f) & Workspace.queue_mask;
             const src_base = f * ch;
             for (0..ch) |c| {
                 self.workspace.channelBuf(c)[dst_idx] = sanitizePcmSample(pcm[src_base + c]);
@@ -320,13 +321,13 @@ pub const Encoder = struct {
 
         const space = self.workspace.availableSpace();
         const to_copy = @min(frames, space);
-        const cap = self.workspace.queue_cap_per_ch;
+        const write_base = self.workspace.queue_head + self.workspace.queue_len;
 
         for (0..ch) |c| {
             const dst = self.workspace.channelBuf(c);
             const src = planes[c][0..to_copy];
             for (0..to_copy) |f| {
-                const dst_idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
+                const dst_idx = (write_base + f) & Workspace.queue_mask;
                 dst[dst_idx] = sanitizePcmSample(src[f]);
             }
         }
@@ -390,68 +391,26 @@ pub const Encoder = struct {
         };
     }
 
+    /// Decoder IMDCT overlap-add contributes 1024 samples of the 2112-sample delay;
+    /// seed the remaining `2112 - 1024 = 1088` priming zero samples before input[0].
     fn seedPrimingSilence(self: *Encoder) void {
-        const to_seed = @min(@as(usize, self.priming_remaining), self.workspace.availableSpace());
-        const cap = self.workspace.queue_cap_per_ch;
+        const pre_mdct_priming: usize = self.cfg.encoderDelaySamples() - self.cfg.frameSizeSamples();
+        std.debug.assert(self.workspace.queue_head == 0 and self.workspace.queue_len == 0);
+        std.debug.assert(pre_mdct_priming <= Workspace.queue_cap_per_ch);
         for (0..self.cfg.channels) |c| {
-            const buf = self.workspace.channelBuf(c);
-            for (0..to_seed) |f| {
-                const idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
-                buf[idx] = 0.0;
-            }
+            @memset(self.workspace.channelBuf(c)[0..pre_mdct_priming], 0.0);
         }
-        self.workspace.queue_len += to_seed;
-        self.priming_remaining -= @intCast(to_seed);
+        self.workspace.queue_len = pre_mdct_priming;
     }
 
     fn encodeNextFrame(self: *Encoder, out_buf: []u8, consume_samples: usize) EncodeError!Packet {
-        const cap = self.workspace.queue_cap_per_ch;
         const ch: usize = self.cfg.channels;
         const long_tbl = sfb_tables.longTableForRate(self.cfg.sample_rate);
         const short_tbl = sfb_tables.shortTableForRate(self.cfg.sample_rate);
-        const policy = self.rate_controller.policy;
         const default_shape = self.rate_controller.defaultWindowShape();
-        const lfe_max_sfb: u8 = @min(policy.long_max_sfb, lfeMaxSfb(long_tbl));
-
-        var is_lfe: [max_channels]bool = @splat(false);
-        for (self.layout_map.slice()) |elem| {
-            switch (elem) {
-                .lfe => |l| is_lfe[l.ch] = true,
-                else => {},
-            }
-        }
 
         // 1. Dequeue `curr_hop` (zero-padded on flush tail) and peek lookahead `next_hop`, scaled by 32768.
-        const lookahead_avail = if (self.workspace.queue_len > consume_samples)
-            @min(frame_samples_lc, self.workspace.queue_len - consume_samples)
-        else
-            0;
-
-        for (0..ch) |c| {
-            const ring = self.workspace.channelBuf(c);
-            const curr = &self.workspace.curr_hop[c];
-            const next = &self.workspace.next_hop[c];
-
-            for (0..consume_samples) |i| {
-                curr[i] = ring[(self.workspace.queue_head + i) % cap] * pcm_scale;
-            }
-            if (consume_samples < frame_samples_lc) {
-                @memset(curr[consume_samples..frame_samples_lc], 0.0);
-            }
-
-            for (0..lookahead_avail) |i| {
-                next[i] = ring[(self.workspace.queue_head + consume_samples + i) % cap] * pcm_scale;
-            }
-            if (lookahead_avail < frame_samples_lc) {
-                @memset(next[lookahead_avail..frame_samples_lc], 0.0);
-            }
-        }
-
-        self.workspace.queue_head = (self.workspace.queue_head + consume_samples) % cap;
-        self.workspace.queue_len -= consume_samples;
-        if (self.priming_remaining > 0 and !self.flushed) {
-            self.seedPrimingSilence();
-        }
+        self.dequeueHop(consume_samples);
 
         // 2. Transient detection and ISO window-sequence decision per channel (CPE-synchronized).
         var seqs: [max_channels]mdct.WindowSequence = @splat(.only_long);
@@ -465,13 +424,84 @@ pub const Encoder = struct {
         );
         // ISO/IEC 14496-3 §4.5.2.3.4: LFE channels always use ONLY_LONG_SEQUENCE.
         for (0..ch) |c| {
-            if (is_lfe[c]) {
-                seqs[c] = .only_long;
-            }
+            if (self.is_lfe[c]) seqs[c] = .only_long;
         }
 
         // 3. Window & forward MDCT/MDST per channel (long or 8x short).
+        self.runFilterbank(&seqs, &shapes);
+
+        // 4. Bark-domain psychoacoustic analysis, short-window grouping, and TNS analysis FIR.
+        const total_pe = self.runPsyAndTns(&seqs, long_tbl, short_tbl);
+
+        // 5. Rate control, Joint Stereo (IS + M/S), quantization, and trailing-zero band trimming.
+        const budget = self.rate_controller.planFrame(total_pe, any_short);
+        var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
+        self.runStereoAndQuantize(&seqs, long_tbl, short_tbl, budget, &cpe_ms_info);
+
+        // 6. Assemble ISO/IEC 14496-3 `raw_data_block` and update bit reservoir.
+        const raw_slice = try self.serializeFrame(&seqs, long_tbl, short_tbl, &cpe_ms_info);
+        self.rate_controller.recordFrameBits(@intCast(raw_slice.len * 8));
+
+        // 7. Slide overlap buffer (`prev_hop <- curr_hop`) for the next frame.
         for (0..ch) |c| {
+            @memcpy(&self.workspace.prev_hop[c], &self.workspace.curr_hop[c]);
+        }
+
+        const pts = self.packets_emitted * @as(u64, self.cfg.frameSizeSamples());
+        self.packets_emitted += 1;
+
+        if (self.cfg.output_format == .adts) {
+            const total_len = adts.header_size + raw_slice.len;
+            if (out_buf.len < total_len) return error.BufferTooSmall;
+            try adts.writeHeader(self.cfg, raw_slice.len, out_buf[0..adts.header_size]);
+            @memcpy(out_buf[adts.header_size..total_len], raw_slice);
+            return .{ .bytes = out_buf[0..total_len], .pts_samples = pts };
+        } else {
+            if (out_buf.len < raw_slice.len) return error.BufferTooSmall;
+            @memcpy(out_buf[0..raw_slice.len], raw_slice);
+            return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
+        }
+    }
+
+    fn dequeueHop(self: *Encoder, consume_samples: usize) void {
+        const ch: usize = self.cfg.channels;
+        const head = self.workspace.queue_head;
+        const lookahead_avail = if (self.workspace.queue_len > consume_samples)
+            @min(frame_samples_lc, self.workspace.queue_len - consume_samples)
+        else
+            0;
+
+        for (0..ch) |c| {
+            const ring = self.workspace.channelBuf(c);
+            const curr = &self.workspace.curr_hop[c];
+            const next = &self.workspace.next_hop[c];
+
+            for (0..consume_samples) |i| {
+                curr[i] = ring[(head + i) & Workspace.queue_mask] * pcm_scale;
+            }
+            if (consume_samples < frame_samples_lc) {
+                @memset(curr[consume_samples..frame_samples_lc], 0.0);
+            }
+
+            const lookahead_head = head + consume_samples;
+            for (0..lookahead_avail) |i| {
+                next[i] = ring[(lookahead_head + i) & Workspace.queue_mask] * pcm_scale;
+            }
+            if (lookahead_avail < frame_samples_lc) {
+                @memset(next[lookahead_avail..frame_samples_lc], 0.0);
+            }
+        }
+
+        self.workspace.queue_head = (head + consume_samples) & Workspace.queue_mask;
+        self.workspace.queue_len -= consume_samples;
+    }
+
+    fn runFilterbank(
+        self: *Encoder,
+        seqs: *const [max_channels]mdct.WindowSequence,
+        shapes: *const [max_channels]mdct.WindowShape,
+    ) void {
+        for (0..self.cfg.channels) |c| {
             if (seqs[c] == .eight_short) {
                 mdct.buildShortAnalysisInputs(
                     &self.workspace.prev_hop[c],
@@ -500,7 +530,7 @@ pub const Encoder = struct {
                     &self.workspace.mdst_spec[c],
                 );
             }
-            if (is_lfe[c]) {
+            if (self.is_lfe[c]) {
                 // ISO/IEC 14496-3 §4.5.2.3.4: LFE carries at most 12 spectral lines (0..11).
                 @memset(self.workspace.mdct_spec[c][12..], 0.0);
                 @memset(self.workspace.mdst_spec[c][12..], 0.0);
@@ -508,8 +538,15 @@ pub const Encoder = struct {
             self.workspace.prev_window_shape[c] = shapes[c];
             self.workspace.ch_streams[c].resetSilent(seqs[c], shapes[c]);
         }
+    }
 
-        // 4. Bark-domain psychoacoustic analysis & short-window grouping per element.
+    fn runPsyAndTns(
+        self: *Encoder,
+        seqs: *const [max_channels]mdct.WindowSequence,
+        long_tbl: sfb_tables.BandTable,
+        short_tbl: sfb_tables.BandTable,
+    ) f32 {
+        const policy = self.rate_controller.policy;
         var total_pe: f32 = 0.0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
@@ -522,7 +559,7 @@ pub const Encoder = struct {
                         &self.workspace.mdct_spec[l.ch],
                         &self.workspace.mdst_spec[l.ch],
                         long_tbl.offsets,
-                        lfe_max_sfb,
+                        self.lfe_max_sfb,
                         &self.workspace.thresholds[l.ch],
                     );
                 },
@@ -588,8 +625,8 @@ pub const Encoder = struct {
             }
         }
 
-        // 4b. Temporal Noise Shaping (TNS analysis FIR) per non-LFE channel, BEFORE M/S & IS
-        //     (exact mirror of ISO/IEC 14496-3 decoder order: Dequant -> M/S -> IS -> TNS IIR).
+        // Temporal Noise Shaping (TNS analysis FIR) per non-LFE channel, BEFORE M/S & IS
+        // (exact mirror of ISO/IEC 14496-3 decoder order: Dequant -> M/S -> IS -> TNS IIR).
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .sce => |s| self.applyTnsAndAdjustThresholds(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy),
@@ -600,12 +637,21 @@ pub const Encoder = struct {
                 },
             }
         }
+        return total_pe;
+    }
 
-        // 4c. Plan frame bit budget so joint stereo and quantization share the exact
-        //     scaled masking thresholds, then run Joint Stereo (IS + M/S) per CPE.
-        const budget = self.rate_controller.planFrame(total_pe, any_short);
+    fn runStereoAndQuantize(
+        self: *Encoder,
+        seqs: *const [max_channels]mdct.WindowSequence,
+        long_tbl: sfb_tables.BandTable,
+        short_tbl: sfb_tables.BandTable,
+        budget: rate_control.RateController.FrameBudget,
+        cpe_ms_info: *[max_channels / 2]frame.MidSideInfo,
+    ) void {
+        const ch: usize = self.cfg.channels;
+        const policy = self.rate_controller.policy;
 
-        var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
+        // Joint Stereo (IS + M/S) per CPE using the planned threshold scale.
         var cpe_idx: usize = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
@@ -632,8 +678,7 @@ pub const Encoder = struct {
             }
         }
 
-        // 5. Run joint quantization across all channels using the planned frame bit budget.
-
+        // Joint quantization across all channels.
         var ch_ptrs: [max_channels]*frame.ChannelStream = undefined;
         var q_inputs: [max_channels]quantizer.ChannelQuantInput = undefined;
         var include_ics: [max_channels]bool = @splat(true);
@@ -652,13 +697,9 @@ pub const Encoder = struct {
                 },
                 .cpe => |p| {
                     const cpe_short = seqs[p.left] == .eight_short;
-                    const cpe_max_sfb: u32 = if (cpe_short) policy.short_max_sfb else policy.long_max_sfb;
-                    var g_lens: [frame.max_short_windows]u8 = @splat(1);
-                    const n_groups: u32 = if (cpe_short)
-                        @intCast(frame.decodeGroupLengths(self.workspace.ch_streams[p.left].scale_factor_grouping, &g_lens))
-                    else
-                        1;
-                    const ms_bits: u32 = 2 + (if (cpe_ms_info[cpe_idx].mask_present == 1) n_groups * cpe_max_sfb else 0);
+                    const cpe_max_sfb: usize = if (cpe_short) policy.short_max_sfb else policy.long_max_sfb;
+                    const n_groups = self.workspace.ch_streams[p.left].windowGroups().count;
+                    const ms_bits = cpe_ms_info[cpe_idx].bitCost(n_groups * cpe_max_sfb);
                     // common_window = 1: ID_CPE(3) + tag(4) + common_window(1) + ics_info + ms_mask
                     fixed_overhead += 3 + 4 + 1 + frame.countIcsInfoBits(cpe_short) + ms_bits;
                     include_ics[p.left] = false;
@@ -675,7 +716,7 @@ pub const Encoder = struct {
                 .spectrum = &self.workspace.mdct_spec[c],
                 .thresholds = &self.workspace.thresholds[c],
                 .swb_offsets = if (is_short) short_tbl.offsets else long_tbl.offsets,
-                .max_sfb = if (is_lfe[c]) lfe_max_sfb else if (is_short) policy.short_max_sfb else policy.long_max_sfb,
+                .max_sfb = if (self.is_lfe[c]) self.lfe_max_sfb else if (is_short) policy.short_max_sfb else policy.long_max_sfb,
             };
         }
 
@@ -716,12 +757,7 @@ pub const Encoder = struct {
                     const old_max = left.max_sfb;
                     sections.trimTrailingZeroBandsPair(left, right);
                     if (left.max_sfb != old_max) {
-                        var g_lens: [frame.max_short_windows]u8 = @splat(1);
-                        const n_groups: usize = if (is_short)
-                            frame.decodeGroupLengths(left.scale_factor_grouping, &g_lens)
-                        else
-                            1;
-                        stereo.compactMidSideInfo(&cpe_ms_info[cpe_idx], old_max, left.max_sfb, n_groups);
+                        stereo.compactMidSideInfo(&cpe_ms_info[cpe_idx], old_max, left.max_sfb, left.windowGroups().count);
                     }
                     tns.sanitizeAfterTrim(&left.tns, num_swb, left.max_sfb, self.cfg.sample_rate, is_short);
                     tns.sanitizeAfterTrim(&right.tns, num_swb, right.max_sfb, self.cfg.sample_rate, is_short);
@@ -729,10 +765,17 @@ pub const Encoder = struct {
                 },
             }
         }
+    }
 
-        // 6. Assemble ISO/IEC 14496-3 `raw_data_block`.
+    fn serializeFrame(
+        self: *Encoder,
+        seqs: *const [max_channels]mdct.WindowSequence,
+        long_tbl: sfb_tables.BandTable,
+        short_tbl: sfb_tables.BandTable,
+        cpe_ms_info: *const [max_channels / 2]frame.MidSideInfo,
+    ) EncodeError![]const u8 {
         var bw = bit_writer.BitWriter.init(self.workspace.raw_packet_buf);
-        cpe_idx = 0;
+        var cpe_idx: usize = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .sce => |s| {
@@ -740,8 +783,7 @@ pub const Encoder = struct {
                     try frame.writeSce(&bw, s.tag, &self.workspace.ch_streams[s.ch], offsets);
                 },
                 .lfe => |l| {
-                    const offsets = if (seqs[l.ch] == .eight_short) short_tbl.offsets else long_tbl.offsets;
-                    try frame.writeLfe(&bw, l.tag, &self.workspace.ch_streams[l.ch], offsets);
+                    try frame.writeLfe(&bw, l.tag, &self.workspace.ch_streams[l.ch], long_tbl.offsets);
                 },
                 .cpe => |p| {
                     const offsets = if (seqs[p.left] == .eight_short) short_tbl.offsets else long_tbl.offsets;
@@ -760,13 +802,13 @@ pub const Encoder = struct {
             }
         }
         if (self.cfg.bitrate_mode == .cbr) {
-            const unpadded_bits: u32 = @intCast(((bw.totalBitsWritten() + 3 + 7) / 8) * 8);
+            const unpadded_bits: u32 = @intCast(frame.alignUp8(bw.totalBitsWritten() + 3));
             const fill_bits = self.rate_controller.cbrFillBitsNeeded(unpadded_bits);
             if (fill_bits > 0) {
                 const adts_overhead_bytes: usize = if (self.cfg.output_format == .adts) adts.header_size else 0;
                 const max_cfg_raw_bytes: usize = self.cfg.maxPacketBytes() - adts_overhead_bytes;
                 const max_adts_raw_bytes: usize = if (self.cfg.output_format == .adts)
-                    0x1FFF - adts.header_size
+                    adts.max_frame_length - adts.header_size
                 else
                     max_cfg_raw_bytes;
                 const max_raw_bytes = @min(
@@ -782,31 +824,7 @@ pub const Encoder = struct {
             }
         }
         try frame.writeEnd(&bw);
-        const raw_slice = try bw.finish();
-
-        self.rate_controller.recordFrameBits(@intCast(raw_slice.len * 8));
-
-        // 7. Slide overlap buffer (`prev_hop <- curr_hop`) for the next frame.
-        for (0..ch) |c| {
-            @memcpy(&self.workspace.prev_hop[c], &self.workspace.curr_hop[c]);
-        }
-
-        const pts = self.packets_emitted * @as(u64, self.cfg.frameSizeSamples());
-        self.packets_emitted += 1;
-
-        if (self.cfg.output_format == .adts) {
-            const total_len = adts.header_size + raw_slice.len;
-            if (out_buf.len < total_len) return error.BufferTooSmall;
-            var hdr: [adts.header_size]u8 = undefined;
-            try adts.writeHeader(self.cfg, raw_slice.len, &hdr);
-            @memcpy(out_buf[0..adts.header_size], &hdr);
-            @memcpy(out_buf[adts.header_size..total_len], raw_slice);
-            return .{ .bytes = out_buf[0..total_len], .pts_samples = pts };
-        } else {
-            if (out_buf.len < raw_slice.len) return error.BufferTooSmall;
-            @memcpy(out_buf[0..raw_slice.len], raw_slice);
-            return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
-        }
+        return try bw.finish();
     }
 
     /// Returns the smallest long-block SFB count whose upper spectral boundary covers
@@ -875,22 +893,10 @@ pub const Encoder = struct {
         const max_sfb: usize = max_sfb_u8;
         if (max_sfb == 0) return;
 
-        var group_lens: [frame.max_short_windows]u8 = @splat(1);
-        const num_groups: usize = if (is_short)
-            frame.decodeGroupLengths(self.workspace.ch_streams[c].scale_factor_grouping, &group_lens)
-        else
-            1;
+        const wg = self.workspace.ch_streams[c].windowGroups();
 
         var pre_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
-        computeGroupedBandEnergies(
-            &self.workspace.mdct_spec[c],
-            offsets,
-            max_sfb,
-            is_short,
-            num_groups,
-            &group_lens,
-            &pre_energy,
-        );
+        computeGroupedBandEnergies(&self.workspace.mdct_spec[c], offsets, max_sfb, wg, &pre_energy);
 
         const tns_res = self.tns_state.applyTns(
             &self.workspace.mdct_spec[c],
@@ -903,19 +909,11 @@ pub const Encoder = struct {
         if (!tns_res.active) return;
 
         var post_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
-        computeGroupedBandEnergies(
-            &self.workspace.mdct_spec[c],
-            offsets,
-            max_sfb,
-            is_short,
-            num_groups,
-            &group_lens,
-            &post_energy,
-        );
+        computeGroupedBandEnergies(&self.workspace.mdct_spec[c], offsets, max_sfb, wg, &post_energy);
 
         // Scale masking thresholds by the local TNS FIR attenuation ratio so decoder
         // IIR synthesis reconstructs quantization noise at the original psychoacoustic level.
-        for (0..num_groups * max_sfb) |idx| {
+        for (0..wg.count * max_sfb) |idx| {
             if (pre_energy[idx] > 1.0 and post_energy[idx] < pre_energy[idx]) {
                 const ratio = std.math.clamp(post_energy[idx] / pre_energy[idx], 0.12, 1.0);
                 self.workspace.thresholds[c][idx] *= ratio;
@@ -927,29 +925,20 @@ pub const Encoder = struct {
         spec: *const [1024]f32,
         offsets: []const u16,
         max_sfb: usize,
-        is_short: bool,
-        num_groups: usize,
-        group_lens: *const [frame.max_short_windows]u8,
+        wg: frame.WindowGroups,
         out_energy: *[frame.max_grouped_sfb]f32,
     ) void {
         var win_base: usize = 0;
-        for (0..num_groups) |g| {
-            const g_len: usize = if (is_short) group_lens[g] else 1;
+        for (wg.slice(), 0..) |g_len_u8, g| {
+            const g_len: usize = g_len_u8;
             for (0..max_sfb) |b| {
                 const start: usize = offsets[b];
                 const end: usize = offsets[b + 1];
                 var e: f32 = 0.0;
-                if (is_short) {
-                    for (0..g_len) |w| {
-                        const base = (win_base + w) * 128;
-                        for (start..end) |k| {
-                            const v = spec[base + k];
-                            e += v * v;
-                        }
-                    }
-                } else {
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
                     for (start..end) |k| {
-                        const v = spec[k];
+                        const v = spec[base + k];
                         e += v * v;
                     }
                 }

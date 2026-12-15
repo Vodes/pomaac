@@ -22,14 +22,13 @@ pub const DetectedFormat = enum {
 };
 
 /// Detects audio container format from leading magic bytes (`"fLaC"` for FLAC,
-/// `"RIFF"`/`"RF64"`/`"FORM"`/`"riff"` for WAV/RF64/AIFF/W64 via `dr_wav`).
+/// `"RIFF"`/`"RF64"`/`"riff"` for WAV/RF64/W64 via `dr_wav`).
 pub fn detectFormatFromMagic(header: []const u8) DetectedFormat {
     if (header.len < 4) return .unknown;
     const magic = header[0..4];
     if (std.mem.eql(u8, magic, "fLaC")) return .flac;
     if (std.mem.eql(u8, magic, "RIFF") or
         std.mem.eql(u8, magic, "RF64") or
-        std.mem.eql(u8, magic, "FORM") or
         std.mem.eql(u8, magic, "riff"))
     {
         return .wav;
@@ -104,12 +103,12 @@ pub const AudioSource = union(enum) {
     }
 };
 
-test "detectFormatFromMagic identifies FLAC and WAV/RF64/AIFF/W64 headers" {
+test "detectFormatFromMagic identifies FLAC and WAV/RF64/W64 headers" {
     try std.testing.expectEqual(DetectedFormat.flac, detectFormatFromMagic("fLaC\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("RIFF\x24\x00\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("RF64\xff\xff\xff\xff"));
-    try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("FORM\x00\x00\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("riff\x2e\x91\xcf\x11"));
+    try std.testing.expectEqual(DetectedFormat.unknown, detectFormatFromMagic("FORM\x00\x00\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.unknown, detectFormatFromMagic("RI"));
     try std.testing.expectEqual(DetectedFormat.unknown, detectFormatFromMagic("OggS"));
 }

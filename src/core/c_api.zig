@@ -49,13 +49,13 @@ pub const CFinishStats = extern struct {
     total_packets: u64,
 };
 
-pub const CEcoderHandle = opaque {};
+pub const CEncoderHandle = opaque {};
 
-fn fromHandle(handle: ?*CEcoderHandle) ?*libpomaac.Encoder {
+fn fromHandle(handle: ?*CEncoderHandle) ?*libpomaac.Encoder {
     return @ptrCast(@alignCast(handle orelse return null));
 }
 
-fn fromConstHandle(handle: ?*const CEcoderHandle) ?*const libpomaac.Encoder {
+fn fromConstHandle(handle: ?*const CEncoderHandle) ?*const libpomaac.Encoder {
     return @ptrCast(@alignCast(handle orelse return null));
 }
 
@@ -101,7 +101,7 @@ fn parseEnum(comptime E: type, raw: u8) ?E {
     return std.enums.fromInt(E, raw);
 }
 
-pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEcoderHandle) Status {
+pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHandle) Status {
     const c_cfg = cfg_in orelse return .err_invalid_arg;
     const out_ptr = out orelse return .err_invalid_arg;
     out_ptr.* = null;
@@ -149,19 +149,19 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEcoderHan
     return .ok;
 }
 
-pub export fn pomaac_encoder_destroy(handle: ?*CEcoderHandle) void {
+pub export fn pomaac_encoder_destroy(handle: ?*CEncoderHandle) void {
     const enc = fromHandle(handle) orelse return;
     enc.deinit();
     c_allocator.destroy(enc);
 }
 
-pub export fn pomaac_encoder_reset(handle: ?*CEcoderHandle) Status {
+pub export fn pomaac_encoder_reset(handle: ?*CEncoderHandle) Status {
     const enc = fromHandle(handle) orelse return .err_invalid_arg;
     enc.reset();
     return .ok;
 }
 
-pub export fn pomaac_encoder_get_stream_info(handle: ?*const CEcoderHandle, out: ?*CStreamInfo) Status {
+pub export fn pomaac_encoder_get_stream_info(handle: ?*const CEncoderHandle, out: ?*CStreamInfo) Status {
     const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
     const dst = out orelse return .err_invalid_arg;
     const info = enc.streamInfo();
@@ -177,7 +177,7 @@ pub export fn pomaac_encoder_get_stream_info(handle: ?*const CEcoderHandle, out:
     return .ok;
 }
 
-pub export fn pomaac_encoder_get_asc(handle: ?*const CEcoderHandle, buf: ?[*]u8, io_len: ?*usize) Status {
+pub export fn pomaac_encoder_get_asc(handle: ?*const CEncoderHandle, buf: ?[*]u8, io_len: ?*usize) Status {
     const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
     const len_ptr = io_len orelse return .err_invalid_arg;
 
@@ -198,7 +198,7 @@ pub export fn pomaac_encoder_get_asc(handle: ?*const CEcoderHandle, buf: ?[*]u8,
 }
 
 pub export fn pomaac_encoder_push_f32_interleaved(
-    handle: ?*CEcoderHandle,
+    handle: ?*CEncoderHandle,
     pcm: ?[*]const f32,
     frames: usize,
 ) Status {
@@ -219,7 +219,7 @@ pub export fn pomaac_encoder_push_f32_interleaved(
 }
 
 pub export fn pomaac_encoder_push_f32_planar(
-    handle: ?*CEcoderHandle,
+    handle: ?*CEncoderHandle,
     planes_in: ?[*]const ?[*]const f32,
     frames: usize,
 ) Status {
@@ -230,15 +230,12 @@ pub export fn pomaac_encoder_push_f32_planar(
     const ch: usize = enc.cfg.channels;
     _ = std.math.mul(usize, frames, ch) catch return .err_invalid_arg;
 
-    for (0..ch) |c| {
-        if (raw_planes[c] == null) return .err_invalid_arg;
-    }
-    if (frames > enc.availableInputFrames()) return .err_buffer_too_small;
-
     var plane_slices: [libpomaac.encoder.max_channels][]const f32 = undefined;
     for (0..ch) |c| {
-        plane_slices[c] = raw_planes[c].?[0..frames];
+        const plane = raw_planes[c] orelse return .err_invalid_arg;
+        plane_slices[c] = plane[0..frames];
     }
+    if (frames > enc.availableInputFrames()) return .err_buffer_too_small;
 
     const accepted = enc.pushPlanarF32(plane_slices[0..ch], frames) catch |err| return switch (err) {
         error.AlreadyFlushed => .err_invalid_state,
@@ -248,14 +245,14 @@ pub export fn pomaac_encoder_push_f32_planar(
     return .ok;
 }
 
-pub export fn pomaac_encoder_flush(handle: ?*CEcoderHandle) Status {
+pub export fn pomaac_encoder_flush(handle: ?*CEncoderHandle) Status {
     const enc = fromHandle(handle) orelse return .err_invalid_arg;
     enc.flush();
     return .ok;
 }
 
 pub export fn pomaac_encoder_pull_packet(
-    handle: ?*CEcoderHandle,
+    handle: ?*CEncoderHandle,
     out_buf: ?[*]u8,
     out_cap: usize,
     out_len: ?*usize,
@@ -288,7 +285,7 @@ pub export fn pomaac_encoder_pull_packet(
 }
 
 pub export fn pomaac_encoder_get_finish_stats(
-    handle: ?*const CEcoderHandle,
+    handle: ?*const CEncoderHandle,
     out: ?*CFinishStats,
 ) Status {
     const enc = fromConstHandle(handle) orelse return .err_invalid_arg;
@@ -331,7 +328,7 @@ test "pomaac_encoder_create rejects unsupported non-MPEG channel layouts" {
     for (bad_cases) |tc| {
         cfg.channels = tc.ch;
         cfg.channel_layout = @backingInt(tc.layout);
-        var handle: ?*CEcoderHandle = null;
+        var handle: ?*CEncoderHandle = null;
         try std.testing.expectEqual(Status.err_unsupported_config, pomaac_encoder_create(&cfg, &handle));
         try std.testing.expect(handle == null);
     }
@@ -344,7 +341,7 @@ test "pomaac_encoder_push_* guards overflow, flushed state, and fails atomically
     cfg.channels = 2;
     cfg.output_format = @backingInt(libpomaac.OutputFormat.raw);
 
-    var handle: ?*CEcoderHandle = null;
+    var handle: ?*CEncoderHandle = null;
     try std.testing.expectEqual(Status.ok, pomaac_encoder_create(&cfg, &handle));
     defer pomaac_encoder_destroy(handle);
 

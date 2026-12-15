@@ -48,10 +48,8 @@ pub const ChannelSwitchState = struct {
     avg_energy: f32 = 5e5,
     avg_peak: f32 = 100.0,
 
-    /// Current and queued window sequences (1-hop lookahead).
+    /// Current window sequence (1-hop lookahead).
     curr_seq: mdct.WindowSequence = .only_long,
-    next_attack: bool = false,
-    prev_attack: bool = false,
 
     pub fn reset(self: *ChannelSwitchState) void {
         self.* = .{};
@@ -111,11 +109,8 @@ pub const BlockSwitcher = struct {
     /// Analyzes the lookahead hop (`next_hop`, scaled to 16-bit PCM domain) for channel `ch`
     /// and returns true if a transient attack was detected in `next_hop`.
     pub fn detectAttack(self: *BlockSwitcher, ch: usize, next_hop: *const [1024]f32) bool {
-        var st = &self.states[ch];
-        if (!self.allow_short) {
-            st.next_attack = false;
-            return false;
-        }
+        if (!self.allow_short) return false;
+        const st = &self.states[ch];
 
         const c = self.hpf;
         var z1 = st.z1;
@@ -156,27 +151,23 @@ pub const BlockSwitcher = struct {
 
             // Asymmetric follower: fast attack rise, responsive decay (~4 ms half-life at 48 kHz)
             // so crisp drum/percussion hits inside dense mixes still trigger short blocks.
-            if (sub_e > avg_e) {
-                avg_e = 0.35 * avg_e + 0.65 * sub_e;
-            } else {
-                avg_e = 0.78 * avg_e + 0.22 * sub_e;
-            }
-            avg_e = if (std.math.isFinite(avg_e)) @max(avg_e, 5e4) else 5e5;
-
-            if (sub_p > avg_p) {
-                avg_p = 0.35 * avg_p + 0.65 * sub_p;
-            } else {
-                avg_p = 0.78 * avg_p + 0.22 * sub_p;
-            }
-            avg_p = if (std.math.isFinite(avg_p)) @max(avg_p, 80.0) else 100.0;
+            avg_e = followAsymmetric(avg_e, sub_e, 5e4, 5e5);
+            avg_p = followAsymmetric(avg_p, sub_p, 80.0, 100.0);
         }
 
         st.z1 = z1;
         st.z2 = z2;
         st.avg_energy = avg_e;
         st.avg_peak = avg_p;
-        st.next_attack = attack;
         return attack;
+    }
+
+    fn followAsymmetric(prev: f32, cur: f32, floor: f32, fallback: f32) f32 {
+        const next = if (cur > prev)
+            0.35 * prev + 0.65 * cur
+        else
+            0.78 * prev + 0.22 * cur;
+        return if (std.math.isFinite(next)) @max(next, floor) else fallback;
     }
 
     /// Advances the ISO/IEC 14496-3 window sequence state machine for a single channel
@@ -355,20 +346,11 @@ pub fn groupShortWindows(
 
 fn buildGrouping(lengths: []const u8) ShortGrouping {
     var out: ShortGrouping = .{
-        .mask = 0,
+        .mask = frame.encodeGroupLengths(lengths),
         .num_groups = @intCast(lengths.len),
         .group_lengths = @splat(0),
     };
-    var acc: u32 = 0;
-    for (lengths, 0..) |len, g| {
-        out.group_lengths[g] = len;
-        acc <<= 1;
-        var j: u8 = 1;
-        while (j < len) : (j += 1) {
-            acc = (acc << 1) | 1;
-        }
-    }
-    out.mask = @intCast(acc & 0x7F);
+    @memcpy(out.group_lengths[0..lengths.len], lengths);
     return out;
 }
 

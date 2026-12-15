@@ -4,6 +4,7 @@ const std = @import("std");
 const config = @import("../config.zig");
 
 pub const header_size: usize = 7;
+pub const max_frame_length: usize = 0x1FFF;
 
 pub const Error = error{
     FrameTooLarge,
@@ -13,7 +14,7 @@ pub const Error = error{
 /// access unit of length `raw_frame_len` bytes.
 pub fn writeHeader(cfg: config.ResolvedConfig, raw_frame_len: usize, out: *[header_size]u8) Error!void {
     const frame_length = raw_frame_len + header_size;
-    if (frame_length > 0x1FFF) return error.FrameTooLarge;
+    if (frame_length > max_frame_length) return error.FrameTooLarge;
 
     const aot_minus_1: u8 = @backingInt(cfg.profile) - 1; // AAC-LC (2) -> profile=1
     const sr_idx: u8 = cfg.sample_rate_index;

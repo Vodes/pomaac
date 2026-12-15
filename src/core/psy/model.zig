@@ -10,14 +10,13 @@
 //! Zero heap allocations after `init`.
 
 const std = @import("std");
-const mdct = @import("../mdct/mdct.zig");
 const frame = @import("../bitstream/frame.zig");
 const sfb_tables = @import("../tables/sfb.zig");
 pub const block_switch = @import("block_switch.zig");
 
 pub const max_channels: usize = 8;
 pub const max_sfb_long: usize = frame.max_sfb_long; // 51
-pub const max_sfb_short: usize = frame.max_sfb_short; // 14
+pub const max_sfb_short: usize = frame.max_sfb_short; // 15
 
 /// Full-scale 16-bit sine wave (`A = 32768`, `96 dB SPL`) long-block MDCT energy:
 /// `E_FS_long = 2 * 1024^2 * (32768^2 / 2) = 1.1259e15` -> `150.515 dB`.
@@ -98,9 +97,28 @@ fn piecewiseLinear(x: f64, xs: []const f64, ys: []const f64) f64 {
     return ys[ys.len - 1];
 }
 
+fn buildSpreadMatrix(
+    comptime max_sfb: usize,
+    num_sfb: usize,
+    bark: *const [max_sfb]f64,
+    width: *const [max_sfb]f64,
+    out: *[max_sfb][max_sfb]f32,
+) void {
+    for (0..num_sfb) |dst| {
+        var norm: f64 = 0.0;
+        for (0..num_sfb) |src| {
+            const w = barkSpreadWeight(bark[dst], bark[src]);
+            norm += w * (width[src] / width[dst]);
+        }
+        const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
+        for (0..num_sfb) |src| {
+            const w = barkSpreadWeight(bark[dst], bark[src]) * inv_norm;
+            out[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
+        }
+    }
+}
+
 pub const PsyModel = struct {
-    sample_rate: u32,
-    channels: u8,
     num_long_sfb: usize,
     num_short_sfb: usize,
 
@@ -121,18 +139,16 @@ pub const PsyModel = struct {
     prev_long_thr: [max_channels][max_sfb_long]f32 = @splat(@splat(1e12)),
     prev_was_long: [max_channels]bool = @splat(false),
 
-    /// Pre-allocated short-window scratch per channel (`8 x 14`).
+    /// Pre-allocated short-window scratch per channel (`8 x 15`).
     short_band_energy: [max_channels][frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(@splat(0.0))),
     short_win_thr: [max_channels][frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(@splat(1.0))),
 
-    pub fn init(sample_rate: u32, channels: u8, effective_per_ch_bps: u32) PsyModel {
+    pub fn init(sample_rate: u32, effective_per_ch_bps: u32) PsyModel {
         const long_tbl = sfb_tables.longTableForRate(sample_rate);
         const short_tbl = sfb_tables.shortTableForRate(sample_rate);
         const stereo_equiv_bps: u32 = effective_per_ch_bps *| 2;
 
         var model: PsyModel = .{
-            .sample_rate = sample_rate,
-            .channels = channels,
             .num_long_sfb = long_tbl.num_sfb,
             .num_short_sfb = short_tbl.num_sfb,
         };
@@ -182,18 +198,7 @@ pub const PsyModel = struct {
             ));
         }
 
-        for (0..long_tbl.num_sfb) |dst| {
-            var norm: f64 = 0.0;
-            for (0..long_tbl.num_sfb) |src| {
-                const w = barkSpreadWeight(bark_long[dst], bark_long[src]);
-                norm += w * (width_long[src] / width_long[dst]);
-            }
-            const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
-            for (0..long_tbl.num_sfb) |src| {
-                const w = barkSpreadWeight(bark_long[dst], bark_long[src]) * inv_norm;
-                model.spread_long[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
-            }
-        }
+        buildSpreadMatrix(max_sfb_long, long_tbl.num_sfb, &bark_long, &width_long, &model.spread_long);
 
         // 2. Precompute short SFB Bark geometry, ATH floor, and spreading matrix.
         var bark_short: [max_sfb_short]f64 = @splat(0.0);
@@ -231,18 +236,7 @@ pub const PsyModel = struct {
             model.short_offset_lin[b] = @floatCast(std.math.pow(f64, 10.0, -short_db * 0.1));
         }
 
-        for (0..short_tbl.num_sfb) |dst| {
-            var norm: f64 = 0.0;
-            for (0..short_tbl.num_sfb) |src| {
-                const w = barkSpreadWeight(bark_short[dst], bark_short[src]);
-                norm += w * (width_short[src] / width_short[dst]);
-            }
-            const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
-            for (0..short_tbl.num_sfb) |src| {
-                const w = barkSpreadWeight(bark_short[dst], bark_short[src]) * inv_norm;
-                model.spread_short[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
-            }
-        }
+        buildSpreadMatrix(max_sfb_short, short_tbl.num_sfb, &bark_short, &width_short, &model.spread_short);
 
         return model;
     }
@@ -474,7 +468,7 @@ test "PsyModel ATH rises at low/high extremes and Bark spreading protects tonal 
     try std.testing.expect(ath_low > ath_mid + 10.0);
     try std.testing.expect(ath_hi > ath_mid + 10.0);
 
-    var psy_m = PsyModel.init(48000, 2, 64_000);
+    var psy_m = PsyModel.init(48000, 64_000);
     const long_tbl = sfb_tables.longTableForRate(48000);
 
     // Strong 100 Hz bass + quiet 10 kHz cymbal tone: bass must NOT mask 10 kHz!

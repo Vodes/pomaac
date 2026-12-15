@@ -59,19 +59,13 @@ pub inline fn pow34(abs_x: f32) f32 {
 /// Computes the smallest legal scalefactor `sf in 0..255` such that a coefficient
 /// with `peak_pow34 = |X_max|^(3/4)` quantizes to `<= 8191`.
 pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
-    if (!std.math.isFinite(peak_pow34)) {
-        return if (std.math.isNan(peak_pow34) or peak_pow34 <= 0.0) 0 else 255;
-    }
-    if (peak_pow34 <= 0.0) return 0;
+    if (!(peak_pow34 > 0.0)) return 0;
+    if (!std.math.isFinite(peak_pow34)) return 255;
     // Need: peak_pow34 * 2^(-3*(sf-100)/16) + quant_magic < 8192.0
     // => (sf - 100) > (16/3) * log2(peak_pow34 / (8191.5 - quant_magic))
     const limit: f32 = @as(f32, @floatFromInt(max_quant_val)) + 0.5 - quant_magic;
     if (peak_pow34 * inv_gain_pow34_table[0] < limit) return 0;
-    const ratio = peak_pow34 / limit;
-    const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(ratio);
-    if (!std.math.isFinite(sf_f)) {
-        return if (sf_f > 0.0) 255 else 0;
-    }
+    const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(peak_pow34 / limit);
     var sf: i32 = @intFromFloat(std.math.clamp(@ceil(sf_f), 0.0, 255.0));
     // Double-check against actual table multiplication to guard against rounding at the edge.
     while (sf < 255 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + quant_magic) >= @as(f32, @floatFromInt(max_quant_val + 1))) {
@@ -84,16 +78,11 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
 pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
     if (!std.math.isFinite(abs_pow34) or abs_pow34 <= 0.0) return 0;
     const scaled = abs_pow34 * inv_gain_pow34_table[sf];
-    if (!std.math.isFinite(scaled)) {
-        const max_q: i16 = @intCast(max_quant_val);
-        return if (negative) -max_q else max_q;
-    }
     // Perceptual deadzone on the 0 <-> 1 boundary (0.635 vs 0.595) prevents positive
     // high-frequency energy bias and saves sparse ±1 noise bits while keeping standard
     // 0.4054 rounding for |q| >= 2.
     if (scaled < 0.635) return 0;
-    const clamped = std.math.clamp(scaled + quant_magic, 0.0, @as(f32, @floatFromInt(max_quant_val)));
-    const mag_i: i32 = @intFromFloat(clamped);
+    const mag_i: i32 = @intFromFloat(@min(scaled + quant_magic, @as(f32, @floatFromInt(max_quant_val))));
     return @intCast(if (negative) -mag_i else mag_i);
 }
 

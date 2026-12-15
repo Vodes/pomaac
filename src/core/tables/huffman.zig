@@ -6,23 +6,6 @@ const bit_writer = @import("../bitstream/writer.zig");
 
 pub const max_quantized_magnitude: i32 = 8191;
 
-pub const CodebookKind = enum(u4) {
-    zero = 0,
-    quad_signed_1 = 1,
-    quad_signed_2 = 2,
-    quad_unsigned_3 = 3,
-    quad_unsigned_4 = 4,
-    pair_signed_5 = 5,
-    pair_signed_6 = 6,
-    pair_unsigned_7 = 7,
-    pair_unsigned_8 = 8,
-    pair_unsigned_9 = 9,
-    pair_unsigned_10 = 10,
-    pair_escape_11 = 11,
-    intensity_2 = 14,
-    intensity = 15,
-};
-
 pub const CodebookMeta = struct {
     dimension: u8,
     largest_abs_value: u8,
@@ -342,23 +325,20 @@ pub fn writeScalefactorDelta(bw: *bit_writer.BitWriter, delta: i32) bit_writer.E
     try bw.writeBits(scalefactor_codes[idx], @intCast(scalefactor_lengths[idx]));
 }
 
+inline fn escapePrefix(magnitude: u32) u5 {
+    std.debug.assert(magnitude >= 16 and magnitude <= max_quantized_magnitude);
+    return @intCast((31 - @as(u32, @clz(magnitude))) - 4);
+}
+
 /// Bit count for a codebook-11 escape sequence encoding `magnitude >= 16`.
 pub fn escapeBits(magnitude: u32) u32 {
-    std.debug.assert(magnitude >= 16 and magnitude <= max_quantized_magnitude);
-    var prefix: u32 = 0;
-    while ((@as(u32, 1) << @intCast(prefix + 5)) <= magnitude) {
-        prefix += 1;
-    }
+    const prefix: u32 = escapePrefix(magnitude);
     // `prefix` ones + 1 zero separator + `(prefix + 4)` remainder bits.
     return 2 * prefix + 5;
 }
 
 pub fn writeEscape(bw: *bit_writer.BitWriter, magnitude: u32) bit_writer.Error!void {
-    std.debug.assert(magnitude >= 16 and magnitude <= max_quantized_magnitude);
-    var prefix: u5 = 0;
-    while ((@as(u32, 1) << (prefix + 5)) <= magnitude) {
-        prefix += 1;
-    }
+    const prefix = escapePrefix(magnitude);
     if (prefix > 0) {
         const ones_mask: u32 = (@as(u32, 1) << prefix) - 1;
         try bw.writeBits(ones_mask, prefix);

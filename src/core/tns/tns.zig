@@ -117,52 +117,31 @@ pub const TnsState = struct {
         const applied_end_sfb = @min(@as(usize, max_sfb), @min(max_bands, num_swb));
         if (applied_end_sfb == 0) return .{};
 
-        var result: TnsResult = .{};
+        const num_windows: usize = if (is_short) frame.max_short_windows else 1;
+        const win_len: usize = if (is_short) 128 else 1024;
+        const coef_res: u4 = if (is_short) coef_res_short else coef_res_long;
+        std.debug.assert(swb_offsets[num_swb] == win_len);
 
-        if (is_short) {
-            std.debug.assert(swb_offsets[num_swb] == 128);
-            for (0..frame.max_short_windows) |w| {
-                const win_spec = spectrum[w * 128 ..][0..128];
-                var flt: frame.TnsFilter = .{};
-                const pred_gain = analyzeAndFilterWindow(
-                    win_spec,
-                    swb_offsets,
-                    applied_end_sfb,
-                    sample_rate,
-                    true,
-                    &flt,
-                );
-                if (flt.order > 0) {
-                    out_tns.present = true;
-                    out_tns.num_filters[w] = 1;
-                    out_tns.coef_res[w] = coef_res_short;
-                    out_tns.filters[w][0] = flt;
-                    result.active = true;
-                    result.num_active_windows += 1;
-                    if (pred_gain > result.max_pred_gain) {
-                        result.max_pred_gain = pred_gain;
-                    }
-                }
-            }
-        } else {
-            std.debug.assert(swb_offsets[num_swb] == 1024);
+        var result: TnsResult = .{};
+        for (0..num_windows) |w| {
+            const win_spec = spectrum[w * win_len ..][0..win_len];
             var flt: frame.TnsFilter = .{};
             const pred_gain = analyzeAndFilterWindow(
-                spectrum[0..1024],
+                win_spec,
                 swb_offsets,
                 applied_end_sfb,
                 sample_rate,
-                false,
+                is_short,
                 &flt,
             );
             if (flt.order > 0) {
                 out_tns.present = true;
-                out_tns.num_filters[0] = 1;
-                out_tns.coef_res[0] = coef_res_long;
-                out_tns.filters[0][0] = flt;
+                out_tns.num_filters[w] = 1;
+                out_tns.coef_res[w] = coef_res;
+                out_tns.filters[w][0] = flt;
                 result.active = true;
-                result.num_active_windows = 1;
-                result.max_pred_gain = pred_gain;
+                result.num_active_windows += 1;
+                result.max_pred_gain = @max(result.max_pred_gain, pred_gain);
             }
         }
 
