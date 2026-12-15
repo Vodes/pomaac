@@ -54,6 +54,8 @@ test {
     _ = mdct;
     _ = psy;
     _ = psy.block_switch;
+    _ = stereo;
+    _ = tns;
     _ = quant.sections;
     _ = quant.quantizer;
     _ = quant.rate_control;

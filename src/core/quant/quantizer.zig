@@ -92,6 +92,7 @@ pub fn prepareChannel(
                 scratch.band_energy[idx] = 0.0;
                 scratch.band_min_sf[idx] = 0;
                 scratch.base_sf[idx] = 104;
+                any_active = true;
                 continue;
             }
 

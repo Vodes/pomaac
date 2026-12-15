@@ -549,6 +549,46 @@ pub const Encoder = struct {
             }
         }
 
+        // 4b. Temporal Noise Shaping (TNS analysis FIR) per non-LFE channel, BEFORE M/S & IS
+        //     (exact mirror of ISO/IEC 14496-3 decoder order: Dequant -> M/S -> IS -> TNS IIR).
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| self.applyTnsAndAdjustThresholds(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy),
+                .lfe => {}, // LFE channels never use TNS.
+                .cpe => |p| {
+                    self.applyTnsAndAdjustThresholds(p.left, seqs[p.left], long_tbl.offsets, short_tbl.offsets, policy);
+                    self.applyTnsAndAdjustThresholds(p.right, seqs[p.right], long_tbl.offsets, short_tbl.offsets, policy);
+                },
+            }
+        }
+
+        // 4c. Joint Stereo (Intensity Stereo at <= 48 kbps/ch + Mid/Side stereo) per CPE.
+        var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
+        var cpe_idx: usize = 0;
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .cpe => |p| {
+                    const is_short = seqs[p.left] == .eight_short;
+                    const offsets = if (is_short) short_tbl.offsets else long_tbl.offsets;
+                    const cpe_max_sfb = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
+                    cpe_ms_info[cpe_idx] = stereo.applyJointStereo(
+                        &self.workspace.mdct_spec[p.left],
+                        &self.workspace.mdct_spec[p.right],
+                        &self.workspace.thresholds[p.left],
+                        &self.workspace.thresholds[p.right],
+                        &self.workspace.ch_streams[p.left],
+                        &self.workspace.ch_streams[p.right],
+                        offsets,
+                        cpe_max_sfb,
+                        self.cfg.sample_rate,
+                        policy.effective_per_ch_bps,
+                    );
+                    cpe_idx += 1;
+                },
+                else => {},
+            }
+        }
+
         // 5. Plan frame bit budget and run joint quantization across all channels.
         const budget = self.rate_controller.planFrame(total_pe, any_short);
 
@@ -557,6 +597,7 @@ pub const Encoder = struct {
         var include_ics: [max_channels]bool = @splat(true);
         var fixed_overhead: u32 = 3 + 7; // ID_END (3) + worst-case byte alignment (7)
 
+        cpe_idx = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .sce => |s| {
@@ -569,10 +610,18 @@ pub const Encoder = struct {
                 },
                 .cpe => |p| {
                     const cpe_short = seqs[p.left] == .eight_short;
-                    // common_window = 1: ID_CPE(3) + tag(4) + common_window(1) + ics_info + ms_mask(2)
-                    fixed_overhead += 3 + 4 + 1 + frame.countIcsInfoBits(cpe_short) + 2;
+                    const cpe_max_sfb: u32 = if (cpe_short) policy.short_max_sfb else policy.long_max_sfb;
+                    var g_lens: [frame.max_short_windows]u8 = @splat(1);
+                    const n_groups: u32 = if (cpe_short)
+                        @intCast(frame.decodeGroupLengths(self.workspace.ch_streams[p.left].scale_factor_grouping, &g_lens))
+                    else
+                        1;
+                    const ms_bits: u32 = 2 + (if (cpe_ms_info[cpe_idx].mask_present == 1) n_groups * cpe_max_sfb else 0);
+                    // common_window = 1: ID_CPE(3) + tag(4) + common_window(1) + ics_info + ms_mask
+                    fixed_overhead += 3 + 4 + 1 + frame.countIcsInfoBits(cpe_short) + ms_bits;
                     include_ics[p.left] = false;
                     include_ics[p.right] = false;
+                    cpe_idx += 1;
                 },
             }
         }
@@ -599,21 +648,49 @@ pub const Encoder = struct {
             budget.max_bits,
         );
 
-        // Trim trailing all-zero bands per element (common-window CPE must share `max_sfb` & group stride).
+        // Trim trailing all-zero bands per element (common-window CPE must share `max_sfb` & group stride)
+        // and compact M/S masks & sanitize TNS filters to match the final `max_sfb`.
+        cpe_idx = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
-                .sce => |s| sections.trimTrailingZeroBands(&self.workspace.ch_streams[s.ch]),
+                .sce => |s| {
+                    const is_short = seqs[s.ch] == .eight_short;
+                    const num_swb = if (is_short) short_tbl.num_sfb else long_tbl.num_sfb;
+                    sections.trimTrailingZeroBands(&self.workspace.ch_streams[s.ch]);
+                    tns.sanitizeAfterTrim(
+                        &self.workspace.ch_streams[s.ch].tns,
+                        num_swb,
+                        self.workspace.ch_streams[s.ch].max_sfb,
+                        self.cfg.sample_rate,
+                        is_short,
+                    );
+                },
                 .lfe => |l| sections.trimTrailingZeroBands(&self.workspace.ch_streams[l.ch]),
-                .cpe => |p| sections.trimTrailingZeroBandsPair(
-                    &self.workspace.ch_streams[p.left],
-                    &self.workspace.ch_streams[p.right],
-                ),
+                .cpe => |p| {
+                    const left = &self.workspace.ch_streams[p.left];
+                    const right = &self.workspace.ch_streams[p.right];
+                    const is_short = seqs[p.left] == .eight_short;
+                    const num_swb = if (is_short) short_tbl.num_sfb else long_tbl.num_sfb;
+                    const old_max = left.max_sfb;
+                    sections.trimTrailingZeroBandsPair(left, right);
+                    if (left.max_sfb != old_max) {
+                        var g_lens: [frame.max_short_windows]u8 = @splat(1);
+                        const n_groups: usize = if (is_short)
+                            frame.decodeGroupLengths(left.scale_factor_grouping, &g_lens)
+                        else
+                            1;
+                        stereo.compactMidSideInfo(&cpe_ms_info[cpe_idx], old_max, left.max_sfb, n_groups);
+                    }
+                    tns.sanitizeAfterTrim(&left.tns, num_swb, left.max_sfb, self.cfg.sample_rate, is_short);
+                    tns.sanitizeAfterTrim(&right.tns, num_swb, right.max_sfb, self.cfg.sample_rate, is_short);
+                    cpe_idx += 1;
+                },
             }
         }
 
         // 6. Assemble ISO/IEC 14496-3 `raw_data_block`.
         var bw = bit_writer.BitWriter.init(self.workspace.raw_packet_buf);
-        const no_ms: frame.MidSideInfo = .{};
+        cpe_idx = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .sce => |s| {
@@ -634,8 +711,9 @@ pub const Encoder = struct {
                         offsets,
                         offsets,
                         true,
-                        &no_ms,
+                        &cpe_ms_info[cpe_idx],
                     );
+                    cpe_idx += 1;
                 },
             }
         }
@@ -704,6 +782,104 @@ pub const Encoder = struct {
                 policy.long_max_sfb,
                 &self.workspace.thresholds[c],
             );
+        }
+    }
+
+    fn applyTnsAndAdjustThresholds(
+        self: *Encoder,
+        c: usize,
+        seq: mdct.WindowSequence,
+        long_offsets: []const u16,
+        short_offsets: []const u16,
+        policy: rate_control.BandwidthPolicy,
+    ) void {
+        const is_short = seq == .eight_short;
+        const offsets = if (is_short) short_offsets else long_offsets;
+        const max_sfb_u8 = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
+        const max_sfb: usize = max_sfb_u8;
+        if (max_sfb == 0) return;
+
+        var group_lens: [frame.max_short_windows]u8 = @splat(1);
+        const num_groups: usize = if (is_short)
+            frame.decodeGroupLengths(self.workspace.ch_streams[c].scale_factor_grouping, &group_lens)
+        else
+            1;
+
+        var pre_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        computeGroupedBandEnergies(
+            &self.workspace.mdct_spec[c],
+            offsets,
+            max_sfb,
+            is_short,
+            num_groups,
+            &group_lens,
+            &pre_energy,
+        );
+
+        const tns_res = self.tns_state.applyTns(
+            &self.workspace.mdct_spec[c],
+            seq,
+            offsets,
+            max_sfb_u8,
+            self.cfg.sample_rate,
+            &self.workspace.ch_streams[c].tns,
+        );
+        if (!tns_res.active) return;
+
+        var post_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        computeGroupedBandEnergies(
+            &self.workspace.mdct_spec[c],
+            offsets,
+            max_sfb,
+            is_short,
+            num_groups,
+            &group_lens,
+            &post_energy,
+        );
+
+        // Scale masking thresholds by the local TNS FIR attenuation ratio so decoder
+        // IIR synthesis reconstructs quantization noise at the original psychoacoustic level.
+        for (0..num_groups * max_sfb) |idx| {
+            if (pre_energy[idx] > 1.0 and post_energy[idx] < pre_energy[idx]) {
+                const ratio = std.math.clamp(post_energy[idx] / pre_energy[idx], 0.12, 1.0);
+                self.workspace.thresholds[c][idx] *= ratio;
+            }
+        }
+    }
+
+    fn computeGroupedBandEnergies(
+        spec: *const [1024]f32,
+        offsets: []const u16,
+        max_sfb: usize,
+        is_short: bool,
+        num_groups: usize,
+        group_lens: *const [frame.max_short_windows]u8,
+        out_energy: *[frame.max_grouped_sfb]f32,
+    ) void {
+        var win_base: usize = 0;
+        for (0..num_groups) |g| {
+            const g_len: usize = if (is_short) group_lens[g] else 1;
+            for (0..max_sfb) |b| {
+                const start: usize = offsets[b];
+                const end: usize = offsets[b + 1];
+                var e: f32 = 0.0;
+                if (is_short) {
+                    for (0..g_len) |w| {
+                        const base = (win_base + w) * 128;
+                        for (start..end) |k| {
+                            const v = spec[base + k];
+                            e += v * v;
+                        }
+                    }
+                } else {
+                    for (start..end) |k| {
+                        const v = spec[k];
+                        e += v * v;
+                    }
+                }
+                out_energy[g * max_sfb + b] = e;
+            }
+            win_base += g_len;
         }
     }
 };
