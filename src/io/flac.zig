@@ -18,6 +18,95 @@ pub const Info = struct {
     total_samples: u64 = 0,
 };
 
+pub const NumberPair = struct {
+    num: ?u16 = null,
+    total: ?u16 = null,
+};
+
+const TextFieldMap = struct {
+    vorbis_key: []const u8,
+    tag_field: []const u8,
+};
+
+const text_field_map = [_]TextFieldMap{
+    .{ .vorbis_key = "TITLE", .tag_field = "title" },
+    .{ .vorbis_key = "ARTIST", .tag_field = "artist" },
+    .{ .vorbis_key = "ALBUM", .tag_field = "album" },
+    .{ .vorbis_key = "ALBUMARTIST", .tag_field = "album_artist" },
+    .{ .vorbis_key = "GENRE", .tag_field = "genre" },
+    .{ .vorbis_key = "DATE", .tag_field = "date" },
+    .{ .vorbis_key = "COMMENT", .tag_field = "comment" },
+    .{ .vorbis_key = "ENCODER", .tag_field = "encoder" },
+};
+
+/// Returns the exact normalization factor `2^-(bits_per_sample - 1)` for signed
+/// FLAC PCM samples (`4 <= bits_per_sample <= 32`), or `null` if out of range.
+pub fn pcmInvScale(bits_per_sample: u32) ?f64 {
+    if (bits_per_sample < 4 or bits_per_sample > 32) return null;
+    const shift: u6 = @intCast(bits_per_sample - 1);
+    return 1.0 / @as(f64, @floatFromInt(@as(u64, 1) << shift));
+}
+
+/// Parses Vorbis track/disc values such as `"3"` or `"3/12"`.
+pub fn parseNumberPair(raw: []const u8) NumberPair {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .{};
+    if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| {
+        const left = std.mem.trim(u8, trimmed[0..slash], " \t\r\n");
+        const right = std.mem.trim(u8, trimmed[slash + 1 ..], " \t\r\n");
+        return .{
+            .num = std.fmt.parseInt(u16, left, 10) catch null,
+            .total = std.fmt.parseInt(u16, right, 10) catch null,
+        };
+    }
+    return .{
+        .num = std.fmt.parseInt(u16, trimmed, 10) catch null,
+        .total = null,
+    };
+}
+
+/// Applies a single `KEY=VALUE` Vorbis comment entry to `tags`.
+pub fn applyVorbisComment(allocator: std.mem.Allocator, tags: *meta.TagSet, kv: []const u8) void {
+    const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return;
+    const key = kv[0..eq];
+    const val = kv[eq + 1 ..];
+
+    inline for (text_field_map) |mapping| {
+        if (std.ascii.eqlIgnoreCase(key, mapping.vorbis_key)) {
+            tags.setField(allocator, mapping.tag_field, val) catch {};
+            return;
+        }
+    }
+    if (std.ascii.eqlIgnoreCase(key, "DESCRIPTION")) {
+        if (tags.comment == null) {
+            tags.setField(allocator, "comment", val) catch {};
+        }
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(key, "TRACKNUMBER")) {
+        const pair = parseNumberPair(val);
+        if (pair.num) |n| tags.track_number = n;
+        if (pair.total) |t| tags.track_total = t;
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(key, "TRACKTOTAL") or std.ascii.eqlIgnoreCase(key, "TOTALTRACKS")) {
+        const pair = parseNumberPair(val);
+        if (pair.num) |t| tags.track_total = t;
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(key, "DISCNUMBER")) {
+        const pair = parseNumberPair(val);
+        if (pair.num) |n| tags.disc_number = n;
+        if (pair.total) |t| tags.disc_total = t;
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(key, "DISCTOTAL") or std.ascii.eqlIgnoreCase(key, "TOTALDISCS")) {
+        const pair = parseNumberPair(val);
+        if (pair.num) |t| tags.disc_total = t;
+        return;
+    }
+}
+
 const DecodeContext = struct {
     allocator: std.mem.Allocator,
     info: Info = .{},
@@ -128,12 +217,35 @@ pub const FlacReader = struct {
         client_data: ?*anyopaque,
     ) callconv(.c) c.FLAC__StreamDecoderWriteStatus {
         const ctx: *DecodeContext = @ptrCast(@alignCast(client_data orelse return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT));
-        const fr = frame orelse return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        const fr = frame orelse {
+            ctx.had_error = true;
+            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        };
 
         const blocksize: usize = fr.header.blocksize;
         const channels: usize = fr.header.channels;
-        const bps: u5 = @intCast(@min(fr.header.bits_per_sample, 31));
-        const inv_scale: f32 = 1.0 / @as(f32, @floatFromInt(@as(u32, 1) << (bps - 1)));
+        if (channels == 0 or channels != ctx.info.channels) {
+            ctx.had_error = true;
+            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        }
+
+        const inv_scale = pcmInvScale(fr.header.bits_per_sample) orelse {
+            ctx.had_error = true;
+            return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+        };
+
+        if (blocksize > 0) {
+            if (buffer == null) {
+                ctx.had_error = true;
+                return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+            }
+            for (0..channels) |ch| {
+                if (buffer[ch] == null) {
+                    ctx.had_error = true;
+                    return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+                }
+            }
+        }
 
         ctx.pcm_queue.ensureUnusedCapacity(ctx.allocator, blocksize * channels) catch {
             ctx.had_error = true;
@@ -142,7 +254,7 @@ pub const FlacReader = struct {
 
         for (0..blocksize) |i| {
             for (0..channels) |ch| {
-                const sample: f32 = @as(f32, @floatFromInt(buffer[ch][i])) * inv_scale;
+                const sample: f32 = @floatCast(@as(f64, @floatFromInt(buffer[ch][i])) * inv_scale);
                 ctx.pcm_queue.appendAssumeCapacity(sample);
             }
         }
@@ -161,8 +273,8 @@ pub const FlacReader = struct {
                 const si = md.data.stream_info;
                 ctx.info = .{
                     .sample_rate = si.sample_rate,
-                    .channels = @intCast(si.channels),
-                    .bits_per_sample = @intCast(si.bits_per_sample),
+                    .channels = @intCast(@min(si.channels, std.math.maxInt(u16))),
+                    .bits_per_sample = @intCast(@min(si.bits_per_sample, std.math.maxInt(u16))),
                     .total_samples = si.total_samples,
                 };
             },
@@ -171,23 +283,7 @@ pub const FlacReader = struct {
                 for (0..vc.num_comments) |i| {
                     const entry = vc.comments[i];
                     if (entry.entry == null or entry.length == 0) continue;
-                    const kv = entry.entry[0..entry.length];
-                    const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
-                    const key = kv[0..eq];
-                    const val = kv[eq + 1 ..];
-                    if (std.ascii.eqlIgnoreCase(key, "TITLE")) {
-                        ctx.tags.setField(ctx.allocator, "title", val) catch {};
-                    } else if (std.ascii.eqlIgnoreCase(key, "ARTIST")) {
-                        ctx.tags.setField(ctx.allocator, "artist", val) catch {};
-                    } else if (std.ascii.eqlIgnoreCase(key, "ALBUM")) {
-                        ctx.tags.setField(ctx.allocator, "album", val) catch {};
-                    } else if (std.ascii.eqlIgnoreCase(key, "ALBUMARTIST")) {
-                        ctx.tags.setField(ctx.allocator, "album_artist", val) catch {};
-                    } else if (std.ascii.eqlIgnoreCase(key, "GENRE")) {
-                        ctx.tags.setField(ctx.allocator, "genre", val) catch {};
-                    } else if (std.ascii.eqlIgnoreCase(key, "DATE")) {
-                        ctx.tags.setField(ctx.allocator, "date", val) catch {};
-                    }
+                    applyVorbisComment(ctx.allocator, ctx.tags, entry.entry[0..entry.length]);
                 }
             },
             c.FLAC__METADATA_TYPE_PICTURE => {
@@ -223,4 +319,68 @@ test "libFLAC links and initializes a stream decoder cleanly" {
     try std.testing.expectEqual(@as(c.FLAC__StreamDecoderState, c.FLAC__STREAM_DECODER_UNINITIALIZED), c.FLAC__stream_decoder_get_state(dec));
     const version = std.mem.span(c.FLAC__VERSION_STRING);
     try std.testing.expect(version.len > 0);
+}
+
+test "pcmInvScale normalizes 4..32-bit signed FLAC samples accurately without 32-bit +6 dB bug" {
+    try std.testing.expectEqual(@as(?f64, null), pcmInvScale(0));
+    try std.testing.expectEqual(@as(?f64, null), pcmInvScale(3));
+    try std.testing.expectEqual(@as(?f64, null), pcmInvScale(33));
+
+    const s16 = pcmInvScale(16).?;
+    try std.testing.expectEqual(@as(f32, -1.0), @as(f32, @floatCast(@as(f64, -32768.0) * s16)));
+    try std.testing.expectEqual(@as(f32, 0.5), @as(f32, @floatCast(@as(f64, 16384.0) * s16)));
+
+    const s24 = pcmInvScale(24).?;
+    try std.testing.expectEqual(@as(f32, -1.0), @as(f32, @floatCast(@as(f64, -8388608.0) * s24)));
+    try std.testing.expectEqual(@as(f32, 0.5), @as(f32, @floatCast(@as(f64, 4194304.0) * s24)));
+
+    const s32 = pcmInvScale(32).?;
+    const min_i32: f64 = @floatFromInt(@as(i32, std.math.minInt(i32)));
+    const half_i32: f64 = @floatFromInt(@as(i32, 1 << 30));
+    try std.testing.expectEqual(@as(f32, -1.0), @as(f32, @floatCast(min_i32 * s32)));
+    try std.testing.expectEqual(@as(f32, 0.5), @as(f32, @floatCast(half_i32 * s32)));
+}
+
+test "parseNumberPair and applyVorbisComment parse track/disc ratios and extended tags" {
+    const p1 = parseNumberPair("3");
+    try std.testing.expectEqual(@as(?u16, 3), p1.num);
+    try std.testing.expectEqual(@as(?u16, null), p1.total);
+
+    const p2 = parseNumberPair("3/12");
+    try std.testing.expectEqual(@as(?u16, 3), p2.num);
+    try std.testing.expectEqual(@as(?u16, 12), p2.total);
+
+    const p3 = parseNumberPair(" 01 / 02 ");
+    try std.testing.expectEqual(@as(?u16, 1), p3.num);
+    try std.testing.expectEqual(@as(?u16, 2), p3.total);
+
+    const p_bad = parseNumberPair("abc/def");
+    try std.testing.expectEqual(@as(?u16, null), p_bad.num);
+    try std.testing.expectEqual(@as(?u16, null), p_bad.total);
+
+    const alloc = std.testing.allocator;
+    var tags: meta.TagSet = .{};
+    defer tags.deinit(alloc);
+
+    applyVorbisComment(alloc, &tags, "TITLE=Song");
+    applyVorbisComment(alloc, &tags, "DESCRIPTION=Desc Comment");
+    applyVorbisComment(alloc, &tags, "COMMENT=Explicit Comment");
+    applyVorbisComment(alloc, &tags, "DESCRIPTION=Should Not Overwrite");
+    applyVorbisComment(alloc, &tags, "ENCODER=libFLAC 1.5.0");
+    applyVorbisComment(alloc, &tags, "TRACKNUMBER=3/12");
+    applyVorbisComment(alloc, &tags, "DISCNUMBER=1");
+    applyVorbisComment(alloc, &tags, "TOTALDISCS=2");
+
+    try std.testing.expectEqualStrings("Song", tags.title.?);
+    try std.testing.expectEqualStrings("Explicit Comment", tags.comment.?);
+    try std.testing.expectEqualStrings("libFLAC 1.5.0", tags.encoder.?);
+    try std.testing.expectEqual(@as(?u16, 3), tags.track_number);
+    try std.testing.expectEqual(@as(?u16, 12), tags.track_total);
+    try std.testing.expectEqual(@as(?u16, 1), tags.disc_number);
+    try std.testing.expectEqual(@as(?u16, 2), tags.disc_total);
+
+    applyVorbisComment(alloc, &tags, "TOTALTRACKS=15");
+    applyVorbisComment(alloc, &tags, "DISCTOTAL=4");
+    try std.testing.expectEqual(@as(?u16, 15), tags.track_total);
+    try std.testing.expectEqual(@as(?u16, 4), tags.disc_total);
 }

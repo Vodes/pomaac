@@ -2,6 +2,8 @@
 
 #include "CDSPResampler.h"
 
+#include <algorithm>
+#include <climits>
 #include <new>
 #include <vector>
 
@@ -27,7 +29,8 @@ pomaac_r8b_resampler *pomaac_r8b_create(
     size_t max_in_frames,
     uint8_t channels
 ) {
-    if (src_rate <= 0.0 || dst_rate <= 0.0 || max_in_frames == 0 || channels == 0 || channels > 8) {
+    if (src_rate <= 0.0 || dst_rate <= 0.0 || max_in_frames == 0 ||
+        max_in_frames > static_cast<size_t>(INT_MAX) || channels == 0 || channels > 8) {
         return nullptr;
     }
 
@@ -71,6 +74,26 @@ double pomaac_r8b_latency_frac(const pomaac_r8b_resampler *r) {
     return r->resamplers[0]->getLatencyFrac();
 }
 
+size_t pomaac_r8b_latency_samples(const pomaac_r8b_resampler *r) {
+    if (!r || r->resamplers.empty()) return 0;
+    const int lat = r->resamplers[0]->getLatency();
+    return lat > 0 ? static_cast<size_t>(lat) : 0;
+}
+
+size_t pomaac_r8b_in_len_before_out_start(const pomaac_r8b_resampler *r) {
+    if (!r || r->resamplers.empty()) return 0;
+    const int in_len = r->resamplers[0]->getInLenBeforeOutPos(0);
+    return in_len > 0 ? static_cast<size_t>(in_len) : 0;
+}
+
+size_t pomaac_r8b_max_out_frames(const pomaac_r8b_resampler *r, size_t in_frames) {
+    if (!r || r->resamplers.empty() || in_frames == 0 || in_frames > static_cast<size_t>(INT_MAX)) {
+        return 0;
+    }
+    const int out_len = r->resamplers[0]->getMaxOutLen(static_cast<int>(in_frames));
+    return out_len > 0 ? static_cast<size_t>(out_len) : 0;
+}
+
 int64_t pomaac_r8b_process_interleaved_f32(
     pomaac_r8b_resampler *r,
     const float *in_pcm,
@@ -94,6 +117,49 @@ int64_t pomaac_r8b_process_interleaved_f32(
         const int produced = r->resamplers[ch]->process(
             r->in_scratch.data(),
             static_cast<int>(in_frames),
+            op
+        );
+        if (ch == 0) {
+            out_frames = produced;
+        } else if (produced != out_frames) {
+            return -1;
+        }
+        r->out_ptrs[ch] = op;
+    }
+
+    if (static_cast<size_t>(out_frames) > out_cap_frames) {
+        return -1;
+    }
+
+    for (int i = 0; i < out_frames; ++i) {
+        for (uint8_t ch = 0; ch < ch_count; ++ch) {
+            out_pcm[static_cast<size_t>(i) * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
+        }
+    }
+
+    return static_cast<int64_t>(out_frames);
+}
+
+int64_t pomaac_r8b_process_zeros_interleaved_f32(
+    pomaac_r8b_resampler *r,
+    size_t zero_in_frames,
+    float *out_pcm,
+    size_t out_cap_frames
+) {
+    if (!r || !out_pcm || zero_in_frames > r->max_in_frames) {
+        return -1;
+    }
+    if (zero_in_frames == 0) return 0;
+
+    int out_frames = 0;
+    const uint8_t ch_count = r->channels;
+
+    for (uint8_t ch = 0; ch < ch_count; ++ch) {
+        std::fill_n(r->in_scratch.data(), zero_in_frames, 0.0);
+        double *op = nullptr;
+        const int produced = r->resamplers[ch]->process(
+            r->in_scratch.data(),
+            static_cast<int>(zero_in_frames),
             op
         );
         if (ch == 0) {

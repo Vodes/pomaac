@@ -65,14 +65,16 @@ pub fn prepareChannel(
         for (0..8) |w| {
             const base = w * 128;
             for (0..max_line) |k| {
-                const x = input.spectrum[base + k];
+                const raw_x = input.spectrum[base + k];
+                const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
                 scratch.is_neg[base + k] = x < 0.0;
                 scratch.abs_pow34[base + k] = quant_tables.pow34(@abs(x));
             }
         }
     } else {
         for (0..max_line) |k| {
-            const x = input.spectrum[k];
+            const raw_x = input.spectrum[k];
+            const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
             scratch.is_neg[k] = x < 0.0;
             scratch.abs_pow34[k] = quant_tables.pow34(@abs(x));
         }
@@ -109,7 +111,8 @@ pub fn prepareChannel(
                 for (0..g_len) |w| {
                     const base = (win_base + w) * 128;
                     for (start..end) |k| {
-                        const x = input.spectrum[base + k];
+                        const raw_x = input.spectrum[base + k];
+                        const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
                         const ax = @abs(x);
                         energy += x * x;
                         sum_sqrt += @sqrt(ax);
@@ -118,7 +121,8 @@ pub fn prepareChannel(
                 }
             } else {
                 for (start..end) |k| {
-                    const x = input.spectrum[k];
+                    const raw_x = input.spectrum[k];
+                    const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
                     const ax = @abs(x);
                     energy += x * x;
                     sum_sqrt += @sqrt(ax);
@@ -126,12 +130,15 @@ pub fn prepareChannel(
                 }
             }
 
+            if (!std.math.isFinite(energy)) energy = std.math.floatMax(f32);
+            if (!std.math.isFinite(sum_sqrt)) sum_sqrt = std.math.floatMax(f32);
             scratch.band_energy[idx] = energy;
             scratch.band_sum_sqrt[idx] = sum_sqrt;
             const min_sf = quant_tables.minScalefactorForPeakPow34(peak_pow34);
             scratch.band_min_sf[idx] = min_sf;
 
-            const thr = @max(input.thresholds[idx] * threshold_scale, 1e-12);
+            const raw_thr = input.thresholds[idx] * threshold_scale;
+            const thr: f32 = if (std.math.isFinite(raw_thr)) @max(raw_thr, 1e-12) else 1e-12;
             // If the band's entire energy is below the masking threshold (or negligible),
             // zeroing the band is perceptually transparent and saves bits.
             if (energy <= thr * 0.92 or peak_pow34 <= 1e-6) {
@@ -145,8 +152,13 @@ pub fn prepareChannel(
                 // E_noise ≈ (4/27) * g^(3/2) * sum(|X|^0.5)  (with slight margin for deadzone).
                 const denom = @max(0.14815 * sum_sqrt, 1e-12);
                 const g_target = std.math.pow(f32, thr / denom, 2.0 / 3.0);
-                var sf_est: i32 = @intFromFloat(@round(100.0 + 4.0 * @log2(@max(g_target, 1e-12))));
-                sf_est = std.math.clamp(sf_est, @as(i32, min_sf), 255);
+                const sf_raw = 100.0 + 4.0 * @log2(@max(g_target, 1e-12));
+                const sf_est: i32 = if (std.math.isFinite(sf_raw))
+                    @intFromFloat(std.math.clamp(@round(sf_raw), @as(f32, @floatFromInt(min_sf)), 255.0))
+                else if (sf_raw > 0.0)
+                    255
+                else
+                    @as(i32, min_sf);
 
                 // Quick local refinement (up to 4 steps) against exact quantized noise energy
                 // so the seed matches the masking threshold closely before global rate search.
@@ -565,9 +577,12 @@ pub fn quantizeChannelAtOffset(
         win_base += g_len;
     }
 
+    // Fixed-point compaction + backward/forward lifting + requantization loop:
     // If zeroed intermediate bands created a >60 jump between surviving non-zero bands,
-    // lift the lower neighbor and re-quantize only those lifted bands.
-    if (nonzero_count > 1) {
+    // lift the lower neighbor and re-quantize lifted bands. Lifting a band can zero it out,
+    // making its neighbors newly adjacent, so iterate until a pass zeros no further bands
+    // (converges in <= initial nonzero_count iterations).
+    while (nonzero_count > 1) {
         var needs_requant = false;
         var orig_sfs: [max_grouped_sfb]i32 = undefined;
         @memcpy(orig_sfs[0..nonzero_count], nonzero_sfs[0..nonzero_count]);
@@ -586,43 +601,61 @@ pub fn quantizeChannelAtOffset(
             }
         }
 
-        if (needs_requant) {
-            for (0..nonzero_count) |k| {
-                if (nonzero_sfs[k] == orig_sfs[k]) continue;
-                const idx = nonzero_indices[k];
-                const g = idx / max_sfb;
-                const b = idx % max_sfb;
-                const sf_u8: u8 = @intCast(std.math.clamp(nonzero_sfs[k], 0, 255));
-                ch.scalefactors[idx] = sf_u8;
+        if (!needs_requant) break;
 
-                var wb: usize = 0;
-                for (0..g) |gg| wb += if (is_short) group_lens[gg] else 1;
-                const g_len: usize = if (is_short) group_lens[g] else 1;
-                const start: usize = input.swb_offsets[b];
-                const end: usize = input.swb_offsets[b + 1];
+        var new_nonzero_count: usize = 0;
+        var any_zeroed = false;
 
-                var any_nz = false;
-                if (is_short) {
-                    for (0..g_len) |w| {
-                        const base = (wb + w) * 128;
-                        for (start..end) |line| {
-                            const q = quant_tables.quantizeLine(scratch.abs_pow34[base + line], scratch.is_neg[base + line], sf_u8);
-                            ch.quantized[base + line] = q;
-                            if (q != 0) any_nz = true;
-                        }
-                    }
-                } else {
+        for (0..nonzero_count) |k| {
+            const idx = nonzero_indices[k];
+            if (nonzero_sfs[k] == orig_sfs[k]) {
+                nonzero_indices[new_nonzero_count] = idx;
+                nonzero_sfs[new_nonzero_count] = nonzero_sfs[k];
+                new_nonzero_count += 1;
+                continue;
+            }
+
+            const g = idx / max_sfb;
+            const b = idx % max_sfb;
+            const sf_u8: u8 = @intCast(std.math.clamp(nonzero_sfs[k], 0, 255));
+            ch.scalefactors[idx] = sf_u8;
+
+            var wb: usize = 0;
+            for (0..g) |gg| wb += if (is_short) group_lens[gg] else 1;
+            const g_len: usize = if (is_short) group_lens[g] else 1;
+            const start: usize = input.swb_offsets[b];
+            const end: usize = input.swb_offsets[b + 1];
+
+            var any_nz = false;
+            if (is_short) {
+                for (0..g_len) |w| {
+                    const base = (wb + w) * 128;
                     for (start..end) |line| {
-                        const q = quant_tables.quantizeLine(scratch.abs_pow34[line], scratch.is_neg[line], sf_u8);
-                        ch.quantized[line] = q;
+                        const q = quant_tables.quantizeLine(scratch.abs_pow34[base + line], scratch.is_neg[base + line], sf_u8);
+                        ch.quantized[base + line] = q;
                         if (q != 0) any_nz = true;
                     }
                 }
-                if (!any_nz) {
-                    ch.codebooks[idx] = 0;
+            } else {
+                for (start..end) |line| {
+                    const q = quant_tables.quantizeLine(scratch.abs_pow34[line], scratch.is_neg[line], sf_u8);
+                    ch.quantized[line] = q;
+                    if (q != 0) any_nz = true;
                 }
             }
+
+            if (any_nz) {
+                nonzero_indices[new_nonzero_count] = idx;
+                nonzero_sfs[new_nonzero_count] = sf_u8;
+                new_nonzero_count += 1;
+            } else {
+                ch.codebooks[idx] = 0;
+                any_zeroed = true;
+            }
         }
+
+        nonzero_count = new_nonzero_count;
+        if (!any_zeroed) break;
     }
 
     // Set `global_gain` to the first surviving non-zero band's scalefactor.
@@ -736,9 +769,9 @@ pub fn quantizeChannelsJoint(
         if (bits0 <= max_bits) {
             return bits0;
         }
-        // Exceeded hard AAC frame cap: binary search `delta > 0` to fit `<= max_bits`.
+        // Exceeded hard AAC frame cap: binary search `delta > 0` up to 255 to fit `<= max_bits`.
         var lo: i32 = 0;
-        var hi: i32 = 128;
+        var hi: i32 = 255;
         while (lo + 1 < hi) {
             const mid = @divFloor(lo + hi, 2);
             const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, mid);
@@ -748,7 +781,11 @@ pub fn quantizeChannelsJoint(
                 lo = mid;
             }
         }
-        return evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, hi);
+        const capped_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, hi);
+        if (capped_bits > max_bits) {
+            return enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
+        }
+        return capped_bits;
     }
 
     // 2. Bitrate-targeted mode (`CBR` / `ABR` / `CVBR`):
@@ -759,10 +796,10 @@ pub fn quantizeChannelsJoint(
     const bits0 = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, 0);
 
     var lo: i32 = -64;
-    var hi: i32 = 128;
+    var hi: i32 = 255;
 
     if (bits0 <= goal) {
-        // Under budget: search negative `delta` (finer quality) down to `-48` (or until bits > goal).
+        // Under budget: search negative `delta` (finer quality) down to `-64` (or until bits > goal).
         hi = 0;
         lo = -8;
         while (lo > -64) {
@@ -773,16 +810,15 @@ pub fn quantizeChannelsJoint(
         }
         if (lo <= -64) lo = -64;
     } else {
-        // Over budget: search positive `delta` (coarser quantization) up to `128`.
+        // Over budget: search positive `delta` (coarser quantization) up to `255`.
         lo = 0;
         hi = 8;
-        while (hi < 128) {
+        while (hi < 255) {
             const b = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, hi);
             if (b <= goal) break;
             lo = hi;
-            hi *= 2;
+            hi = @min(hi * 2, 255);
         }
-        if (hi > 128) hi = 128;
     }
 
     // Binary search invariant: `hi` is feasible (`<= goal` if possible), `lo` is finer (`> goal`).
@@ -799,9 +835,9 @@ pub fn quantizeChannelsJoint(
     // Check if `lo` fits within `max_bits` and is closer to `goal` (allowed slight overshoot within reservoir).
     var chosen = hi;
     var final_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen);
-    if (final_bits > max_bits and chosen < 160) {
+    if (final_bits > max_bits and chosen < 255) {
         // Safety fallback to strictly enforce hard ISO frame bit cap.
-        var cap_hi: i32 = 160;
+        var cap_hi: i32 = 255;
         var cap_lo: i32 = chosen;
         while (cap_lo + 1 < cap_hi) {
             const mid = @divFloor(cap_lo + cap_hi, 2);
@@ -816,6 +852,10 @@ pub fn quantizeChannelsJoint(
         final_bits = evalAt(channels, inputs, scratches, include_ics_info, fixed_overhead_bits, chosen);
     }
 
+    if (final_bits > max_bits) {
+        return enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
+    }
+
     // One-step perceptual polish: if `chosen - 1` is still within `max_bits` and within 3% of `goal`,
     // prefer the finer quantization to avoid wasting reservoir slack.
     if (chosen > -64 and final_bits < goal) {
@@ -828,6 +868,147 @@ pub fn quantizeChannelsJoint(
     }
 
     return final_bits;
+}
+
+/// Deterministic hard-cap fallback: when even `delta_sf = 255` exceeds `max_bits`,
+/// progressively zeros the highest active scalefactor bands (from the end of bitstream
+/// scan order so earlier differential scalefactor/IS deltas remain strictly valid) until
+/// total bits fit `<= max_bits` or all bands are zero.
+fn enforceMaxBitsFallback(
+    channels: []*frame.ChannelStream,
+    inputs: []const ChannelQuantInput,
+    include_ics_info: []const bool,
+    fixed_overhead_bits: u32,
+    max_bits: u32,
+) u32 {
+    std.debug.assert(channels.len <= 8);
+    var ch_bits: [8]u32 = @splat(0);
+    var ch_num_groups: [8]usize = @splat(1);
+    var ch_group_lens: [8][frame.max_short_windows]u8 = @splat(@splat(1));
+    var ch_cursor: [8]usize = @splat(0);
+
+    var total_bits: u32 = fixed_overhead_bits;
+    for (channels, inputs, include_ics_info, 0..) |ch, inp, inc, c| {
+        const is_short = ch.isShort();
+        ch_num_groups[c] = if (is_short)
+            frame.decodeGroupLengths(ch.scale_factor_grouping, &ch_group_lens[c])
+        else
+            1;
+        ch_cursor[c] = ch_num_groups[c] * @as(usize, ch.max_sfb);
+        ch_bits[c] = frame.countChannelStreamBits(ch, inp.swb_offsets, inc);
+        total_bits += ch_bits[c];
+    }
+
+    while (total_bits > max_bits) {
+        var best_c: ?usize = null;
+        var best_bits: u32 = 0;
+        for (0..channels.len) |c| {
+            if (ch_cursor[c] == 0) continue;
+            if (best_c == null or ch_bits[c] > best_bits) {
+                best_c = c;
+                best_bits = ch_bits[c];
+            }
+        }
+        const c = best_c orelse break;
+        const ch = channels[c];
+        const inp = inputs[c];
+        const is_short = ch.isShort();
+        const bands: usize = ch.max_sfb;
+        const num_groups = ch_num_groups[c];
+        if (bands == 0) {
+            ch_cursor[c] = 0;
+            continue;
+        }
+
+        var zeroed_any = false;
+        while (ch_cursor[c] > 0) {
+            ch_cursor[c] -= 1;
+            const idx = ch_cursor[c];
+            const g = idx / bands;
+            const b = idx % bands;
+            const cb = ch.codebooks[idx];
+            const start: usize = inp.swb_offsets[b];
+            const end: usize = inp.swb_offsets[b + 1];
+
+            var wb: usize = 0;
+            for (0..g) |gg| wb += if (is_short) ch_group_lens[c][gg] else 1;
+            const g_len: usize = if (is_short) ch_group_lens[c][g] else 1;
+
+            var has_nz = (cb == 14 or cb == 15);
+            if (is_short) {
+                for (0..g_len) |w| {
+                    const base = (wb + w) * 128;
+                    for (ch.quantized[base + start .. base + end]) |v| {
+                        if (v != 0) has_nz = true;
+                    }
+                    @memset(ch.quantized[base + start .. base + end], 0);
+                }
+            } else {
+                for (ch.quantized[start..end]) |v| {
+                    if (v != 0) has_nz = true;
+                }
+                @memset(ch.quantized[start..end], 0);
+            }
+
+            if (has_nz) {
+                ch.codebooks[idx] = 0;
+                ch.intensity_positions[idx] = 0;
+                zeroed_any = true;
+                break;
+            }
+        }
+
+        if (!zeroed_any) continue;
+
+        var had_nonzero: [max_grouped_sfb]bool = @splat(false);
+        var first_sf: ?u8 = null;
+        var wb: usize = 0;
+        for (0..num_groups) |g| {
+            const g_len: usize = if (is_short) ch_group_lens[c][g] else 1;
+            for (0..bands) |b| {
+                const idx = g * bands + b;
+                const cb = ch.codebooks[idx];
+                if (cb == 14 or cb == 15) continue;
+                const start: usize = inp.swb_offsets[b];
+                const end: usize = inp.swb_offsets[b + 1];
+                var any_nz = false;
+                if (is_short) {
+                    for (0..g_len) |w| {
+                        const base = (wb + w) * 128;
+                        for (ch.quantized[base + start .. base + end]) |v| {
+                            if (v != 0) {
+                                any_nz = true;
+                                break;
+                            }
+                        }
+                        if (any_nz) break;
+                    }
+                } else {
+                    for (ch.quantized[start..end]) |v| {
+                        if (v != 0) {
+                            any_nz = true;
+                            break;
+                        }
+                    }
+                }
+                had_nonzero[idx] = any_nz;
+                if (any_nz and first_sf == null) {
+                    first_sf = ch.scalefactors[idx];
+                }
+            }
+            wb += g_len;
+        }
+
+        ch.global_gain = first_sf orelse 104;
+        _ = sections.optimizeChannelSections(ch, inp.swb_offsets);
+        syncMergedZeroScalefactors(ch, &had_nonzero, num_groups);
+
+        const new_bits = frame.countChannelStreamBits(ch, inp.swb_offsets, include_ics_info[c]);
+        total_bits = total_bits - ch_bits[c] + new_bits;
+        ch_bits[c] = new_bits;
+    }
+
+    return total_bits;
 }
 
 test "quantizeChannelsJoint hits bitrate budget and reconstructs high-SNR spectrum" {
@@ -898,4 +1079,123 @@ test "quantizeChannelsJoint hits bitrate budget and reconstructs high-SNR spectr
     try std.testing.expect(bits_vbr <= 6144);
     const snr_vbr = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_vbr > 24.5);
+}
+
+test "quantizeChannelAtOffset fixed-point loop maintains |delta| <= 60 when lifted bridge band zeros out" {
+    const sfb = @import("../tables/sfb.zig");
+    const bit_writer = @import("../bitstream/writer.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    var spec: [1024]f32 = @splat(0.0);
+    // Band 0 (0..4): survives both sf=40 and lifted sf=100.
+    for (0..4) |k| spec[k] = 3.0;
+    // Band 1 (4..8): bridge band, nonzero at sf=75 (q=9) but zeros out when lifted to sf=100.
+    for (4..8) |k| spec[k] = 0.25;
+    // Band 2 (8..12): zeros out in initial quantization at sf=135, creating a >60 jump from band 1 to band 3.
+    for (8..12) |k| spec[k] = 0.01;
+    // Band 3 (12..16): loud band staying nonzero at sf=160 (q=4).
+    for (12..16) |k| spec[k] = 200_000.0;
+
+    var scratch: ChannelQuantScratch = .{};
+    for (0..16) |k| {
+        scratch.is_neg[k] = false;
+        scratch.abs_pow34[k] = quant_tables.pow34(spec[k]);
+    }
+    const base_sfs = [_]i16{ 40, 75, 135, 160 };
+    for (0..4) |b| {
+        const start = long_tbl.offsets[b];
+        const end = long_tbl.offsets[b + 1];
+        var e: f32 = 0.0;
+        var peak: f32 = 0.0;
+        for (start..end) |k| {
+            e += spec[k] * spec[k];
+            peak = @max(peak, scratch.abs_pow34[k]);
+        }
+        scratch.band_energy[b] = e;
+        scratch.band_min_sf[b] = quant_tables.minScalefactorForPeakPow34(peak);
+        scratch.base_sf[b] = base_sfs[b];
+        scratch.band_active[b] = true;
+        scratch.band_lines[b] = @intCast(end - start);
+    }
+
+    var thresholds: [max_grouped_sfb]f32 = @splat(1.0);
+    const inp: ChannelQuantInput = .{
+        .spectrum = &spec,
+        .thresholds = &thresholds,
+        .swb_offsets = long_tbl.offsets,
+        .max_sfb = 4,
+    };
+
+    var ch: frame.ChannelStream = .{};
+    const bits = quantizeChannelAtOffset(&ch, inp, &scratch, 0, true);
+    try std.testing.expect(bits > 0);
+
+    // Bridge band 1 must have zeroed out when lifted, and all surviving active bands must obey |delta| <= 60.
+    try std.testing.expectEqual(@as(i16, 0), ch.quantized[4]);
+    var prev_sf: i32 = ch.global_gain;
+    var active_count: usize = 0;
+    for (0..ch.max_sfb) |b| {
+        const cb = ch.codebooks[b];
+        if (cb == 0 or cb == 14 or cb == 15) continue;
+        const sf: i32 = ch.scalefactors[b];
+        const delta = sf - prev_sf;
+        try std.testing.expect(delta >= -60 and delta <= 60);
+        prev_sf = sf;
+        active_count += 1;
+    }
+    try std.testing.expect(active_count >= 2);
+
+    // Must serialize cleanly via BitWriter without asserting or reading OOB.
+    var buf: [256]u8 = undefined;
+    var bw = bit_writer.BitWriter.init(&buf);
+    try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
+    try std.testing.expectEqual(@as(usize, bits), bw.totalBitsWritten());
+}
+
+test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy spectra" {
+    const sfb = @import("../tables/sfb.zig");
+    const bit_writer = @import("../bitstream/writer.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    var spec: [1024]f32 = undefined;
+    for (0..1024) |k| {
+        const sign: f32 = if ((k & 1) == 0) 1.0 else -1.0;
+        spec[k] = sign * 5.0e12;
+    }
+    var thresholds: [max_grouped_sfb]f32 = @splat(1.0);
+
+    const inps = [_]ChannelQuantInput{.{
+        .spectrum = &spec,
+        .thresholds = &thresholds,
+        .swb_offsets = long_tbl.offsets,
+        .max_sfb = 46,
+    }};
+    const incs = [_]bool{true};
+    const tight_cap: u32 = 300;
+
+    // 1. TVBR mode (`target_bits == null`)
+    {
+        var ch: frame.ChannelStream = .{};
+        var chs = [_]*frame.ChannelStream{&ch};
+        var scs = [_]ChannelQuantScratch{.{}};
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, tight_cap);
+        try std.testing.expect(bits <= tight_cap);
+        var buf: [256]u8 = undefined;
+        var bw = bit_writer.BitWriter.init(&buf);
+        try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
+        try std.testing.expectEqual(@as(usize, bits - 10), bw.totalBitsWritten());
+    }
+
+    // 2. CBR/ABR mode (`target_bits != null`)
+    {
+        var ch: frame.ChannelStream = .{};
+        var chs = [_]*frame.ChannelStream{&ch};
+        var scs = [_]ChannelQuantScratch{.{}};
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 250, tight_cap);
+        try std.testing.expect(bits <= tight_cap);
+        var buf: [256]u8 = undefined;
+        var bw = bit_writer.BitWriter.init(&buf);
+        try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
+        try std.testing.expectEqual(@as(usize, bits - 10), bw.totalBitsWritten());
+    }
 }

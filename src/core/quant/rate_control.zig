@@ -105,14 +105,14 @@ pub const RateController = struct {
     policy: BandwidthPolicy,
 
     /// Nominal average bits per AAC frame (1024 samples).
-    avg_frame_bits: f32,
+    avg_frame_bits: f64,
     /// Hard ISO/IEC 14496-3 per-frame bit ceiling (`6144 * channels`, minus safety margin).
     max_frame_bits: u32,
     /// Current bit reservoir level in bits (`0 .. max_reservoir_bits`).
-    reservoir_bits: f32,
-    max_reservoir_bits: f32,
+    reservoir_bits: f64,
+    max_reservoir_bits: f64,
 
-    /// Running totals for ABR/CVBR long-term rate convergence.
+    /// Running totals for ABR/CVBR/CBR long-term rate convergence.
     frames_coded: u64 = 0,
     total_bits_coded: u64 = 0,
 
@@ -121,15 +121,15 @@ pub const RateController = struct {
         const ch_u32: u32 = cfg.channels;
         const hard_max: u32 = ch_u32 * max_bits_per_channel - 32;
 
-        const target_bps: f32 = switch (cfg.bitrate_mode) {
+        const target_bps: f64 = switch (cfg.bitrate_mode) {
             .tvbr => @floatFromInt(policy.effective_per_ch_bps * ch_u32),
             .cbr, .abr, .cvbr => @floatFromInt(cfg.bitrate_bps),
         };
-        const avg_bits: f32 = target_bps * 1024.0 / @as(f32, @floatFromInt(cfg.sample_rate));
+        const avg_bits: f64 = target_bps * 1024.0 / @as(f64, @floatFromInt(cfg.sample_rate));
 
         // ISO bit reservoir is up to `6144 * ch - avg_bits`, scaled by mode tightness.
-        const iso_res = @max(0.0, @as(f32, @floatFromInt(hard_max)) - avg_bits);
-        const max_res: f32 = switch (cfg.bitrate_mode) {
+        const iso_res = @max(0.0, @as(f64, @floatFromInt(hard_max)) - avg_bits);
+        const max_res: f64 = switch (cfg.bitrate_mode) {
             .cbr => @min(iso_res, avg_bits * 3.0),
             .abr => @min(iso_res, avg_bits * 4.0),
             .cvbr => @min(iso_res, avg_bits * 3.5),
@@ -185,26 +185,27 @@ pub const RateController = struct {
             },
             .cbr, .abr, .cvbr => {
                 // Demand factor from perceptual entropy (`pe` normalized around ~1000/ch) and short blocks.
-                const nominal_pe: f32 = 900.0 * @as(f32, @floatFromInt(self.channels));
-                const pe_ratio: f32 = std.math.clamp(pe / @max(nominal_pe, 1.0), 0.65, 1.75);
-                const transient_boost: f32 = if (has_short_window) 1.35 else 1.0;
+                const safe_pe: f64 = if (std.math.isFinite(pe) and pe > 0.0) @as(f64, pe) else 0.0;
+                const nominal_pe: f64 = 900.0 * @as(f64, @floatFromInt(self.channels));
+                const pe_ratio: f64 = std.math.clamp(safe_pe / @max(nominal_pe, 1.0), 0.65, 1.75);
+                const transient_boost: f64 = if (has_short_window) 1.35 else 1.0;
 
                 // Reservoir fill fraction `[0, 1]`: donate spare bits when full, conserve when low.
-                const fill: f32 = if (self.max_reservoir_bits > 1.0)
+                const fill: f64 = if (self.max_reservoir_bits > 1.0)
                     std.math.clamp(self.reservoir_bits / self.max_reservoir_bits, 0.0, 1.0)
                 else
                     0.5;
 
-                // Long-term drift correction for ABR/CVBR so overall file bitrate stays within ±2%.
-                var drift_adj: f32 = 0.0;
+                // Long-term drift correction in f64 so multi-hour streams never suffer precision loss.
+                var drift_adj: f64 = 0.0;
                 if (self.frames_coded > 4) {
-                    const expected_total = self.avg_frame_bits * @as(f32, @floatFromInt(self.frames_coded));
-                    const actual_total: f32 = @floatFromInt(self.total_bits_coded);
+                    const expected_total = self.avg_frame_bits * @as(f64, @floatFromInt(self.frames_coded));
+                    const actual_total: f64 = @floatFromInt(self.total_bits_coded);
                     const error_bits = expected_total - actual_total;
                     drift_adj = std.math.clamp(error_bits * 0.12, -self.avg_frame_bits * 0.25, self.avg_frame_bits * 0.25);
                 }
 
-                const demand_factor: f32 = switch (self.mode) {
+                const demand_factor: f64 = switch (self.mode) {
                     .cbr => 0.65 + 0.50 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.9),
                     .abr => 0.62 + 0.52 * std.math.clamp(pe_ratio * transient_boost, 0.55, 2.0),
                     .cvbr => 0.65 + 0.48 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.85),
@@ -217,20 +218,23 @@ pub const RateController = struct {
                 target += res_bias;
 
                 // Clamp within mode-specific bounds and available reservoir + frame average.
-                const min_target = self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 0.50) else @as(f32, 0.45));
+                const max_frame_f64: f64 = @floatFromInt(self.max_frame_bits);
+                const min_target = self.avg_frame_bits * (if (self.mode == .cbr) @as(f64, 0.50) else @as(f64, 0.45));
                 const max_avail = @min(
-                    @as(f32, @floatFromInt(self.max_frame_bits)),
+                    max_frame_f64,
                     self.avg_frame_bits + self.reservoir_bits * 0.85,
                 );
                 const max_target = @min(
                     max_avail,
-                    self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 1.80) else @as(f32, 1.90)),
+                    self.avg_frame_bits * (if (self.mode == .cbr) @as(f64, 1.80) else @as(f64, 1.90)),
                 );
                 target = std.math.clamp(target, min_target, @max(min_target, max_target));
+                target = std.math.clamp(target, 0.0, max_frame_f64);
 
+                const cap_f64 = std.math.clamp(@ceil(@max(target * 1.12, max_avail)), 0.0, max_frame_f64);
                 const hard_cap: u32 = @min(
                     self.max_frame_bits,
-                    @as(u32, @intFromFloat(@ceil(@max(target * 1.12, max_avail)))),
+                    @as(u32, @intFromFloat(cap_f64)),
                 );
 
                 // Anchor `threshold_scale` to per-channel bitrate so `prepareChannel` gates
@@ -250,12 +254,26 @@ pub const RateController = struct {
         }
     }
 
+    /// In `.cbr` mode, returns the number of fill bits needed so quiet/silent frames do not
+    /// overflow the bit reservoir or sag below the target CBR bitrate. Always returns 0 in
+    /// non-CBR modes or whenever the reservoir can absorb the surplus bits.
+    pub fn cbrFillBitsNeeded(self: *const RateController, coded_bits: u32) u32 {
+        if (self.mode != .cbr) return 0;
+        const projected = self.reservoir_bits + (self.avg_frame_bits - @as(f64, @floatFromInt(coded_bits)));
+        if (projected <= self.max_reservoir_bits) return 0;
+        const overflow = projected - self.max_reservoir_bits;
+        if (!std.math.isFinite(overflow) or overflow <= 0.0) return 0;
+        const headroom = self.max_frame_bits -| coded_bits;
+        const clamped = std.math.clamp(@ceil(overflow), 0.0, @as(f64, @floatFromInt(headroom)));
+        return @min(@as(u32, @intFromFloat(clamped)), headroom);
+    }
+
     /// Updates reservoir and long-term bitrate accounting after a frame is coded.
     pub fn recordFrameBits(self: *RateController, coded_bits: u32) void {
         self.frames_coded += 1;
         self.total_bits_coded += coded_bits;
         if (self.mode != .tvbr) {
-            const delta = self.avg_frame_bits - @as(f32, @floatFromInt(coded_bits));
+            const delta = self.avg_frame_bits - @as(f64, @floatFromInt(coded_bits));
             self.reservoir_bits = std.math.clamp(self.reservoir_bits + delta, 0.0, self.max_reservoir_bits);
         }
     }
@@ -314,4 +332,51 @@ test "RateController tracks bit reservoir and converges average bitrate in CBR/A
     const avg_coded = @as(f64, @floatFromInt(rc.total_bits_coded)) / 50.0;
     const expected = 128_000.0 * 1024.0 / 48000.0;
     try std.testing.expectApproxEqRel(expected, avg_coded, 0.05);
+}
+
+test "RateController computes CBR reservoir fill bits on quiet frames and preserves f64 multi-hour precision" {
+    const cfg_cbr = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+    }).validate();
+    var rc = RateController.init(cfg_cbr);
+
+    // Fill reservoir with silent 48-bit frames; once full, cbrFillBitsNeeded requests fill padding.
+    var saw_fill = false;
+    for (0..12) |_| {
+        const base_bits: u32 = 48;
+        const fill = rc.cbrFillBitsNeeded(base_bits);
+        if (fill > 0) saw_fill = true;
+        const padded = base_bits + ((fill + 7) / 8) * 8;
+        try std.testing.expect(padded <= rc.max_frame_bits);
+        rc.recordFrameBits(padded);
+        try std.testing.expect(rc.reservoir_bits <= rc.max_reservoir_bits + 1e-6);
+    }
+    try std.testing.expect(saw_fill);
+
+    // Non-CBR modes never request CBR fill bits.
+    const cfg_abr = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .abr,
+        .bitrate_bps = 128_000,
+    }).validate();
+    var rc_abr = RateController.init(cfg_abr);
+    rc_abr.reservoir_bits = rc_abr.max_reservoir_bits;
+    try std.testing.expectEqual(@as(u32, 0), rc_abr.cbrFillBitsNeeded(48));
+
+    // Multi-hour f64 accumulator precision (~3 hours at 48 kHz = 506,250 frames > f32 exact bit limit).
+    rc.reset();
+    rc.frames_coded = 506_250;
+    rc.total_bits_coded = @intFromFloat(@round(rc.avg_frame_bits * 506_250.0));
+    const budget = rc.planFrame(1800.0, false);
+    try std.testing.expect(budget.target_bits != null);
+    try std.testing.expect(budget.target_bits.? <= budget.max_bits);
+
+    // Non-finite PE must never panic in planFrame.
+    const nan_budget = rc.planFrame(std.math.nan(f32), false);
+    try std.testing.expect(nan_budget.target_bits != null);
+    try std.testing.expect(nan_budget.target_bits.? <= nan_budget.max_bits);
 }

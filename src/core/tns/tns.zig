@@ -209,6 +209,7 @@ pub fn sanitizeAfterTrim(
 /// ISO/IEC 14496-3 Section 4.6.9.2 (`coef_res` = 3 or 4 bits).
 pub fn quantizeReflection(k: f32, coef_res: u4) i8 {
     std.debug.assert(coef_res == 3 or coef_res == 4);
+    if (!std.math.isFinite(k)) return 0;
     const half_levels: f64 = @floatFromInt(@as(u32, 1) << (coef_res - 1));
     const iqfac: f64 = (half_levels - 0.5) / (std.math.pi * 0.5);
     const iqfac_m: f64 = (half_levels + 0.5) / (std.math.pi * 0.5);
@@ -394,7 +395,7 @@ fn frequencyToSfb(freq_hz: f32, sample_rate: u32, swb_offsets: []const u16) usiz
     const num_swb = swb_offsets.len - 1;
     const max_line: f32 = @floatFromInt(swb_offsets[num_swb]);
     const nyquist: f32 = @as(f32, @floatFromInt(sample_rate)) * 0.5;
-    if (freq_hz <= 0.0) return 0;
+    if (!std.math.isFinite(freq_hz) or freq_hz <= 0.0) return 0;
     if (freq_hz >= nyquist) return num_swb;
 
     const target_line: i32 = @intFromFloat(@floor((freq_hz / nyquist) * max_line + 0.5));

@@ -141,6 +141,7 @@ pub const ConfigError = error{
     UnsupportedProfile,
     UnsupportedSampleRate,
     UnsupportedChannelCount,
+    UnsupportedChannelLayout,
     ChannelLayoutMismatch,
     InvalidBitrate,
     InvalidVbrQuality,
@@ -176,6 +177,10 @@ pub const Config = struct {
             break :blk self.channel_layout;
         };
 
+        if (resolved_layout.mpegChannelConfig() == 0) {
+            return error.UnsupportedChannelLayout;
+        }
+
         if (self.bitrate_mode == .tvbr) {
             if (self.vbr_quality > 127) return error.InvalidVbrQuality;
         } else {
@@ -210,6 +215,10 @@ pub const ResolvedConfig = struct {
     vbr_quality: u8,
     encoder_quality: EncoderQuality,
     output_format: OutputFormat,
+
+    pub fn resolvedChannelLayout(self: ResolvedConfig) ChannelLayout {
+        return self.channel_layout;
+    }
 
     pub fn frameSizeSamples(self: ResolvedConfig) u32 {
         return switch (self.profile) {
@@ -263,4 +272,44 @@ test "config validates all 9 canonical AAC-LC rates and rejects unsupported prof
     try std.testing.expectError(error.UnsupportedProfile, (Config{ .profile = .he_aac_v1 }).validate());
     try std.testing.expectError(error.ChannelLayoutMismatch, (Config{ .channels = 2, .channel_layout = .ch_5_1 }).validate());
     try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = 128 }).validate());
+}
+
+test "config validates all MPEG channel configs and rejects non-MPEG layouts" {
+    const valid_cases = [_]struct { ch: u8, layout: ChannelLayout, mpeg_cfg: u4 }{
+        .{ .ch = 1, .layout = .mono, .mpeg_cfg = 1 },
+        .{ .ch = 2, .layout = .stereo, .mpeg_cfg = 2 },
+        .{ .ch = 3, .layout = .ch_3_0, .mpeg_cfg = 3 },
+        .{ .ch = 4, .layout = .ch_4_0, .mpeg_cfg = 4 },
+        .{ .ch = 5, .layout = .ch_5_0, .mpeg_cfg = 5 },
+        .{ .ch = 6, .layout = .ch_5_1, .mpeg_cfg = 6 },
+        .{ .ch = 8, .layout = .ch_7_1_b, .mpeg_cfg = 7 },
+    };
+
+    for (valid_cases) |tc| {
+        const auto_res = try (Config{ .channels = tc.ch, .channel_layout = .auto }).validate();
+        try std.testing.expectEqual(tc.layout, auto_res.resolvedChannelLayout());
+        try std.testing.expectEqual(tc.mpeg_cfg, auto_res.resolvedChannelLayout().mpegChannelConfig());
+
+        const explicit_res = try (Config{ .channels = tc.ch, .channel_layout = tc.layout }).validate();
+        try std.testing.expectEqual(tc.layout, explicit_res.resolvedChannelLayout());
+        try std.testing.expectEqual(tc.mpeg_cfg, explicit_res.resolvedChannelLayout().mpegChannelConfig());
+    }
+
+    // Non-MPEG layouts (channelConfiguration == 0 / PCE) must be rejected cleanly.
+    const invalid_cases = [_]struct { ch: u8, layout: ChannelLayout }{
+        .{ .ch = 7, .layout = .auto },
+        .{ .ch = 4, .layout = .quad },
+        .{ .ch = 6, .layout = .ch_6_0 },
+        .{ .ch = 7, .layout = .ch_6_1 },
+        .{ .ch = 7, .layout = .ch_7_0 },
+        .{ .ch = 8, .layout = .ch_7_1_rear },
+        .{ .ch = 8, .layout = .octagonal },
+    };
+
+    for (invalid_cases) |tc| {
+        try std.testing.expectError(
+            error.UnsupportedChannelLayout,
+            (Config{ .channels = tc.ch, .channel_layout = tc.layout }).validate(),
+        );
+    }
 }

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const frame = @import("../bitstream/frame.zig");
+const tns = @import("../tns/tns.zig");
 
 /// Maximum per-channel bitrate (bps) at which Intensity Stereo is permitted.
 /// Higher bitrates (>= 56 kbps/ch) stay pure M/S or L/R for spatial transparency.
@@ -46,6 +47,91 @@ pub const StereoDecision = struct {
         };
     }
 };
+
+const ActiveBandTns = struct {
+    coef_res: u4,
+    start_band: usize,
+    end_band: usize,
+    order: u5,
+    direction: bool,
+    coefs: [20]i8,
+
+    fn eql(a: ActiveBandTns, b: ActiveBandTns) bool {
+        if (a.coef_res != b.coef_res or
+            a.start_band != b.start_band or
+            a.end_band != b.end_band or
+            a.order != b.order or
+            a.direction != b.direction)
+        {
+            return false;
+        }
+        return std.mem.eql(i8, a.coefs[0..a.order], b.coefs[0..b.order]);
+    }
+};
+
+fn activeTnsForWindowBand(
+    tns_data: *const frame.TnsData,
+    w: usize,
+    band: usize,
+    num_swb: usize,
+    mmm: usize,
+) ?ActiveBandTns {
+    if (!tns_data.present) return null;
+    const n_filt = tns_data.num_filters[w];
+    if (n_filt == 0) return null;
+
+    var bottom: usize = num_swb;
+    for (0..n_filt) |f| {
+        const flt = &tns_data.filters[w][f];
+        const top = bottom;
+        bottom = top -| @as(usize, flt.length);
+        if (flt.order == 0) continue;
+        const start_band = @min(bottom, mmm);
+        const end_band = @min(top, mmm);
+        if (band >= start_band and band < end_band) {
+            return .{
+                .coef_res = tns_data.coef_res[w],
+                .start_band = start_band,
+                .end_band = end_band,
+                .order = flt.order,
+                .direction = flt.direction,
+                .coefs = flt.coefs,
+            };
+        }
+    }
+    return null;
+}
+
+/// Returns true iff left and right channels have identical active TNS filter parameters
+/// (or both have no active TNS filter) covering `band` across every window in
+/// `[win_base .. win_base + g_len)`. Intensity Stereo must only be enabled when this
+/// holds so decoder `IS -> TNS IIR` applies matching inverse filters to both channels.
+pub fn tnsCompatibleForBand(
+    left_tns: *const frame.TnsData,
+    right_tns: *const frame.TnsData,
+    is_short: bool,
+    win_base: usize,
+    g_len: usize,
+    band: usize,
+    num_swb: usize,
+    max_sfb: u8,
+    sample_rate: u32,
+) bool {
+    if (!left_tns.present and !right_tns.present) return true;
+    const mmm = @min(tns.tnsMaxBands(sample_rate, is_short), @as(usize, max_sfb));
+    if (band >= mmm) return true;
+
+    const w_start: usize = if (is_short) win_base else 0;
+    const w_count: usize = if (is_short) g_len else 1;
+    for (w_start..w_start + w_count) |w| {
+        const lt = activeTnsForWindowBand(left_tns, w, band, num_swb, mmm);
+        const rt = activeTnsForWindowBand(right_tns, w, band, num_swb, mmm);
+        if (lt == null and rt == null) continue;
+        if (lt == null or rt == null) return false;
+        if (!lt.?.eql(rt.?)) return false;
+    }
+    return true;
+}
 
 /// Applies AAC-LC joint stereo (Intensity Stereo on eligible high-frequency bands at low
 /// bitrates, followed by perceptual Mid/Side stereo) in place on a common-window CPE.
@@ -131,9 +217,21 @@ pub fn applyJointStereo(
             const thr_r_eff = @max(thr_r * thr_scale, min_threshold);
             const is_audible = (stats.e_l > @as(f64, thr_l_eff) * 0.92) or (stats.e_r > @as(f64, thr_r_eff) * 0.92);
 
-            // 1. Intensity Stereo on correlated high-frequency bands at low bitrates.
+            // 1. Intensity Stereo on correlated high-frequency bands at low bitrates,
+            //    only when L and R TNS filters match (or are inactive) on this band.
             const band_above_is_freq = (@as(u64, start) * @as(u64, sample_rate)) >= is_freq_limit;
-            if (is_allowed_rate and band_above_is_freq and is_audible and
+            const tns_compatible = tnsCompatibleForBand(
+                &left_ch.tns,
+                &right_ch.tns,
+                is_short,
+                win_base,
+                g_len,
+                b,
+                swb_offsets.len - 1,
+                max_sfb,
+                sample_rate,
+            );
+            if (is_allowed_rate and band_above_is_freq and tns_compatible and is_audible and
                 stats.e_l > min_energy and stats.e_r > min_energy)
             {
                 const denom = @sqrt(stats.e_l * stats.e_r);
@@ -146,7 +244,10 @@ pub fn applyJointStereo(
                     //   R_hat = invert * L_hat * 0.5^(0.25 * is_pos)
                     //   => is_pos = round(2 * log2(E_L / E_R))
                     const raw_pos_f64 = 2.0 * @log2(stats.e_l / stats.e_r);
-                    const bounded_f64 = std.math.clamp(raw_pos_f64, -120.0, 120.0);
+                    const bounded_f64 = if (std.math.isFinite(raw_pos_f64))
+                        std.math.clamp(raw_pos_f64, -120.0, 120.0)
+                    else
+                        0.0;
                     var is_pos: i32 = @intFromFloat(@round(bounded_f64));
                     is_pos = std.math.clamp(is_pos, prev_is - is_max_delta, prev_is + is_max_delta);
                     prev_is = is_pos;
@@ -993,4 +1094,157 @@ test "Intensity Stereo works on grouped short blocks at low bitrate" {
         win_base += group_lens[g];
     }
     try std.testing.expect(is_bands >= 8);
+}
+
+test "Intensity Stereo is suppressed when L and R TNS filters differ and allowed when they match" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48_000);
+    const max_sfb: u8 = 44;
+
+    var left_orig: [1024]f32 = @splat(0.0);
+    var right_orig: [1024]f32 = @splat(0.0);
+    for (0..max_sfb) |b| {
+        for (long_tbl.offsets[b]..long_tbl.offsets[b + 1]) |k| {
+            const kf: f32 = @floatFromInt(k);
+            left_orig[k] = 4000.0 * @sin(kf * 0.23 + 0.1);
+            right_orig[k] = left_orig[k] * 0.5;
+        }
+    }
+
+    var left_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
+    var right_thr_orig: [frame.max_grouped_sfb]f32 = @splat(1.0);
+    for (0..max_sfb) |b| {
+        const stats = computeBandStats(&left_orig, &right_orig, false, 0, 1, long_tbl.offsets[b], long_tbl.offsets[b + 1]);
+        left_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_l * 0.005)), 1.0);
+        right_thr_orig[b] = @max(@as(f32, @floatCast(stats.e_r * 0.005)), 1.0);
+    }
+
+    const filter_a: frame.TnsFilter = .{
+        .length = @intCast(long_tbl.num_sfb - 24), // covers SFBs 24..min(40, 44) = 24..40
+        .order = 4,
+        .direction = false,
+        .coefs = .{ 3, -2, 1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const filter_b: frame.TnsFilter = .{
+        .length = @intCast(long_tbl.num_sfb - 24),
+        .order = 4,
+        .direction = false,
+        .coefs = .{ -4, 2, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    // 1. L has active TNS on SFBs 24..40, R has none -> IS suppressed on 24..40, still allowed on 40..44.
+    {
+        var left_spec = left_orig;
+        var right_spec = right_orig;
+        var left_thr = left_thr_orig;
+        var right_thr = right_thr_orig;
+        var left_ch: frame.ChannelStream = .{};
+        var right_ch: frame.ChannelStream = .{};
+        left_ch.tns.present = true;
+        left_ch.tns.num_filters[0] = 1;
+        left_ch.tns.coef_res[0] = 4;
+        left_ch.tns.filters[0][0] = filter_a;
+
+        _ = applyJointStereo(
+            &left_spec,
+            &right_spec,
+            &left_thr,
+            &right_thr,
+            &left_ch,
+            &right_ch,
+            long_tbl.offsets,
+            max_sfb,
+            48_000,
+            32_000,
+            1.0,
+        );
+
+        for (24..40) |b| {
+            try std.testing.expect(right_ch.codebooks[b] != 14 and right_ch.codebooks[b] != 15);
+        }
+        for (40..max_sfb) |b| {
+            try std.testing.expect(right_ch.codebooks[b] == 15);
+        }
+    }
+
+    // 2. L and R have differing TNS coefficients -> IS suppressed on 24..40.
+    {
+        var left_spec = left_orig;
+        var right_spec = right_orig;
+        var left_thr = left_thr_orig;
+        var right_thr = right_thr_orig;
+        var left_ch: frame.ChannelStream = .{};
+        var right_ch: frame.ChannelStream = .{};
+        left_ch.tns.present = true;
+        left_ch.tns.num_filters[0] = 1;
+        left_ch.tns.coef_res[0] = 4;
+        left_ch.tns.filters[0][0] = filter_a;
+        right_ch.tns.present = true;
+        right_ch.tns.num_filters[0] = 1;
+        right_ch.tns.coef_res[0] = 4;
+        right_ch.tns.filters[0][0] = filter_b;
+
+        _ = applyJointStereo(
+            &left_spec,
+            &right_spec,
+            &left_thr,
+            &right_thr,
+            &left_ch,
+            &right_ch,
+            long_tbl.offsets,
+            max_sfb,
+            48_000,
+            32_000,
+            1.0,
+        );
+
+        for (24..40) |b| {
+            try std.testing.expect(right_ch.codebooks[b] != 14 and right_ch.codebooks[b] != 15);
+        }
+        for (40..max_sfb) |b| {
+            try std.testing.expect(right_ch.codebooks[b] == 15);
+        }
+    }
+
+    // 3. L and R have identical TNS filters -> IS remains allowed across all >= 6 kHz bands.
+    {
+        var left_spec = left_orig;
+        var right_spec = right_orig;
+        var left_thr = left_thr_orig;
+        var right_thr = right_thr_orig;
+        var left_ch: frame.ChannelStream = .{};
+        var right_ch: frame.ChannelStream = .{};
+        left_ch.tns.present = true;
+        left_ch.tns.num_filters[0] = 1;
+        left_ch.tns.coef_res[0] = 4;
+        left_ch.tns.filters[0][0] = filter_a;
+        right_ch.tns.present = true;
+        right_ch.tns.num_filters[0] = 1;
+        right_ch.tns.coef_res[0] = 4;
+        right_ch.tns.filters[0][0] = filter_a;
+
+        _ = applyJointStereo(
+            &left_spec,
+            &right_spec,
+            &left_thr,
+            &right_thr,
+            &left_ch,
+            &right_ch,
+            long_tbl.offsets,
+            max_sfb,
+            48_000,
+            32_000,
+            1.0,
+        );
+
+        var active_is_in_tns: usize = 0;
+        for (24..40) |b| {
+            const above_6k = (@as(u64, long_tbl.offsets[b]) * 48_000) >= (6_000 * 2048);
+            if (above_6k) {
+                try std.testing.expectEqual(@as(u4, 15), right_ch.codebooks[b]);
+                active_is_in_tns += 1;
+            }
+        }
+        try std.testing.expect(active_is_in_tns >= 8);
+    }
 }

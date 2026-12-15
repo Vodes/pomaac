@@ -63,8 +63,9 @@ pub export fn pomaac_version_string() [*:0]const u8 {
     return libpomaac.version_string.ptr;
 }
 
-pub export fn pomaac_status_string(status: Status) [*:0]const u8 {
-    return switch (status) {
+pub export fn pomaac_status_string(status: c_int) [*:0]const u8 {
+    const parsed = std.enums.fromInt(Status, status) orelse return "unknown status";
+    return switch (parsed) {
         .ok => "ok",
         .need_more_input => "need more input",
         .end_of_stream => "end of stream",
@@ -135,6 +136,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEcoderHan
             error.UnsupportedProfile,
             error.UnsupportedSampleRate,
             error.UnsupportedChannelCount,
+            error.UnsupportedChannelLayout,
             error.ChannelLayoutMismatch,
             error.InvalidBitrate,
             error.InvalidVbrQuality,
@@ -201,21 +203,18 @@ pub export fn pomaac_encoder_push_f32_interleaved(
     frames: usize,
 ) Status {
     const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    if (enc.flushed) return .err_invalid_state;
     if (frames == 0) return .ok;
     const src = pcm orelse return .err_invalid_arg;
     const ch: usize = enc.cfg.channels;
+    const total_samples = std.math.mul(usize, frames, ch) catch return .err_invalid_arg;
+    if (frames > enc.availableInputFrames()) return .err_buffer_too_small;
 
-    var offset: usize = 0;
-    while (offset < frames) {
-        const remaining = frames - offset;
-        const slice = src[offset * ch .. (offset + remaining) * ch];
-        const accepted = enc.pushInterleavedF32(slice) catch |err| return switch (err) {
-            error.AlreadyFlushed => .err_invalid_state,
-            else => .err_invalid_arg,
-        };
-        if (accepted == 0) return .err_buffer_too_small;
-        offset += accepted;
-    }
+    const accepted = enc.pushInterleavedF32(src[0..total_samples]) catch |err| return switch (err) {
+        error.AlreadyFlushed => .err_invalid_state,
+        else => .err_invalid_arg,
+    };
+    std.debug.assert(accepted == frames);
     return .ok;
 }
 
@@ -225,21 +224,27 @@ pub export fn pomaac_encoder_push_f32_planar(
     frames: usize,
 ) Status {
     const enc = fromHandle(handle) orelse return .err_invalid_arg;
+    if (enc.flushed) return .err_invalid_state;
     if (frames == 0) return .ok;
     const raw_planes = planes_in orelse return .err_invalid_arg;
     const ch: usize = enc.cfg.channels;
+    _ = std.math.mul(usize, frames, ch) catch return .err_invalid_arg;
+
+    for (0..ch) |c| {
+        if (raw_planes[c] == null) return .err_invalid_arg;
+    }
+    if (frames > enc.availableInputFrames()) return .err_buffer_too_small;
 
     var plane_slices: [libpomaac.encoder.max_channels][]const f32 = undefined;
     for (0..ch) |c| {
-        const p = raw_planes[c] orelse return .err_invalid_arg;
-        plane_slices[c] = p[0..frames];
+        plane_slices[c] = raw_planes[c].?[0..frames];
     }
 
     const accepted = enc.pushPlanarF32(plane_slices[0..ch], frames) catch |err| return switch (err) {
         error.AlreadyFlushed => .err_invalid_state,
         else => .err_invalid_arg,
     };
-    if (accepted < frames) return .err_buffer_too_small;
+    std.debug.assert(accepted == frames);
     return .ok;
 }
 
@@ -296,4 +301,106 @@ pub export fn pomaac_encoder_get_finish_stats(
         .total_packets = stats.total_packets,
     };
     return .ok;
+}
+
+test "pomaac_status_string handles valid and unrecognized status integers" {
+    try std.testing.expectEqualStrings("ok", std.mem.span(pomaac_status_string(@backingInt(Status.ok))));
+    try std.testing.expectEqualStrings(
+        "buffer too small",
+        std.mem.span(pomaac_status_string(@backingInt(Status.err_buffer_too_small))),
+    );
+    try std.testing.expectEqualStrings(
+        "unsupported configuration",
+        std.mem.span(pomaac_status_string(@backingInt(Status.err_unsupported_config))),
+    );
+    try std.testing.expectEqualStrings("unknown status", std.mem.span(pomaac_status_string(999)));
+    try std.testing.expectEqualStrings("unknown status", std.mem.span(pomaac_status_string(-999)));
+    try std.testing.expectEqualStrings("unknown status", std.mem.span(pomaac_status_string(std.math.maxInt(c_int))));
+    try std.testing.expectEqualStrings("unknown status", std.mem.span(pomaac_status_string(std.math.minInt(c_int))));
+}
+
+test "pomaac_encoder_create rejects unsupported non-MPEG channel layouts" {
+    var cfg: CConfig = undefined;
+    try std.testing.expectEqual(Status.ok, pomaac_config_init_default(&cfg));
+
+    const bad_cases = [_]struct { ch: u8, layout: libpomaac.ChannelLayout }{
+        .{ .ch = 4, .layout = .quad },
+        .{ .ch = 7, .layout = .ch_6_1 },
+        .{ .ch = 8, .layout = .octagonal },
+    };
+    for (bad_cases) |tc| {
+        cfg.channels = tc.ch;
+        cfg.channel_layout = @backingInt(tc.layout);
+        var handle: ?*CEcoderHandle = null;
+        try std.testing.expectEqual(Status.err_unsupported_config, pomaac_encoder_create(&cfg, &handle));
+        try std.testing.expect(handle == null);
+    }
+}
+
+test "pomaac_encoder_push_* guards overflow, flushed state, and fails atomically on err_buffer_too_small" {
+    var cfg: CConfig = undefined;
+    try std.testing.expectEqual(Status.ok, pomaac_config_init_default(&cfg));
+    cfg.sample_rate = 48000;
+    cfg.channels = 2;
+    cfg.output_format = @backingInt(libpomaac.OutputFormat.raw);
+
+    var handle: ?*CEcoderHandle = null;
+    try std.testing.expectEqual(Status.ok, pomaac_encoder_create(&cfg, &handle));
+    defer pomaac_encoder_destroy(handle);
+
+    const enc = fromHandle(handle).?;
+    const initial_avail = enc.availableInputFrames();
+    try std.testing.expect(initial_avail >= 1024);
+
+    const pcm: [512 * 2]f32 = @splat(0.1);
+    const plane_l: [512]f32 = @splat(0.1);
+    const plane_r: [512]f32 = @splat(-0.1);
+    const planes = [_]?[*]const f32{ &plane_l, &plane_r };
+
+    // Overflow in `frames * channels` must return err_invalid_arg without mutating state.
+    try std.testing.expectEqual(
+        Status.err_invalid_arg,
+        pomaac_encoder_push_f32_interleaved(handle, &pcm, std.math.maxInt(usize)),
+    );
+    try std.testing.expectEqual(
+        Status.err_invalid_arg,
+        pomaac_encoder_push_f32_planar(handle, &planes, std.math.maxInt(usize)),
+    );
+    try std.testing.expectEqual(initial_avail, enc.availableInputFrames());
+    try std.testing.expectEqual(@as(u64, 0), enc.total_input_samples);
+
+    // Oversized push (> availableInputFrames) must fail atomically with err_buffer_too_small.
+    try std.testing.expectEqual(
+        Status.err_buffer_too_small,
+        pomaac_encoder_push_f32_interleaved(handle, &pcm, initial_avail + 1),
+    );
+    try std.testing.expectEqual(
+        Status.err_buffer_too_small,
+        pomaac_encoder_push_f32_planar(handle, &planes, initial_avail + 1),
+    );
+    try std.testing.expectEqual(initial_avail, enc.availableInputFrames());
+    try std.testing.expectEqual(@as(u64, 0), enc.total_input_samples);
+
+    // Valid push succeeds, and a subsequent oversized push still does not partially mutate the queue.
+    try std.testing.expectEqual(Status.ok, pomaac_encoder_push_f32_interleaved(handle, &pcm, 512));
+    const after_first_avail = enc.availableInputFrames();
+    try std.testing.expectEqual(initial_avail - 512, after_first_avail);
+    try std.testing.expectEqual(@as(u64, 512), enc.total_input_samples);
+
+    try std.testing.expectEqual(
+        Status.err_buffer_too_small,
+        pomaac_encoder_push_f32_interleaved(handle, &pcm, after_first_avail + 1),
+    );
+    try std.testing.expectEqual(after_first_avail, enc.availableInputFrames());
+    try std.testing.expectEqual(@as(u64, 512), enc.total_input_samples);
+
+    try std.testing.expectEqual(Status.ok, pomaac_encoder_push_f32_planar(handle, &planes, 512));
+    try std.testing.expectEqual(@as(u64, 1024), enc.total_input_samples);
+
+    // Pushing after flush returns err_invalid_state (even for 0 frames).
+    try std.testing.expectEqual(Status.ok, pomaac_encoder_flush(handle));
+    try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_interleaved(handle, &pcm, 512));
+    try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_interleaved(handle, null, 0));
+    try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_planar(handle, &planes, 512));
+    try std.testing.expectEqual(Status.err_invalid_state, pomaac_encoder_push_f32_planar(handle, null, 0));
 }

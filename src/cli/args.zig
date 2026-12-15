@@ -91,6 +91,13 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
         .copy_tags = res.args.@"no-tags" == 0,
     };
 
+    const rate_flags: u8 =
+        @as(u8, @intFromBool(res.args.vbr != null)) +
+        @as(u8, @intFromBool(res.args.cbr != null)) +
+        @as(u8, @intFromBool(res.args.abr != null)) +
+        @as(u8, @intFromBool(res.args.cvbr != null));
+    if (rate_flags > 1) return error.ConflictingRateControl;
+
     if (res.args.vbr) |q| {
         if (q > 127) return error.InvalidValue;
         opts.bitrate_mode = .tvbr;
@@ -156,4 +163,20 @@ test "zig-clap parser handles encode, inspect, help, and version flags" {
     try std.testing.expect(!e.gapless);
     try std.testing.expect(e.copy_tags);
     try std.testing.expectEqual(ContainerFormat.m4a, inferFormat(e));
+}
+
+test "zig-clap parser rejects conflicting rate control flags" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(
+        error.ConflictingRateControl,
+        parse(alloc, &.{ "pomaac", "in.wav", "-o", "out.m4a", "--vbr", "91", "--cbr", "128" }, null),
+    );
+    try std.testing.expectError(
+        error.ConflictingRateControl,
+        parse(alloc, &.{ "pomaac", "in.wav", "-o", "out.m4a", "--abr", "160", "--cvbr", "192" }, null),
+    );
+    try std.testing.expectError(
+        error.ConflictingRateControl,
+        parse(alloc, &.{ "pomaac", "in.wav", "-o", "out.m4a", "--vbr", "64", "--cbr", "128", "--abr", "160" }, null),
+    );
 }

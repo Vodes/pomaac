@@ -282,21 +282,27 @@ pub const PsyModel = struct {
             const eps: f32 = 1.0;
 
             for (start..end) |k| {
-                const r = mdct_spec[k];
-                const im = mdst_spec[k];
+                const raw_r = mdct_spec[k];
+                const raw_im = mdst_spec[k];
+                const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
+                const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
                 const m2 = r * r;
                 const p = m2 + im * im;
+                if (!std.math.isFinite(p)) continue;
                 sum_m += m2;
                 sum_p += p;
                 sum_log_p += @log(p + eps);
             }
 
+            if (!std.math.isFinite(sum_p)) sum_p = 0.0;
+            if (!std.math.isFinite(sum_m)) sum_m = 0.0;
             complex_energy[b] = sum_p;
             mdct_energy[b] = sum_m;
 
             const am = (sum_p / width_f) + eps;
             const gm = @exp(sum_log_p / width_f);
-            const sfm = std.math.clamp(gm / am, 0.0, 1.0);
+            const raw_sfm = if (std.math.isFinite(gm) and std.math.isFinite(am) and am > 0.0) gm / am else 1.0;
+            const sfm = std.math.clamp(raw_sfm, 0.0, 1.0);
             // Narrow 4-line low-frequency bands have wider main-lobe leakage, so adjust SFM cutoff.
             const sfm_ceil: f32 = if (end - start <= 4) 0.72 else if (end - start <= 8) 0.65 else 0.58;
             var t_est = std.math.clamp(1.0 - (sfm / sfm_ceil), 0.0, 1.0);
@@ -343,7 +349,7 @@ pub const PsyModel = struct {
                 thr = @min(thr, 2.0 * self.prev_long_thr[ch][dst]);
             }
 
-            thr = @max(thr, self.ath_long[dst]);
+            thr = if (std.math.isFinite(thr)) @max(thr, self.ath_long[dst]) else self.ath_long[dst];
             out_thresholds[dst] = thr;
 
             // Update history for next frame.
@@ -352,7 +358,7 @@ pub const PsyModel = struct {
 
             // Perceptual entropy contribution (in bits-like log2 units).
             const e_m = mdct_energy[dst];
-            if (e_m > thr) {
+            if (std.math.isFinite(e_m) and e_m > thr) {
                 const width_f: f32 = @floatFromInt(swb_offsets[dst + 1] - swb_offsets[dst]);
                 pe += width_f * @log2(e_m / thr);
             }
@@ -384,14 +390,18 @@ pub const PsyModel = struct {
                 var sum_m: f32 = 0.0;
                 var sum_p: f32 = 0.0;
                 for (start..end) |k| {
-                    const r = mdct_spec[base + k];
-                    const im = mdst_spec[base + k];
+                    const raw_r = mdct_spec[base + k];
+                    const raw_im = mdst_spec[base + k];
+                    const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
+                    const im: f32 = if (std.math.isFinite(raw_im)) raw_im else 0.0;
                     const m2 = r * r;
+                    const p = m2 + im * im;
+                    if (!std.math.isFinite(p)) continue;
                     sum_m += m2;
-                    sum_p += m2 + im * im;
+                    sum_p += p;
                 }
-                self.short_band_energy[ch][w][b] = sum_m;
-                complex_e[w][b] = sum_p;
+                self.short_band_energy[ch][w][b] = if (std.math.isFinite(sum_m)) sum_m else 0.0;
+                complex_e[w][b] = if (std.math.isFinite(sum_p)) sum_p else 0.0;
             }
         }
 
@@ -408,7 +418,7 @@ pub const PsyModel = struct {
                     // Post-masking (forward in time only, never pre-masking): decay ~ -9 dB / 2.7 ms.
                     thr = @max(thr, 0.12 * self.short_win_thr[ch][w - 1][dst]);
                 }
-                thr = @max(thr, self.ath_short[dst]);
+                thr = if (std.math.isFinite(thr)) @max(thr, self.ath_short[dst]) else self.ath_short[dst];
                 self.short_win_thr[ch][w][dst] = thr;
             }
         }
@@ -442,10 +452,10 @@ pub const PsyModel = struct {
                     min_thr = @min(min_thr, self.short_win_thr[ch][win_base + w][b]);
                     group_e += self.short_band_energy[ch][win_base + w][b];
                 }
-                const group_thr = g_len_f * min_thr;
+                const group_thr = if (std.math.isFinite(min_thr)) g_len_f * min_thr else self.ath_short[b];
                 out_thresholds[g * max_sfb + b] = group_thr;
 
-                if (group_e > group_thr) {
+                if (std.math.isFinite(group_e) and std.math.isFinite(group_thr) and group_e > group_thr and group_thr > 0.0) {
                     const lines_f: f32 = @floatFromInt((swb_offsets[b + 1] - swb_offsets[b]) * g_len);
                     pe += lines_f * @log2(group_e / group_thr);
                 }

@@ -16,6 +16,12 @@ pub const Error = error{
     OutOfMemory,
 };
 
+const m4a_brands = [_]c.lsmash_brand_type{
+    c.ISOM_BRAND_TYPE_M4A,
+    c.ISOM_BRAND_TYPE_MP42,
+    c.ISOM_BRAND_TYPE_ISOM,
+};
+
 pub const Mp4Muxer = struct {
     allocator: std.mem.Allocator,
     root: *c.lsmash_root_t,
@@ -31,6 +37,7 @@ pub const Mp4Muxer = struct {
         allocator: std.mem.Allocator,
         path_z: [:0]const u8,
         stream_info: libpomaac.StreamInfo,
+        asc_bytes: ?[]const u8,
     ) Error!Mp4Muxer {
         const root = c.lsmash_create_root() orelse return error.OutOfMemory;
         errdefer c.lsmash_destroy_root(root);
@@ -41,14 +48,9 @@ pub const Mp4Muxer = struct {
         }
         errdefer _ = c.lsmash_close_file(&file_param);
 
-        var brands = [_]c.lsmash_brand_type{
-            c.ISOM_BRAND_TYPE_M4A,
-            c.ISOM_BRAND_TYPE_MP42,
-            c.ISOM_BRAND_TYPE_ISOM,
-        };
         file_param.major_brand = c.ISOM_BRAND_TYPE_M4A;
-        file_param.brands = &brands;
-        file_param.brand_count = brands.len;
+        file_param.brands = @constCast(&m4a_brands);
+        file_param.brand_count = m4a_brands.len;
         file_param.minor_version = 0;
 
         if (c.lsmash_set_file(root, &file_param) == null) {
@@ -94,7 +96,28 @@ pub const Mp4Muxer = struct {
         audio_summary.samples_in_frame = stream_info.frame_size_samples;
         audio_summary.sbr_mode = c.MP4A_AAC_SBR_NOT_SPECIFIED;
 
-        if (c.lsmash_setup_AudioSpecificConfig(audio_summary) < 0) {
+        if (asc_bytes) |asc| {
+            if (asc.len > 0) {
+                const cs: *c.lsmash_codec_specific_t = c.lsmash_create_codec_specific_data(
+                    c.LSMASH_CODEC_SPECIFIC_DATA_TYPE_MP4SYS_DECODER_CONFIG,
+                    c.LSMASH_CODEC_SPECIFIC_FORMAT_STRUCTURED,
+                ) orelse return error.OutOfMemory;
+                defer c.lsmash_destroy_codec_specific_data(cs);
+
+                const structured = cs.data.structured orelse return error.SetupFailed;
+                const param: *c.lsmash_mp4sys_decoder_parameters_t = @ptrCast(@alignCast(structured));
+                param.objectTypeIndication = c.MP4SYS_OBJECT_TYPE_Audio_ISO_14496_3;
+                param.streamType = c.MP4SYS_STREAM_TYPE_AudioStream;
+                if (c.lsmash_set_mp4sys_decoder_specific_info(param, @constCast(asc.ptr), @intCast(asc.len)) < 0) {
+                    return error.SetupFailed;
+                }
+                if (c.lsmash_add_codec_specific_data(raw_summary, cs) < 0) {
+                    return error.SetupFailed;
+                }
+            } else if (c.lsmash_setup_AudioSpecificConfig(audio_summary) < 0) {
+                return error.SetupFailed;
+            }
+        } else if (c.lsmash_setup_AudioSpecificConfig(audio_summary) < 0) {
             return error.SetupFailed;
         }
 
@@ -138,30 +161,36 @@ pub const Mp4Muxer = struct {
         if (self.finished) return;
         defer self.finished = true;
 
+        if (self.next_dts == 0) {
+            return error.FinishFailed;
+        }
+
         if (c.lsmash_flush_pooled_samples(self.root, self.track_id, self.frame_size) < 0) {
             return error.FinishFailed;
         }
 
         if (write_gapless) {
             if (stats) |st| {
-                // ISO/IEC 14496-12 edit list (edts/elst) for exact gapless playback.
-                const edit: c.lsmash_edit_t = .{
-                    .duration = st.total_input_samples,
-                    .start_time = @intCast(st.encoder_delay_samples),
-                    .rate = c.ISOM_EDIT_MODE_NORMAL,
-                };
-                _ = c.lsmash_create_explicit_timeline_map(self.root, self.track_id, edit);
+                if (st.total_input_samples > 0 and st.total_packets > 0) {
+                    // ISO/IEC 14496-12 edit list (edts/elst) for exact gapless playback.
+                    const edit: c.lsmash_edit_t = .{
+                        .duration = st.total_input_samples,
+                        .start_time = @intCast(st.encoder_delay_samples),
+                        .rate = c.ISOM_EDIT_MODE_NORMAL,
+                    };
+                    _ = c.lsmash_create_explicit_timeline_map(self.root, self.track_id, edit);
 
-                // Standard Apple/iTunes gapless freeform atom (iTunSMPB).
-                var smpb_buf: [128]u8 = @splat(0);
-                const smpb_slice = std.fmt.bufPrint(
-                    smpb_buf[0..127],
-                    " 00000000 {X:0>8} {X:0>8} {X:0>16} 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
-                    .{ st.encoder_delay_samples, st.padding_samples, st.total_input_samples },
-                ) catch return error.FinishFailed;
-                smpb_buf[smpb_slice.len] = 0;
-                const smpb: [:0]const u8 = smpb_buf[0..smpb_slice.len :0];
-                self.setItunesCustomTag("iTunSMPB", smpb);
+                    // Standard Apple/iTunes gapless freeform atom (iTunSMPB).
+                    var smpb_buf: [128]u8 = @splat(0);
+                    const smpb_slice = std.fmt.bufPrint(
+                        smpb_buf[0..127],
+                        " 00000000 {X:0>8} {X:0>8} {X:0>16} 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
+                        .{ st.encoder_delay_samples, st.padding_samples, st.total_input_samples },
+                    ) catch return error.FinishFailed;
+                    smpb_buf[smpb_slice.len] = 0;
+                    const smpb: [:0]const u8 = smpb_buf[0..smpb_slice.len :0];
+                    self.setItunesCustomTag("iTunSMPB", smpb);
+                }
             }
         }
 
@@ -200,6 +229,25 @@ pub const Mp4Muxer = struct {
         _ = c.lsmash_set_itunes_metadata(self.root, md);
     }
 
+    fn setItunesBinary(
+        self: *Mp4Muxer,
+        item: c.lsmash_itunes_metadata_item,
+        subtype: c.lsmash_itunes_metadata_subtype,
+        data: []const u8,
+    ) void {
+        var md: c.lsmash_itunes_metadata_t = std.mem.zeroes(c.lsmash_itunes_metadata_t);
+        md.item = item;
+        md.type = c.ITUNES_METADATA_TYPE_BINARY;
+        md.value = .{
+            .binary = .{
+                .subtype = subtype,
+                .size = @intCast(data.len),
+                .data = @constCast(data.ptr),
+            },
+        };
+        _ = c.lsmash_set_itunes_metadata(self.root, md);
+    }
+
     fn writeTags(self: *Mp4Muxer, tags: *const meta.TagSet) void {
         if (tags.title) |v| self.setItunesString(c.ITUNES_METADATA_ITEM_TITLE, v);
         if (tags.artist) |v| self.setItunesString(c.ITUNES_METADATA_ITEM_ARTIST, v);
@@ -209,10 +257,40 @@ pub const Mp4Muxer = struct {
         if (tags.date) |v| self.setItunesString(c.ITUNES_METADATA_ITEM_RELEASE_DATE, v);
         if (tags.comment) |v| self.setItunesString(c.ITUNES_METADATA_ITEM_USER_COMMENT, v);
         if (tags.encoder) |v| self.setItunesString(c.ITUNES_METADATA_ITEM_ENCODING_TOOL, v);
+        if (tags.track_number != null or tags.track_total != null) {
+            var trkn: [8]u8 = @splat(0);
+            std.mem.writeInt(u16, trkn[2..4], tags.track_number orelse 0, .big);
+            std.mem.writeInt(u16, trkn[4..6], tags.track_total orelse 0, .big);
+            self.setItunesBinary(c.ITUNES_METADATA_ITEM_TRACK_NUMBER, c.ITUNES_METADATA_SUBTYPE_IMPLICIT, &trkn);
+        }
+        if (tags.disc_number != null or tags.disc_total != null) {
+            var disk: [6]u8 = @splat(0);
+            std.mem.writeInt(u16, disk[2..4], tags.disc_number orelse 0, .big);
+            std.mem.writeInt(u16, disk[4..6], tags.disc_total orelse 0, .big);
+            self.setItunesBinary(c.ITUNES_METADATA_ITEM_DISC_NUMBER, c.ITUNES_METADATA_SUBTYPE_IMPLICIT, &disk);
+        }
     }
 };
 
-test "L-SMASH muxes a valid M4A container with gapless edit list and iTunSMPB" {
+fn readAllFileForTest(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, name: []const u8) ![]u8 {
+    const f = try dir.openFile(io, name, .{});
+    defer f.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var reader = f.reader(io, &rbuf);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var chunk: [1]u8 = undefined;
+    while (true) {
+        reader.interface.readSliceAll(&chunk) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        try out.append(alloc, chunk[0]);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "L-SMASH muxes a valid M4A container with ASC, gapless edit list, iTunSMPB, and trkn/disk tags" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -225,43 +303,140 @@ test "L-SMASH muxes a valid M4A container with gapless edit list and iTunSMPB" {
     const out_path = try std.fmt.allocPrintSentinel(alloc, "{s}/smoke.m4a", .{tmp_path}, 0);
     defer alloc.free(out_path);
 
-    var enc = try libpomaac.Encoder.init(alloc, .{
-        .sample_rate = 48000,
-        .channels = 2,
-        .output_format = .raw,
-    });
-    defer enc.deinit();
+    {
+        var enc = try libpomaac.Encoder.init(alloc, .{
+            .sample_rate = 48000,
+            .channels = 2,
+            .output_format = .raw,
+        });
+        defer enc.deinit();
 
-    var muxer = try Mp4Muxer.create(alloc, out_path, enc.streamInfo());
-    defer muxer.deinit();
+        const stream_info = enc.streamInfo();
+        var asc_buf: [libpomaac.bitstream.asc.max_asc_bytes]u8 = undefined;
+        const asc_bytes = try enc.audioSpecificConfig(&asc_buf);
 
-    var pcm: [1024 * 2]f32 = @splat(0.0);
-    var pkt_buf: [2048]u8 = undefined;
+        var muxer = try Mp4Muxer.create(alloc, out_path, stream_info, asc_bytes);
+        defer muxer.deinit();
 
-    _ = try enc.pushInterleavedF32(&pcm);
-    enc.flush();
-    while (true) {
-        switch (try enc.pullPacket(&pkt_buf)) {
-            .packet => |pkt| try muxer.writePacket(pkt.bytes),
-            .need_more_input => unreachable,
-            .end_of_stream => break,
+        var pcm: [1024 * 2]f32 = @splat(0.0);
+        const pkt_buf = try alloc.alloc(u8, stream_info.max_packet_bytes);
+        defer alloc.free(pkt_buf);
+
+        _ = try enc.pushInterleavedF32(&pcm);
+        enc.flush();
+        while (true) {
+            switch (try enc.pullPacket(pkt_buf)) {
+                .packet => |pkt| try muxer.writePacket(pkt.bytes),
+                .need_more_input => unreachable,
+                .end_of_stream => break,
+            }
         }
+
+        var tags: meta.TagSet = .{};
+        defer tags.deinit(alloc);
+        try tags.setField(alloc, "title", "pomaac smoke test");
+        try tags.setField(alloc, "encoder", "pomaac 0.1.0");
+        tags.track_number = 3;
+        tags.track_total = 12;
+        tags.disc_number = 1;
+        tags.disc_total = 2;
+
+        try muxer.finish(try enc.finishStats(), &tags, true);
     }
 
-    var tags: meta.TagSet = .{};
-    defer tags.deinit(alloc);
-    try tags.setField(alloc, "title", "pomaac smoke test");
-    try tags.setField(alloc, "encoder", "pomaac 0.1.0");
+    const bytes = try readAllFileForTest(alloc, tmp.dir, io, "smoke.m4a");
+    defer alloc.free(bytes);
 
-    try muxer.finish(try enc.finishStats(), &tags, true);
+    try std.testing.expect(bytes.len >= 12);
+    try std.testing.expectEqualStrings("ftyp", bytes[4..8]);
+    try std.testing.expectEqualStrings("M4A ", bytes[8..12]);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "elst") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "iTunSMPB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "trkn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x00, 0x00, 0x00, 0x03, 0x00, 0x0c, 0x00, 0x00 }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "disk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x00, 0x00, 0x00, 0x01, 0x00, 0x02 }) != null);
+}
 
-    // Verify file exists and starts with ISO BMFF `ftyp` box.
-    const f = try tmp.dir.openFile(io, "smoke.m4a", .{});
-    defer f.close(io);
-    var header: [12]u8 = undefined;
-    var rbuf: [64]u8 = undefined;
-    var reader = f.reader(io, &rbuf);
-    try reader.interface.readSliceAll(&header);
-    try std.testing.expectEqualStrings("ftyp", header[4..8]);
-    try std.testing.expectEqualStrings("M4A ", header[8..12]);
+test "Mp4Muxer skips gapless edit list and iTunSMPB on zero-sample stats and rejects empty tracks" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // 1. Finishing with zero written packets fails cleanly without leaks.
+    {
+        const empty_path = try std.fmt.allocPrintSentinel(alloc, "{s}/empty.m4a", .{tmp_path}, 0);
+        defer alloc.free(empty_path);
+
+        var enc = try libpomaac.Encoder.init(alloc, .{
+            .sample_rate = 48000,
+            .channels = 2,
+            .output_format = .raw,
+        });
+        defer enc.deinit();
+
+        var asc_buf: [libpomaac.bitstream.asc.max_asc_bytes]u8 = undefined;
+        const asc_bytes = try enc.audioSpecificConfig(&asc_buf);
+
+        var muxer = try Mp4Muxer.create(alloc, empty_path, enc.streamInfo(), asc_bytes);
+        defer muxer.deinit();
+
+        enc.flush();
+        try std.testing.expectError(error.FinishFailed, muxer.finish(try enc.finishStats(), null, true));
+    }
+
+    // 2. A track finished with zero-sample stats omits invalid elst and iTunSMPB atoms.
+    const zero_stats_path = try std.fmt.allocPrintSentinel(alloc, "{s}/zero_stats.m4a", .{tmp_path}, 0);
+    defer alloc.free(zero_stats_path);
+
+    {
+        var enc = try libpomaac.Encoder.init(alloc, .{
+            .sample_rate = 48000,
+            .channels = 2,
+            .output_format = .raw,
+        });
+        defer enc.deinit();
+
+        const stream_info = enc.streamInfo();
+        var asc_buf: [libpomaac.bitstream.asc.max_asc_bytes]u8 = undefined;
+        const asc_bytes = try enc.audioSpecificConfig(&asc_buf);
+
+        var muxer = try Mp4Muxer.create(alloc, zero_stats_path, stream_info, asc_bytes);
+        defer muxer.deinit();
+
+        var pcm: [1024 * 2]f32 = @splat(0.0);
+        const pkt_buf = try alloc.alloc(u8, stream_info.max_packet_bytes);
+        defer alloc.free(pkt_buf);
+
+        _ = try enc.pushInterleavedF32(&pcm);
+        enc.flush();
+        while (true) {
+            switch (try enc.pullPacket(pkt_buf)) {
+                .packet => |pkt| try muxer.writePacket(pkt.bytes),
+                .need_more_input => unreachable,
+                .end_of_stream => break,
+            }
+        }
+
+        const zero_stats: libpomaac.FinishStats = .{
+            .total_input_samples = 0,
+            .encoder_delay_samples = stream_info.encoder_delay_samples,
+            .padding_samples = 0,
+            .total_packets = 0,
+        };
+        try muxer.finish(zero_stats, null, true);
+    }
+
+    const bytes = try readAllFileForTest(alloc, tmp.dir, io, "zero_stats.m4a");
+    defer alloc.free(bytes);
+
+    try std.testing.expect(bytes.len >= 12);
+    try std.testing.expectEqualStrings("ftyp", bytes[4..8]);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "elst") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "iTunSMPB") == null);
 }

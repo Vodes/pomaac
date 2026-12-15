@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
             var tags: meta.TagSet = .{};
             defer tags.deinit(gpa);
 
-            var src = try audio_io.AudioSource.openPath(gpa, path_z, &tags);
+            var src = try audio_io.AudioSource.openPath(gpa, io_ctx, path_z, &tags);
             defer src.deinit();
 
             const info = src.info();

@@ -130,14 +130,23 @@ pub const BlockSwitcher = struct {
             var sub_p: f32 = 0.0;
 
             for (0..samples_per_subblock) |i| {
-                const x = next_hop[base + i];
+                const raw_x = next_hop[base + i];
+                const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
                 const y = c.b0 * x + z1;
                 z1 = c.b1 * x - c.a1 * y + z2;
                 z2 = c.b2 * x - c.a2 * y;
+                if (!std.math.isFinite(y) or !std.math.isFinite(z1) or !std.math.isFinite(z2)) {
+                    z1 = 0.0;
+                    z2 = 0.0;
+                    continue;
+                }
                 sub_e += y * y;
                 const ay = @abs(y);
                 if (ay > sub_p) sub_p = ay;
             }
+
+            if (!std.math.isFinite(sub_e)) sub_e = 0.0;
+            if (!std.math.isFinite(sub_p)) sub_p = 0.0;
 
             const energy_hit = (sub_e > self.min_energy_gate) and (sub_e > self.energy_ratio * avg_e);
             const peak_hit = (sub_p > self.min_peak_gate) and (sub_p > self.peak_ratio * avg_p) and (sub_e > self.min_energy_gate * 0.5);
@@ -152,14 +161,14 @@ pub const BlockSwitcher = struct {
             } else {
                 avg_e = 0.78 * avg_e + 0.22 * sub_e;
             }
-            avg_e = @max(avg_e, 5e4);
+            avg_e = if (std.math.isFinite(avg_e)) @max(avg_e, 5e4) else 5e5;
 
             if (sub_p > avg_p) {
                 avg_p = 0.35 * avg_p + 0.65 * sub_p;
             } else {
                 avg_p = 0.78 * avg_p + 0.22 * sub_p;
             }
-            avg_p = @max(avg_p, 80.0);
+            avg_p = if (std.math.isFinite(avg_p)) @max(avg_p, 80.0) else 100.0;
         }
 
         st.z1 = z1;
@@ -270,11 +279,15 @@ pub fn groupShortWindows(
     for (0..frame.max_short_windows) |w| {
         var low_sum: f32 = 0.0;
         for (2..half) |b| {
-            low_sum += std.math.log10(short_band_energies[w][b] + log_offset);
+            const raw_e = short_band_energies[w][b];
+            const e: f32 = if (std.math.isFinite(raw_e) and raw_e > 0.0) raw_e else 0.0;
+            low_sum += std.math.log10(e + log_offset);
         }
         var high_sum: f32 = 0.0;
         for (half..num_sfb) |b| {
-            high_sum += std.math.log10(short_band_energies[w][b] + log_offset);
+            const raw_e = short_band_energies[w][b];
+            const e: f32 = if (std.math.isFinite(raw_e) and raw_e > 0.0) raw_e else 0.0;
+            high_sum += std.math.log10(e + log_offset);
         }
         low[w] = low_sum * low_scale;
         high[w] = high_sum * high_scale;

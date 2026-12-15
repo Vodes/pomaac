@@ -66,8 +66,9 @@ pub const TagSet = struct {
 
     pub fn setField(self: *TagSet, allocator: std.mem.Allocator, comptime field_name: []const u8, value: []const u8) !void {
         const dst = &@field(self, field_name);
+        const duped = try allocator.dupe(u8, value);
         freeOpt(allocator, dst.*);
-        dst.* = try allocator.dupe(u8, value);
+        dst.* = duped;
     }
 
     pub fn addChapter(self: *TagSet, allocator: std.mem.Allocator, start_ms: u64, title: []const u8) !void {
@@ -107,4 +108,19 @@ test "TagSet manages owned strings, chapters, and artwork without leaks" {
     try std.testing.expectEqualStrings("Updated Track", tags.title.?);
     try std.testing.expectEqual(@as(usize, 1), tags.chapters.items.len);
     try std.testing.expectEqual(@as(usize, 1), tags.artworks.items.len);
+}
+
+test "TagSet.setField preserves previous value and avoids double-free on OOM" {
+    const gpa = std.testing.allocator;
+    var tags: TagSet = .{};
+    defer tags.deinit(gpa);
+
+    try tags.setField(gpa, "title", "Original Title");
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        tags.setField(failing.allocator(), "title", "Replacement Title"),
+    );
+    try std.testing.expectEqualStrings("Original Title", tags.title.?);
 }

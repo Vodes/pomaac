@@ -222,7 +222,7 @@ pub const Encoder = struct {
         var enc: Encoder = .{
             .allocator = allocator,
             .cfg = cfg,
-            .layout_map = frame.layoutForChannels(cfg.channels),
+            .layout_map = frame.layoutForChannelLayout(cfg.resolvedChannelLayout()),
             .kernels = simd.KernelTable.detect(),
             .workspace = workspace,
             .frontend = fir.FirFilter.init(),
@@ -274,6 +274,16 @@ pub const Encoder = struct {
         return asc.writeAudioSpecificConfig(self.cfg, out_buf);
     }
 
+    /// Returns the number of PCM sample frames that can currently be pushed
+    /// into the internal input queue without truncating.
+    pub fn availableInputFrames(self: *const Encoder) usize {
+        return self.workspace.availableSpace();
+    }
+
+    inline fn sanitizePcmSample(s: f32) f32 {
+        return if (!std.math.isFinite(s)) 0.0 else std.math.clamp(s, -16.0, 16.0);
+    }
+
     /// Pushes interleaved float32 PCM samples (`frames * channels` floats).
     /// Returns the number of frames accepted; callers should pull packets whenever
     /// fewer than `frames` are accepted (or after each push).
@@ -291,7 +301,7 @@ pub const Encoder = struct {
             const dst_idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
             const src_base = f * ch;
             for (0..ch) |c| {
-                self.workspace.channelBuf(c)[dst_idx] = pcm[src_base + c];
+                self.workspace.channelBuf(c)[dst_idx] = sanitizePcmSample(pcm[src_base + c]);
             }
         }
         self.workspace.queue_len += to_copy;
@@ -317,7 +327,7 @@ pub const Encoder = struct {
             const src = planes[c][0..to_copy];
             for (0..to_copy) |f| {
                 const dst_idx = (self.workspace.queue_head + self.workspace.queue_len + f) % cap;
-                dst[dst_idx] = src[f];
+                dst[dst_idx] = sanitizePcmSample(src[f]);
             }
         }
         self.workspace.queue_len += to_copy;
@@ -339,7 +349,9 @@ pub const Encoder = struct {
     }
 
     /// Pulls the next encoded AAC access unit into `out_buf` (zero heap allocations).
+    /// Atomically verifies `out_buf.len >= cfg.maxPacketBytes()` before mutating any state.
     pub fn pullPacket(self: *Encoder, out_buf: []u8) EncodeError!PullResult {
+        if (out_buf.len < self.cfg.maxPacketBytes()) return error.BufferTooSmall;
         const frame_sz: usize = self.cfg.frameSizeSamples();
 
         if (!self.flushed) {
@@ -399,6 +411,15 @@ pub const Encoder = struct {
         const short_tbl = sfb_tables.shortTableForRate(self.cfg.sample_rate);
         const policy = self.rate_controller.policy;
         const default_shape = self.rate_controller.defaultWindowShape();
+        const lfe_max_sfb: u8 = @min(policy.long_max_sfb, lfeMaxSfb(long_tbl));
+
+        var is_lfe: [max_channels]bool = @splat(false);
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .lfe => |l| is_lfe[l.ch] = true,
+                else => {},
+            }
+        }
 
         // 1. Dequeue `curr_hop` (zero-padded on flush tail) and peek lookahead `next_hop`, scaled by 32768.
         const lookahead_avail = if (self.workspace.queue_len > consume_samples)
@@ -442,6 +463,12 @@ pub const Encoder = struct {
             seqs[0..ch],
             shapes[0..ch],
         );
+        // ISO/IEC 14496-3 §4.5.2.3.4: LFE channels always use ONLY_LONG_SEQUENCE.
+        for (0..ch) |c| {
+            if (is_lfe[c]) {
+                seqs[c] = .only_long;
+            }
+        }
 
         // 3. Window & forward MDCT/MDST per channel (long or 8x short).
         for (0..ch) |c| {
@@ -473,6 +500,11 @@ pub const Encoder = struct {
                     &self.workspace.mdst_spec[c],
                 );
             }
+            if (is_lfe[c]) {
+                // ISO/IEC 14496-3 §4.5.2.3.4: LFE carries at most 12 spectral lines (0..11).
+                @memset(self.workspace.mdct_spec[c][12..], 0.0);
+                @memset(self.workspace.mdst_spec[c][12..], 0.0);
+            }
             self.workspace.prev_window_shape[c] = shapes[c];
             self.workspace.ch_streams[c].resetSilent(seqs[c], shapes[c]);
         }
@@ -485,7 +517,14 @@ pub const Encoder = struct {
                     total_pe += self.analyzeSingleChannel(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy);
                 },
                 .lfe => |l| {
-                    total_pe += self.analyzeSingleChannel(l.ch, seqs[l.ch], long_tbl.offsets, short_tbl.offsets, policy);
+                    total_pe += self.psy_model.analyzeLong(
+                        l.ch,
+                        &self.workspace.mdct_spec[l.ch],
+                        &self.workspace.mdst_spec[l.ch],
+                        long_tbl.offsets,
+                        lfe_max_sfb,
+                        &self.workspace.thresholds[l.ch],
+                    );
                 },
                 .cpe => |p| {
                     if (seqs[p.left] == .eight_short) {
@@ -636,7 +675,7 @@ pub const Encoder = struct {
                 .spectrum = &self.workspace.mdct_spec[c],
                 .thresholds = &self.workspace.thresholds[c],
                 .swb_offsets = if (is_short) short_tbl.offsets else long_tbl.offsets,
-                .max_sfb = if (is_short) policy.short_max_sfb else policy.long_max_sfb,
+                .max_sfb = if (is_lfe[c]) lfe_max_sfb else if (is_short) policy.short_max_sfb else policy.long_max_sfb,
             };
         }
 
@@ -720,6 +759,28 @@ pub const Encoder = struct {
                 },
             }
         }
+        if (self.cfg.bitrate_mode == .cbr) {
+            const unpadded_bits: u32 = @intCast(((bw.totalBitsWritten() + 3 + 7) / 8) * 8);
+            const fill_bits = self.rate_controller.cbrFillBitsNeeded(unpadded_bits);
+            if (fill_bits > 0) {
+                const adts_overhead_bytes: usize = if (self.cfg.output_format == .adts) adts.header_size else 0;
+                const max_cfg_raw_bytes: usize = self.cfg.maxPacketBytes() - adts_overhead_bytes;
+                const max_adts_raw_bytes: usize = if (self.cfg.output_format == .adts)
+                    0x1FFF - adts.header_size
+                else
+                    max_cfg_raw_bytes;
+                const max_raw_bytes = @min(
+                    self.workspace.raw_packet_buf.len,
+                    @min(max_cfg_raw_bytes, max_adts_raw_bytes),
+                );
+                const hard_max_bits = @min(
+                    @as(usize, self.rate_controller.max_frame_bits),
+                    max_raw_bytes * 8,
+                );
+                const target_bits = @as(usize, unpadded_bits) + @as(usize, fill_bits);
+                try frame.writeFillToTargetBits(&bw, target_bits, hard_max_bits);
+            }
+        }
         try frame.writeEnd(&bw);
         const raw_slice = try bw.finish();
 
@@ -746,6 +807,18 @@ pub const Encoder = struct {
             @memcpy(out_buf[0..raw_slice.len], raw_slice);
             return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
         }
+    }
+
+    /// Returns the smallest long-block SFB count whose upper spectral boundary covers
+    /// the ISO/IEC 14496-3 §4.5.2.3.4 12-line LFE limit (e.g. 3 at 48 kHz).
+    fn lfeMaxSfb(long_tbl: sfb_tables.BandTable) u8 {
+        var sfb: usize = 0;
+        while (sfb < long_tbl.num_sfb) : (sfb += 1) {
+            if (long_tbl.offsets[sfb + 1] >= 12) {
+                return @intCast(sfb + 1);
+            }
+        }
+        return @intCast(long_tbl.num_sfb);
     }
 
     fn analyzeSingleChannel(
@@ -1025,4 +1098,313 @@ test "streaming Encoder handles transient short-block switches with zero hot-pat
     }
 
     try std.testing.expect(saw_short);
+}
+
+test "streaming Encoder sanitizes NaN, Inf, and extreme PCM without panicking" {
+    const alloc = std.testing.allocator;
+    var enc = try Encoder.init(alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 64,
+        .output_format = .raw,
+    });
+    defer enc.deinit();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const saved_alloc = enc.allocator;
+    enc.allocator = failing.allocator();
+    defer enc.allocator = saved_alloc;
+
+    var interleaved: [1024 * 2]f32 = undefined;
+    const weird = [_]f32{
+        std.math.nan(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        1.0e30,
+        -1.0e30,
+        0.25,
+        -0.25,
+        0.0,
+    };
+    for (0..interleaved.len) |i| {
+        interleaved[i] = weird[i % weird.len];
+    }
+
+    var pkt_buf: [2048]u8 = undefined;
+    var total_pkts: u64 = 0;
+
+    for (0..2) |_| {
+        const accepted = try enc.pushInterleavedF32(&interleaved);
+        try std.testing.expectEqual(@as(usize, 1024), accepted);
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |pkt| {
+                    try std.testing.expect(pkt.bytes.len > 0);
+                    total_pkts += 1;
+                },
+                .need_more_input => break,
+                .end_of_stream => unreachable,
+            }
+        }
+    }
+
+    // Also verify planar ingestion sanitization.
+    var plane_l: [1024]f32 = undefined;
+    var plane_r: [1024]f32 = undefined;
+    for (0..1024) |i| {
+        plane_l[i] = weird[(i * 3) % weird.len];
+        plane_r[i] = weird[(i * 5 + 1) % weird.len];
+    }
+    const planes = [_][]const f32{ &plane_l, &plane_r };
+    const accepted_planar = try enc.pushPlanarF32(&planes, 1024);
+    try std.testing.expectEqual(@as(usize, 1024), accepted_planar);
+
+    enc.flush();
+    while (true) {
+        switch (try enc.pullPacket(&pkt_buf)) {
+            .packet => |pkt| {
+                try std.testing.expect(pkt.bytes.len > 0);
+                total_pkts += 1;
+            },
+            .need_more_input => unreachable,
+            .end_of_stream => break,
+        }
+    }
+
+    const stats = try enc.finishStats();
+    try std.testing.expectEqual(@as(u64, 3072), stats.total_input_samples);
+    try std.testing.expectEqual(total_pkts, stats.total_packets);
+    try std.testing.expect(total_pkts > 0);
+}
+
+test "streaming Encoder enforces ISO LFE 12-line and ONLY_LONG limits on 5.1" {
+    const alloc = std.testing.allocator;
+    var enc = try Encoder.init(alloc, .{
+        .sample_rate = 48000,
+        .channels = 6,
+        .channel_layout = .ch_5_1,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 91,
+        .output_format = .raw,
+    });
+    defer enc.deinit();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const saved_alloc = enc.allocator;
+    enc.allocator = failing.allocator();
+    defer enc.allocator = saved_alloc;
+
+    var pkt_buf: [8192]u8 = undefined;
+    try std.testing.expect(pkt_buf.len >= enc.streamInfo().max_packet_bytes);
+
+    var pcm_chunk: [512 * 6]f32 = undefined;
+    const lfe_ch: usize = 3;
+    var saw_lfe_bass = false;
+    var total_pkts: u64 = 0;
+
+    for (0..8) |blk| {
+        for (0..512) |f| {
+            const sample_idx = blk * 512 + f;
+            const t: f32 = @as(f32, @floatFromInt(sample_idx)) / 48000.0;
+            for (0..6) |c| {
+                pcm_chunk[f * 6 + c] = 0.25 * @sin(2.0 * std.math.pi * 440.0 * t);
+            }
+            // Drive LFE with both in-band 60 Hz bass and out-of-band 5 kHz + transient spikes.
+            var lfe_s = 0.55 * @sin(2.0 * std.math.pi * 60.0 * t) +
+                0.40 * @sin(2.0 * std.math.pi * 5000.0 * t);
+            if (blk == 3 and f >= 128 and f < 160) {
+                lfe_s += if (f % 2 == 0) 0.7 else -0.7;
+            }
+            pcm_chunk[f * 6 + lfe_ch] = lfe_s;
+        }
+
+        const accepted = try enc.pushInterleavedF32(&pcm_chunk);
+        try std.testing.expectEqual(@as(usize, 512), accepted);
+
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |pkt| {
+                    try std.testing.expect(pkt.bytes.len > 0);
+                    total_pkts += 1;
+                    const lfe_stream = &enc.workspace.ch_streams[lfe_ch];
+                    try std.testing.expectEqual(mdct.WindowSequence.only_long, lfe_stream.window_sequence);
+                    try std.testing.expect(!lfe_stream.tns.present);
+                    try std.testing.expect(lfe_stream.max_sfb <= 3);
+                    for (lfe_stream.quantized[0..12]) |q| {
+                        if (q != 0) saw_lfe_bass = true;
+                    }
+                    for (lfe_stream.quantized[12..]) |q| {
+                        try std.testing.expectEqual(@as(i16, 0), q);
+                    }
+                },
+                .need_more_input => break,
+                .end_of_stream => unreachable,
+            }
+        }
+    }
+
+    enc.flush();
+    while (true) {
+        switch (try enc.pullPacket(&pkt_buf)) {
+            .packet => |pkt| {
+                try std.testing.expect(pkt.bytes.len > 0);
+                total_pkts += 1;
+                const lfe_stream = &enc.workspace.ch_streams[lfe_ch];
+                try std.testing.expectEqual(mdct.WindowSequence.only_long, lfe_stream.window_sequence);
+                try std.testing.expect(!lfe_stream.tns.present);
+                try std.testing.expect(lfe_stream.max_sfb <= 3);
+                for (lfe_stream.quantized[0..12]) |q| {
+                    if (q != 0) saw_lfe_bass = true;
+                }
+                for (lfe_stream.quantized[12..]) |q| {
+                    try std.testing.expectEqual(@as(i16, 0), q);
+                }
+            },
+            .need_more_input => unreachable,
+            .end_of_stream => break,
+        }
+    }
+
+    try std.testing.expect(saw_lfe_bass);
+    const stats = try enc.finishStats();
+    try std.testing.expectEqual(total_pkts, stats.total_packets);
+}
+
+test "Encoder.pullPacket checks BufferTooSmall atomically without frame loss" {
+    const alloc = std.testing.allocator;
+    var enc = try Encoder.init(alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+        .output_format = .raw,
+    });
+    defer enc.deinit();
+
+    var pcm: [1024 * 2]f32 = undefined;
+    for (0..1024) |f| {
+        const t: f32 = @as(f32, @floatFromInt(f)) / 48000.0;
+        const s = 0.4 * @sin(2.0 * std.math.pi * 440.0 * t);
+        pcm[f * 2] = s;
+        pcm[f * 2 + 1] = s;
+    }
+
+    // Push two hops so a packet is immediately ready to pull.
+    try std.testing.expectEqual(@as(usize, 1024), try enc.pushInterleavedF32(&pcm));
+    try std.testing.expectEqual(@as(usize, 1024), try enc.pushInterleavedF32(&pcm));
+
+    const max_pkt = enc.streamInfo().max_packet_bytes;
+    var pkt_buf: [2048]u8 = undefined;
+    try std.testing.expect(pkt_buf.len >= max_pkt);
+
+    const before_head = enc.workspace.queue_head;
+    const before_len = enc.workspace.queue_len;
+    const before_emitted = enc.packets_emitted;
+
+    // Undersized buffer must fail atomically without touching ring buffer or counters.
+    try std.testing.expectError(error.BufferTooSmall, enc.pullPacket(pkt_buf[0 .. max_pkt - 1]));
+    try std.testing.expectEqual(before_head, enc.workspace.queue_head);
+    try std.testing.expectEqual(before_len, enc.workspace.queue_len);
+    try std.testing.expectEqual(before_emitted, enc.packets_emitted);
+
+    // Retrying with a properly sized buffer yields packet 0 cleanly.
+    var total_pkts: u64 = 0;
+    const first = try enc.pullPacket(&pkt_buf);
+    switch (first) {
+        .packet => |pkt| {
+            try std.testing.expectEqual(@as(u64, 0), pkt.pts_samples);
+            try std.testing.expect(pkt.bytes.len > 0);
+            total_pkts += 1;
+        },
+        else => unreachable,
+    }
+
+    enc.flush();
+    while (true) {
+        switch (try enc.pullPacket(&pkt_buf)) {
+            .packet => |pkt| {
+                try std.testing.expect(pkt.bytes.len > 0);
+                total_pkts += 1;
+            },
+            .need_more_input => unreachable,
+            .end_of_stream => break,
+        }
+    }
+
+    const stats = try enc.finishStats();
+    try std.testing.expectEqual(@as(u64, 2048), stats.total_input_samples);
+    try std.testing.expectEqual(total_pkts, stats.total_packets);
+    try std.testing.expectEqual(
+        stats.total_packets * 1024,
+        @as(u64, stats.encoder_delay_samples) + stats.total_input_samples + @as(u64, stats.padding_samples),
+    );
+}
+
+test "streaming Encoder emits CBR ID_FIL padding on quiet frames and clamps reservoir" {
+    const alloc = std.testing.allocator;
+    var enc = try Encoder.init(alloc, .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+        .output_format = .raw,
+    });
+    defer enc.deinit();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const saved_alloc = enc.allocator;
+    enc.allocator = failing.allocator();
+    defer enc.allocator = saved_alloc;
+
+    const silence: [1024 * 2]f32 = @splat(0.0);
+    var pkt_buf: [2048]u8 = undefined;
+    const max_pkt = enc.streamInfo().max_packet_bytes;
+    var total_pkts: u64 = 0;
+    var steady_state_padded_pkts: usize = 0;
+
+    for (0..20) |_| {
+        try std.testing.expectEqual(@as(usize, 1024), try enc.pushInterleavedF32(&silence));
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |pkt| {
+                    try std.testing.expect(pkt.bytes.len <= max_pkt);
+                    try std.testing.expect(
+                        enc.rate_controller.reservoir_bits <= enc.rate_controller.max_reservoir_bits + 1e-6,
+                    );
+                    if (total_pkts >= 4) {
+                        // 128 kbps @ 48 kHz = ~341.33 bytes/frame; steady silence must pad to target.
+                        try std.testing.expect(pkt.bytes.len >= 330);
+                        try std.testing.expect(pkt.bytes.len <= 350);
+                        steady_state_padded_pkts += 1;
+                    }
+                    total_pkts += 1;
+                },
+                .need_more_input => break,
+                .end_of_stream => unreachable,
+            }
+        }
+    }
+
+    enc.flush();
+    while (true) {
+        switch (try enc.pullPacket(&pkt_buf)) {
+            .packet => |pkt| {
+                try std.testing.expect(pkt.bytes.len <= max_pkt);
+                try std.testing.expect(
+                    enc.rate_controller.reservoir_bits <= enc.rate_controller.max_reservoir_bits + 1e-6,
+                );
+                if (total_pkts >= 4) {
+                    try std.testing.expect(pkt.bytes.len >= 330);
+                    try std.testing.expect(pkt.bytes.len <= 350);
+                    steady_state_padded_pkts += 1;
+                }
+                total_pkts += 1;
+            },
+            .need_more_input => unreachable,
+            .end_of_stream => break,
+        }
+    }
+
+    try std.testing.expect(steady_state_padded_pkts >= 15);
 }

@@ -49,16 +49,19 @@ pub const inv_gain_pow34_table: [sf_count]f32 = blk: {
     break :blk tbl;
 };
 
-/// Fast `x^(3/4)` = `sqrt(x * sqrt(x))` for nonnegative `x`.
+/// Fast, overflow-free `x^(3/4)` = `sqrt(x) * sqrt(sqrt(x))` for nonnegative finite `x`.
 pub inline fn pow34(abs_x: f32) f32 {
-    if (abs_x <= 0.0) return 0.0;
+    if (!std.math.isFinite(abs_x) or abs_x <= 0.0) return 0.0;
     const s = @sqrt(abs_x);
-    return @sqrt(abs_x * s);
+    return s * @sqrt(s);
 }
 
 /// Computes the smallest legal scalefactor `sf in 0..255` such that a coefficient
 /// with `peak_pow34 = |X_max|^(3/4)` quantizes to `<= 8191`.
 pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
+    if (!std.math.isFinite(peak_pow34)) {
+        return if (std.math.isNan(peak_pow34) or peak_pow34 <= 0.0) 0 else 255;
+    }
     if (peak_pow34 <= 0.0) return 0;
     // Need: peak_pow34 * 2^(-3*(sf-100)/16) + quant_magic < 8192.0
     // => (sf - 100) > (16/3) * log2(peak_pow34 / (8191.5 - quant_magic))
@@ -66,8 +69,10 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
     if (peak_pow34 * inv_gain_pow34_table[0] < limit) return 0;
     const ratio = peak_pow34 / limit;
     const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(ratio);
-    var sf: i32 = @intFromFloat(@ceil(sf_f));
-    sf = std.math.clamp(sf, 0, 255);
+    if (!std.math.isFinite(sf_f)) {
+        return if (sf_f > 0.0) 255 else 0;
+    }
+    var sf: i32 = @intFromFloat(std.math.clamp(@ceil(sf_f), 0.0, 255.0));
     // Double-check against actual table multiplication to guard against rounding at the edge.
     while (sf < 255 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + quant_magic) >= @as(f32, @floatFromInt(max_quant_val + 1))) {
         sf += 1;
@@ -77,12 +82,18 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
 
 /// Quantizes a single coefficient given its precomputed `|X|^(3/4)`, original sign, and `sf`.
 pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
+    if (!std.math.isFinite(abs_pow34) or abs_pow34 <= 0.0) return 0;
     const scaled = abs_pow34 * inv_gain_pow34_table[sf];
+    if (!std.math.isFinite(scaled)) {
+        const max_q: i16 = @intCast(max_quant_val);
+        return if (negative) -max_q else max_q;
+    }
     // Perceptual deadzone on the 0 <-> 1 boundary (0.635 vs 0.595) prevents positive
     // high-frequency energy bias and saves sparse ±1 noise bits while keeping standard
     // 0.4054 rounding for |q| >= 2.
     if (scaled < 0.635) return 0;
-    const mag_i: i32 = @intFromFloat(@min(scaled + quant_magic, @as(f32, @floatFromInt(max_quant_val))));
+    const clamped = std.math.clamp(scaled + quant_magic, 0.0, @as(f32, @floatFromInt(max_quant_val)));
+    const mag_i: i32 = @intFromFloat(clamped);
     return @intCast(if (negative) -mag_i else mag_i);
 }
 
@@ -111,4 +122,15 @@ test "comptime quantizer LUTs satisfy round-trip and overflow-protection invaria
         const recon = dequantizeLine(q, sf);
         try std.testing.expectApproxEqRel(x, recon, 0.01);
     }
+
+    // Non-finite and extreme inputs must never panic or produce out-of-range outputs.
+    try std.testing.expectEqual(@as(f32, 0.0), pow34(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0.0), pow34(std.math.inf(f32)));
+    try std.testing.expect(std.math.isFinite(pow34(1e30)));
+    try std.testing.expectEqual(@as(u8, 0), minScalefactorForPeakPow34(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(u8, 255), minScalefactorForPeakPow34(std.math.inf(f32)));
+    try std.testing.expectEqual(@as(i16, 0), quantizeLine(std.math.nan(f32), false, 100));
+    try std.testing.expectEqual(@as(i16, 0), quantizeLine(std.math.inf(f32), false, 100));
+    try std.testing.expectEqual(@as(i16, 8191), quantizeLine(1e30, false, 0));
+    try std.testing.expectEqual(@as(i16, -8191), quantizeLine(1e30, true, 0));
 }

@@ -93,6 +93,12 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(core_tests).step);
 
+    const c_api_tests = b.addTest(.{
+        .name = "pomaac-c-api-tests",
+        .root_module = c_api_static_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(c_api_tests).step);
+
     // Standalone C99 ABI smoke test compiling & linking include/pomaac.h
     const c_abi_smoke_mod = b.createModule(.{
         .target = target,

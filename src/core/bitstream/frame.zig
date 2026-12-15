@@ -2,6 +2,7 @@
 //! Uses fixed-capacity structures so frame assembly performs zero heap allocations.
 
 const std = @import("std");
+const config = @import("../config.zig");
 const mdct = @import("../mdct/mdct.zig");
 const huffman = @import("../tables/huffman.zig");
 const sfb_tables = @import("../tables/sfb.zig");
@@ -538,6 +539,75 @@ pub fn writeCpe(
     }
 }
 
+/// Maximum zero-fill payload bytes representable in a single ISO/IEC 14496-3 `ID_FIL` element
+/// (`count = 15`, `esc_count = 255` => `15 + 255 - 1 = 269` bytes).
+pub const max_fil_payload_bytes: usize = 269;
+
+/// Writes one ISO/IEC 14496-3 `ID_FIL` element carrying `payload_bytes` zero fill bytes
+/// (`0 <= payload_bytes <= 269`).
+pub fn writeFillElement(bw: *bit_writer.BitWriter, payload_bytes: usize) bit_writer.Error!void {
+    std.debug.assert(payload_bytes <= max_fil_payload_bytes);
+    try bw.writeBits(@backingInt(ElementId.fil), 3);
+    if (payload_bytes < 15) {
+        try bw.writeBits(@intCast(payload_bytes), 4);
+    } else {
+        try bw.writeBits(15, 4);
+        try bw.writeBits(@intCast(payload_bytes - 14), 8);
+    }
+    for (0..payload_bytes) |_| {
+        try bw.writeBits(0, 8);
+    }
+}
+
+/// Emits one or more ISO/IEC 14496-3 `ID_FIL` zero-fill elements before `ID_END`
+/// so the final byte-aligned `raw_data_block` (including the trailing 3-bit `ID_END`)
+/// reaches `target_aligned_bits` without ever exceeding `max_aligned_bits`.
+pub fn writeFillToTargetBits(
+    bw: *bit_writer.BitWriter,
+    target_aligned_bits: usize,
+    max_aligned_bits: usize,
+) bit_writer.Error!void {
+    const cap_bits = (max_aligned_bits / 8) * 8;
+    const goal_bits = @min(((target_aligned_bits + 7) / 8) * 8, cap_bits);
+
+    while (true) {
+        const cur_raw = bw.totalBitsWritten() + 3; // includes trailing ID_END
+        const cur_aligned = ((cur_raw + 7) / 8) * 8;
+        if (cur_aligned >= goal_bits) break;
+
+        const min_next_aligned = ((cur_raw + 7 + 7) / 8) * 8;
+        if (min_next_aligned > cap_bits) break;
+
+        const base_esc = ((cur_raw + 15 + 7) / 8) * 8;
+        var payload_bytes: usize = 0;
+
+        if (base_esc + 15 * 8 <= goal_bits) {
+            // Escaped ID_FIL form (15-bit header + 15..269 payload bytes) fits within goal_bits.
+            const needed_p = (goal_bits - base_esc) / 8;
+            payload_bytes = std.math.clamp(needed_p, 15, max_fil_payload_bytes);
+            while (payload_bytes > 15 and ((cur_raw + 15 + payload_bytes * 8 + 7) / 8) * 8 > cap_bits) {
+                payload_bytes -= 1;
+            }
+        } else {
+            // Short ID_FIL form (7-bit header + 0..14 payload bytes).
+            const base_short = ((cur_raw + 7 + 7) / 8) * 8;
+            if (base_short >= goal_bits) {
+                payload_bytes = 0;
+            } else {
+                const extra_bytes = (goal_bits - base_short) / 8;
+                payload_bytes = @min(extra_bytes, 14);
+            }
+            while (payload_bytes > 0 and ((cur_raw + 7 + payload_bytes * 8 + 7) / 8) * 8 > cap_bits) {
+                payload_bytes -= 1;
+            }
+        }
+
+        const before_bits = bw.totalBitsWritten();
+        try writeFillElement(bw, payload_bytes);
+        if (bw.totalBitsWritten() == before_bits) break;
+    }
+}
+
 pub fn writeEnd(bw: *bit_writer.BitWriter) bit_writer.Error!void {
     try bw.writeBits(@backingInt(ElementId.end), 3);
 }
@@ -558,60 +628,51 @@ pub const LayoutMap = struct {
     }
 };
 
-/// Returns the canonical ISO/IEC 14496-3 channel element mapping for `channels` (1..8).
-/// Input PCM channel order follows standard WAVE/FLAC/SMPTE order:
-/// - 1: C
-/// - 2: L, R
-/// - 3: L, R, C -> AAC order: SCE(C), CPE(L,R)
-/// - 4: L, R, C, Cs -> AAC order: SCE(C), CPE(L,R), SCE(Cs)
-/// - 5: L, R, C, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs)
-/// - 6 (5.1): L, R, C, LFE, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs), LFE(LFE)
-/// - 7 (6.1): L, R, C, LFE, Cs, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs), SCE(Cs), LFE(LFE)
-/// - 8 (7.1): L, R, C, LFE, Lr, Rr, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs), CPE(Lr,Rr), LFE(LFE)
-pub fn layoutForChannels(channels: u8) LayoutMap {
+/// Returns the canonical ISO/IEC 14496-3 channel element mapping for a validated MPEG
+/// `ChannelLayout`. Input PCM channel order follows standard WAVE/FLAC/SMPTE order:
+/// - mono: C
+/// - stereo: L, R
+/// - ch_3_0: L, R, C -> AAC order: SCE(C), CPE(L,R)
+/// - ch_4_0: L, R, C, Cs -> AAC order: SCE(C), CPE(L,R), SCE(Cs)
+/// - ch_5_0: L, R, C, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs)
+/// - ch_5_1: L, R, C, LFE, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs), LFE(LFE)
+/// - ch_7_1_b: L, R, C, LFE, Lr, Rr, Ls, Rs -> AAC order: SCE(C), CPE(L,R), CPE(Ls,Rs), CPE(Lr,Rr), LFE(LFE)
+pub fn layoutForChannelLayout(layout: config.ChannelLayout) LayoutMap {
     var map: LayoutMap = .{};
-    switch (channels) {
-        1 => {
+    switch (layout) {
+        .mono => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 0 } };
             map.count = 1;
         },
-        2 => {
+        .stereo => {
             map.elements[0] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.count = 1;
         },
-        3 => {
+        .ch_3_0 => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
             map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.count = 2;
         },
-        4 => {
+        .ch_4_0 => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
             map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.elements[2] = .{ .sce = .{ .tag = 1, .ch = 3 } };
             map.count = 3;
         },
-        5 => {
+        .ch_5_0 => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
             map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.elements[2] = .{ .cpe = .{ .tag = 1, .left = 3, .right = 4 } };
             map.count = 3;
         },
-        6 => {
+        .ch_5_1 => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
             map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.elements[2] = .{ .cpe = .{ .tag = 1, .left = 4, .right = 5 } };
             map.elements[3] = .{ .lfe = .{ .tag = 0, .ch = 3 } };
             map.count = 4;
         },
-        7 => {
-            map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
-            map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
-            map.elements[2] = .{ .cpe = .{ .tag = 1, .left = 5, .right = 6 } };
-            map.elements[3] = .{ .sce = .{ .tag = 1, .ch = 4 } };
-            map.elements[4] = .{ .lfe = .{ .tag = 0, .ch = 3 } };
-            map.count = 5;
-        },
-        8 => {
+        .ch_7_1_b => {
             map.elements[0] = .{ .sce = .{ .tag = 0, .ch = 2 } };
             map.elements[1] = .{ .cpe = .{ .tag = 0, .left = 0, .right = 1 } };
             map.elements[2] = .{ .cpe = .{ .tag = 1, .left = 6, .right = 7 } };
@@ -619,9 +680,15 @@ pub fn layoutForChannels(channels: u8) LayoutMap {
             map.elements[4] = .{ .lfe = .{ .tag = 0, .ch = 3 } };
             map.count = 5;
         },
-        else => unreachable,
+        .auto, .quad, .ch_6_0, .ch_6_1, .ch_7_0, .ch_7_1_rear, .octagonal => unreachable,
     }
     return map;
+}
+
+/// Returns the canonical ISO/IEC 14496-3 channel element mapping for MPEG channel counts (1..6, 8).
+pub fn layoutForChannels(channels: u8) LayoutMap {
+    const layout = config.ChannelLayout.defaultForChannels(channels) orelse unreachable;
+    return layoutForChannelLayout(layout);
 }
 
 test "window group length encoding and decoding round-trip" {
@@ -775,5 +842,55 @@ test "countChannelStreamBits matches exact BitWriter emitted bits for long, shor
             countChannelStreamBits(&right, long_tbl.offsets, false) +
             3;
         try std.testing.expectEqual(expected_bits, bw.totalBitsWritten());
+    }
+}
+
+test "ID_FIL short, escaped, and multi-element padding match ISO/IEC 14496-3 syntax and respect cap" {
+    var out_buf: [1024]u8 = undefined;
+
+    // 1. Short ID_FIL (count = 3): ID_FIL(110) + count(0011) + 3*8 zero bits + ID_END(111)
+    {
+        var bw = bit_writer.BitWriter.init(&out_buf);
+        try writeFillElement(&bw, 3);
+        try writeEnd(&bw);
+        try std.testing.expectEqual(@as(usize, 3 + 4 + 24 + 3), bw.totalBitsWritten());
+        const bytes = try bw.finish();
+        try std.testing.expectEqual(@as(usize, 5), bytes.len);
+        // First 7 bits: 110_0011, bit 7 = 0 -> 0b1100_0110 = 0xC6
+        try std.testing.expectEqual(@as(u8, 0xC6), bytes[0]);
+        try std.testing.expectEqual(@as(u8, 0x00), bytes[1]);
+        try std.testing.expectEqual(@as(u8, 0x00), bytes[2]);
+        // Last 3 bits before finish: bit 31 = 1, bit 32 = 1, bit 33 = 1 -> bytes[3] bit0=1 (0x01), bytes[4]=0xC0
+        try std.testing.expectEqual(@as(u8, 0x01), bytes[3]);
+        try std.testing.expectEqual(@as(u8, 0xC0), bytes[4]);
+    }
+
+    // 2. Escaped ID_FIL (payload = 20 => count = 15, esc_count = 6)
+    {
+        var bw = bit_writer.BitWriter.init(&out_buf);
+        try writeFillElement(&bw, 20);
+        try writeEnd(&bw);
+        try std.testing.expectEqual(@as(usize, 3 + 4 + 8 + 20 * 8 + 3), bw.totalBitsWritten());
+        const bytes = try bw.finish();
+        // Header bits: 110_1111_0000_0110 (15 bits) + first zero bit -> 0b1101_1110 = 0xDE, 0b0000_1100 = 0x0C
+        try std.testing.expectEqual(@as(u8, 0xDE), bytes[0]);
+        try std.testing.expectEqual(@as(u8, 0x0C), bytes[1]);
+    }
+
+    // 3. writeFillToTargetBits handles small, large (multi-element), and cap-clamped targets.
+    const targets = [_]struct { pre_bits: u6, target: usize, cap: usize, expected_bytes: usize }{
+        .{ .pre_bits = 12, .target = 64, .cap = 1024, .expected_bytes = 8 },
+        .{ .pre_bits = 5, .target = 512, .cap = 1024, .expected_bytes = 64 },
+        .{ .pre_bits = 13, .target = 4800, .cap = 6000, .expected_bytes = 600 },
+        .{ .pre_bits = 12, .target = 4000, .cap = 1024, .expected_bytes = 128 },
+    };
+    for (targets) |tc| {
+        var bw = bit_writer.BitWriter.init(&out_buf);
+        try bw.writeBits(0, tc.pre_bits);
+        try writeFillToTargetBits(&bw, tc.target, tc.cap);
+        try writeEnd(&bw);
+        const bytes = try bw.finish();
+        try std.testing.expectEqual(tc.expected_bytes, bytes.len);
+        try std.testing.expect(bytes.len * 8 <= tc.cap);
     }
 }
