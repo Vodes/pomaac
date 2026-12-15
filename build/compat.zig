@@ -11,6 +11,7 @@ pub fn build(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
+    strip: ?bool,
     libpomaac_mod: *std.Build.Module,
     resample_mod: *std.Build.Module,
 ) CompatArtifacts {
@@ -20,6 +21,7 @@ pub fn build(
         .root_source_file = b.path("src/compat/cf/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
 
@@ -34,6 +36,7 @@ pub fn build(
         .root_source_file = b.path("src/compat/at/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "libpomaac", .module = libpomaac_mod },

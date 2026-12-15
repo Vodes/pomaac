@@ -6,6 +6,11 @@ const compat_build = @import("build/compat.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(
+        bool,
+        "strip",
+        "Strip debug symbols from compiled libraries and executables",
+    );
     const build_compat = b.option(
         bool,
         "compat",
@@ -21,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
     });
     libpomaac_mod.linkLibrary(pffft_lib);
@@ -29,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/c_api.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "libpomaac", .module = libpomaac_mod },
@@ -46,6 +53,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/core/c_api.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "libpomaac", .module = libpomaac_mod },
@@ -171,6 +179,7 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path("src/cli/main.zig"),
                     .target = target,
                     .optimize = optimize,
+                    .strip = strip,
                     .link_libc = true,
                     .imports = &.{
                         .{ .name = "clap", .module = clap.module("clap") },
@@ -182,9 +191,14 @@ pub fn build(b: *std.Build) void {
                     },
                 });
 
+                const cli_linkage: std.builtin.LinkMode = if ((target.result.os.tag == .linux and target.result.abi.isGnu()) or
+                    target.result.os.tag.isDarwin())
+                    .dynamic
+                else
+                    .static;
                 const cli_exe = b.addExecutable(.{
                     .name = "pomaac",
-                    .linkage = .static,
+                    .linkage = cli_linkage,
                     .root_module = cli_mod,
                 });
                 const install_cli = b.addInstallArtifact(cli_exe, .{});
@@ -217,7 +231,7 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     const compat_step = b.step("compat", "Build slim CoreFoundation & CoreAudioToolbox shared libraries");
     if (maybe_resample_mod) |resample_mod| {
-        const compat = compat_build.build(b, target, optimize, libpomaac_mod, resample_mod);
+        const compat = compat_build.build(b, target, optimize, strip, libpomaac_mod, resample_mod);
         const install_cf = b.addInstallArtifact(compat.cf_dll, .{});
         const install_at = b.addInstallArtifact(compat.at_dll, .{});
         compat_step.dependOn(&install_cf.step);
@@ -241,6 +255,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("bench/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{
             .{ .name = "libpomaac", .module = libpomaac_mod },
