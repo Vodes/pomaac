@@ -77,8 +77,12 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
 
 /// Quantizes a single coefficient given its precomputed `|X|^(3/4)`, original sign, and `sf`.
 pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
-    const scaled = abs_pow34 * inv_gain_pow34_table[sf] + quant_magic;
-    const mag_i: i32 = @intFromFloat(@min(scaled, @as(f32, @floatFromInt(max_quant_val))));
+    const scaled = abs_pow34 * inv_gain_pow34_table[sf];
+    // Perceptual deadzone on the 0 <-> 1 boundary (0.635 vs 0.595) prevents positive
+    // high-frequency energy bias and saves sparse ±1 noise bits while keeping standard
+    // 0.4054 rounding for |q| >= 2.
+    if (scaled < 0.635) return 0;
+    const mag_i: i32 = @intFromFloat(@min(scaled + quant_magic, @as(f32, @floatFromInt(max_quant_val))));
     return @intCast(if (negative) -mag_i else mag_i);
 }
 

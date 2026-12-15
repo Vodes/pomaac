@@ -25,8 +25,9 @@ pub const max_sfb_short: usize = frame.max_sfb_short; // 14
 const zero_spl_long_db: f64 = 54.515;
 /// Short-block Parseval energy is `(128 / 1024)^2 = 1 / 64` (`-18.0618 dB`) of long-block energy.
 const short_energy_shift_db: f64 = -18.0618;
-/// Conservative ATH headroom below nominal SPL floor so quiet tails and low-level details stay clean.
-const ath_headroom_db: f64 = 12.0;
+/// Conservative ATH headroom below nominal SPL floor so quiet classical harmonics
+/// and low-level reverb tails stay cleanly above threshold.
+const ath_headroom_db: f64 = 26.0;
 
 /// Zwicker & Terhardt frequency (Hz) to Bark critical-band rate conversion.
 pub fn hzToBark(freq_hz: f64) f64 {
@@ -84,6 +85,19 @@ fn barkSpreadWeight(dst_bark: f64, src_bark: f64) f64 {
     }
 }
 
+fn piecewiseLinear(x: f64, xs: []const f64, ys: []const f64) f64 {
+    std.debug.assert(xs.len == ys.len and xs.len >= 2);
+    if (x <= xs[0]) return ys[0];
+    if (x >= xs[xs.len - 1]) return ys[ys.len - 1];
+    for (0..xs.len - 1) |i| {
+        if (x <= xs[i + 1]) {
+            const t = (x - xs[i]) / (xs[i + 1] - xs[i]);
+            return ys[i] + t * (ys[i + 1] - ys[i]);
+        }
+    }
+    return ys[ys.len - 1];
+}
+
 pub const PsyModel = struct {
     sample_rate: u32,
     channels: u8,
@@ -93,6 +107,7 @@ pub const PsyModel = struct {
     /// Per-band center Bark, TMN/NMT offsets (dB), and ATH floor (MDCT power units).
     long_tmn_db: [max_sfb_long]f32 = @splat(24.0),
     long_nmt_db: [max_sfb_long]f32 = @splat(11.0),
+    short_offset_lin: [max_sfb_short]f32 = @splat(0.03),
     ath_long: [max_sfb_long]f32 = @splat(1e5),
     ath_short: [max_sfb_short]f32 = @splat(1e3),
 
@@ -153,27 +168,18 @@ pub const PsyModel = struct {
             model.ath_long[b] = @floatCast(std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz);
 
             // Frequency-dependent tone-masking-noise (TMN) and noise-masking-tone (NMT) offsets:
-            // Ear selectivity is sharpest at low/mid frequencies (protect bass/vocals from coarse noise)
-            // and broadens smoothly above 6 kHz where broadband masking is stronger.
-            const tmn: f64 = if (f_mid <= 1000.0)
-                27.0
-            else if (f_mid <= 4000.0)
-                27.0 - 3.0 * ((f_mid - 1000.0) / 3000.0)
-            else if (f_mid >= 14000.0)
-                16.0
-            else
-                24.0 - 8.0 * ((f_mid - 4000.0) / 10000.0);
-            model.long_tmn_db[b] = @floatCast(tmn);
-
-            const nmt: f64 = if (f_mid <= 400.0)
-                19.0
-            else if (f_mid <= 2500.0)
-                19.0 - 7.5 * ((f_mid - 400.0) / 2100.0)
-            else if (f_mid <= 10000.0)
-                11.5 - 3.5 * ((f_mid - 2500.0) / 7500.0)
-            else
-                8.0;
-            model.long_nmt_db[b] = @floatCast(nmt);
+            // High precision on narrow low/mid auditory filters (0..1 kHz), smoothly relaxing
+            // above 3 kHz where critical bands widen and broadband masking dominates.
+            model.long_tmn_db[b] = @floatCast(piecewiseLinear(
+                f_mid,
+                &.{ 0.0, 250.0, 1000.0, 3000.0, 6000.0, 12000.0, 16000.0, 20000.0 },
+                &.{ 32.5, 32.0, 26.0, 19.0, 14.5, 11.8, 9.5, 5.5 },
+            ));
+            model.long_nmt_db[b] = @floatCast(piecewiseLinear(
+                f_mid,
+                &.{ 0.0, 250.0, 1000.0, 3000.0, 6000.0, 12000.0, 16000.0, 20000.0 },
+                &.{ 25.5, 25.0, 18.5, 11.5, 8.0, 6.2, 4.8, 2.5 },
+            ));
         }
 
         for (0..long_tbl.num_sfb) |dst| {
@@ -202,6 +208,7 @@ pub const PsyModel = struct {
 
             const f_lo = (@as(f64, @floatFromInt(start)) + 0.5) * short_bin_hz;
             const f_hi = (@as(f64, @floatFromInt(end)) - 0.5) * short_bin_hz;
+            const f_mid = 0.5 * (f_lo + f_hi);
             const z_lo = hzToBark(f_lo);
             const z_hi = hzToBark(f_hi);
             const dz = @max(z_hi - z_lo, 0.35);
@@ -214,6 +221,14 @@ pub const PsyModel = struct {
             }
             const ath_power_db = zero_spl_long_db + short_energy_shift_db + min_ath_db - ath_headroom_db;
             model.ath_short[b] = @floatCast(std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz);
+
+            // Frequency-weighted short-block masking offset (+ 3.01 dB complex-to-MDCT conversion).
+            const short_db = piecewiseLinear(
+                f_mid,
+                &.{ 0.0, 500.0, 2000.0, 6000.0, 12000.0, 20000.0 },
+                &.{ 22.0, 20.0, 15.0, 11.5, 9.0, 6.0 },
+            ) + 3.0103;
+            model.short_offset_lin[b] = @floatCast(std.math.pow(f64, 10.0, -short_db * 0.1));
         }
 
         for (0..short_tbl.num_sfb) |dst| {
@@ -358,8 +373,6 @@ pub const PsyModel = struct {
         max_sfb: usize,
     ) void {
         const n_sfb = @min(max_sfb, self.num_short_sfb);
-        const short_offset_db: f32 = 16.5; // ~13.5 dB short masking offset + 3.0 dB complex-to-MDCT
-        const short_offset_lin: f32 = std.math.pow(f32, 10.0, -short_offset_db * 0.1);
 
         var complex_e: [frame.max_short_windows][max_sfb_short]f32 = @splat(@splat(0.0));
 
@@ -390,7 +403,7 @@ pub const PsyModel = struct {
                 for (0..n_sfb) |src| {
                     spread_e += row[src] * complex_e[w][src];
                 }
-                var thr = spread_e * short_offset_lin;
+                var thr = spread_e * self.short_offset_lin[dst];
                 if (w > 0) {
                     // Post-masking (forward in time only, never pre-masking): decay ~ -9 dB / 2.7 ms.
                     thr = @max(thr, 0.12 * self.short_win_thr[ch][w - 1][dst]);

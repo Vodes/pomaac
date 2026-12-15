@@ -58,9 +58,10 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
         if (eff_per_ch <= 32000) break :blk 14250.0;
         if (eff_per_ch <= 40000) break :blk 15200.0;
         if (eff_per_ch <= 48000) break :blk 15800.0;
-        if (eff_per_ch <= 56000) break :blk 16600.0;
-        if (eff_per_ch <= 96000) break :blk 20250.0;
-        if (eff_per_ch <= 112000) break :blk 21000.0;
+        if (eff_per_ch <= 56000) break :blk 16400.0;
+        if (eff_per_ch <= 68000) break :blk 17000.0;
+        if (eff_per_ch <= 84000) break :blk 18500.0;
+        if (eff_per_ch <= 112000) break :blk 19400.0;
         break :blk nyquist;
     };
     const cutoff_hz = @min(raw_cutoff_hz, nyquist);
@@ -129,9 +130,9 @@ pub const RateController = struct {
         // ISO bit reservoir is up to `6144 * ch - avg_bits`, scaled by mode tightness.
         const iso_res = @max(0.0, @as(f32, @floatFromInt(hard_max)) - avg_bits);
         const max_res: f32 = switch (cfg.bitrate_mode) {
-            .cbr => @min(iso_res, avg_bits * 1.5),
+            .cbr => @min(iso_res, avg_bits * 3.0),
             .abr => @min(iso_res, avg_bits * 4.0),
-            .cvbr => @min(iso_res, avg_bits * 3.0),
+            .cvbr => @min(iso_res, avg_bits * 3.5),
             .tvbr => iso_res,
         };
 
@@ -169,12 +170,12 @@ pub const RateController = struct {
         switch (self.mode) {
             .tvbr => {
                 // Map TVBR quality `0..127` to a perceptual masking offset in dB:
-                // q=0   -> +8.5 dB (coarser, ~32-48 kbps stereo)
-                // q=64  -> +0.5 dB (~128 kbps stereo)
-                // q=91  -> -3.0 dB (~192 kbps stereo, transparent default)
-                // q=127 -> -8.0 dB (~256-320 kbps stereo, archival transparency)
+                // q=0   -> +11.0 dB (coarser, ~32-48 kbps stereo)
+                // q=64  -> +0.4 dB  (~130-140 kbps stereo)
+                // q=91  -> -4.05 dB (~190 kbps stereo, transparent default)
+                // q=127 -> -10.0 dB (~260-320 kbps stereo, archival transparency)
                 const q_norm: f32 = @as(f32, @floatFromInt(self.tvbr_quality)) / 127.0;
-                const offset_db: f32 = 8.5 - 16.5 * q_norm;
+                const offset_db: f32 = 11.0 - 21.0 * q_norm;
                 const scale = std.math.pow(f32, 10.0, offset_db * 0.1);
                 return .{
                     .threshold_scale = scale,
@@ -204,26 +205,26 @@ pub const RateController = struct {
                 }
 
                 const demand_factor: f32 = switch (self.mode) {
-                    .cbr => 0.88 + 0.24 * std.math.clamp(pe_ratio * transient_boost, 0.7, 1.4),
-                    .abr => 0.70 + 0.45 * std.math.clamp(pe_ratio * transient_boost, 0.6, 1.8),
-                    .cvbr => 0.75 + 0.40 * std.math.clamp(pe_ratio * transient_boost, 0.65, 1.65),
+                    .cbr => 0.65 + 0.50 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.9),
+                    .abr => 0.62 + 0.52 * std.math.clamp(pe_ratio * transient_boost, 0.55, 2.0),
+                    .cvbr => 0.65 + 0.48 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.85),
                     .tvbr => 1.0,
                 };
 
                 var target = self.avg_frame_bits * demand_factor + drift_adj;
                 // Blend reservoir pressure: avoid draining reservoir below 15% or overflowing above 85%.
-                const res_bias = (fill - 0.5) * self.avg_frame_bits * 0.35;
+                const res_bias = (fill - 0.5) * self.avg_frame_bits * 0.45;
                 target += res_bias;
 
                 // Clamp within mode-specific bounds and available reservoir + frame average.
-                const min_target = self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 0.70) else @as(f32, 0.50));
+                const min_target = self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 0.50) else @as(f32, 0.45));
                 const max_avail = @min(
                     @as(f32, @floatFromInt(self.max_frame_bits)),
                     self.avg_frame_bits + self.reservoir_bits * 0.85,
                 );
                 const max_target = @min(
                     max_avail,
-                    self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 1.25) else @as(f32, 1.75)),
+                    self.avg_frame_bits * (if (self.mode == .cbr) @as(f32, 1.80) else @as(f32, 1.90)),
                 );
                 target = std.math.clamp(target, min_target, @max(min_target, max_target));
 
@@ -272,8 +273,8 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .bitrate_bps = 128_000,
     }).validate();
     const pol_128 = bandwidthPolicyForConfig(cfg_128);
-    try std.testing.expectEqual(@as(u8, 46), pol_128.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 13), pol_128.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 42), pol_128.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 12), pol_128.short_max_sfb);
     try std.testing.expect(!pol_128.prefer_kbd);
 
     const cfg_64 = try (config.Config{

@@ -190,8 +190,193 @@ pub fn prepareChannel(
                 ch.scalefactors[i] = 104;
             }
         }
+        return false;
     }
-    return any_active;
+
+    // Joint Viterbi scalefactor RD trellis across active bands:
+    // balances spectral Huffman bits, differential scalefactor bits, and perceptual
+    // distortion so codebook jumps and sawtooth scalefactor deltas are smoothed away.
+    smoothBaseScalefactors(input, scratch, is_short, &group_lens, num_groups, threshold_scale);
+    return true;
+}
+
+/// Evaluates quantized distortion and best single-band spectral Huffman bit cost for a
+/// `(group, band)` at scalefactor `sf`, using zero heap allocations.
+fn evalBandRateDistortion(
+    spectrum: *const [1024]f32,
+    scratch: *const ChannelQuantScratch,
+    is_short: bool,
+    win_base: usize,
+    g_len: usize,
+    start: usize,
+    end: usize,
+    sf: u8,
+) struct { dist: f32, spec_bits: u32 } {
+    var q_buf: [256]i16 = undefined;
+    var count: usize = 0;
+    var dist: f32 = 0.0;
+    var max_abs: u32 = 0;
+
+    if (is_short) {
+        for (0..g_len) |w| {
+            const base = (win_base + w) * 128;
+            for (start..end) |k| {
+                const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf);
+                q_buf[count] = q;
+                count += 1;
+                const aq: u32 = @abs(q);
+                if (aq > max_abs) max_abs = aq;
+                const d = spectrum[base + k] - quant_tables.dequantizeLine(q, sf);
+                dist += d * d;
+            }
+        }
+    } else {
+        for (start..end) |k| {
+            const q = quant_tables.quantizeLine(scratch.abs_pow34[k], scratch.is_neg[k], sf);
+            q_buf[count] = q;
+            count += 1;
+            const aq: u32 = @abs(q);
+            if (aq > max_abs) max_abs = aq;
+            const d = spectrum[k] - quant_tables.dequantizeLine(q, sf);
+            dist += d * d;
+        }
+    }
+
+    if (max_abs == 0) {
+        return .{ .dist = dist, .spec_bits = 0 };
+    }
+
+    const min_cb = huffman.minCodebookForMaxAbs(max_abs);
+    const max_try: u4 = @min(@as(u4, 11), min_cb + 2);
+    var best_bits: u32 = 0x1FFF_FFFF;
+    var cb: u4 = min_cb;
+    while (cb <= max_try) : (cb += 1) {
+        if (huffman.spectralBandBits(cb, q_buf[0..count])) |b| {
+            if (b < best_bits) best_bits = b;
+        }
+        if (cb == 11) break;
+    }
+    return .{ .dist = dist, .spec_bits = best_bits };
+}
+
+/// 5-state Viterbi trellis over per-band scalefactor candidates `base_sf + {-2, -1, 0, +1, +2}`.
+/// Jointly minimizes `spectral_bits + scalefactor_delta_bits + perceptual_distortion_cost`.
+fn smoothBaseScalefactors(
+    input: ChannelQuantInput,
+    scratch: *ChannelQuantScratch,
+    is_short: bool,
+    group_lens: *const [frame.max_short_windows]u8,
+    num_groups: usize,
+    threshold_scale: f32,
+) void {
+    const max_sfb: usize = input.max_sfb;
+    const offsets = [_]i32{ -2, -1, 0, 1, 2 };
+    const num_states = offsets.len;
+
+    var active_idx: [max_grouped_sfb]usize = undefined;
+    var active_win_base: [max_grouped_sfb]usize = undefined;
+    var active_g_len: [max_grouped_sfb]usize = undefined;
+    var n_active: usize = 0;
+
+    var win_base: usize = 0;
+    for (0..num_groups) |g| {
+        const g_len: usize = if (is_short) group_lens[g] else 1;
+        for (0..max_sfb) |b| {
+            const idx = g * max_sfb + b;
+            if (!scratch.band_active[idx]) continue;
+            active_idx[n_active] = idx;
+            active_win_base[n_active] = win_base;
+            active_g_len[n_active] = g_len;
+            n_active += 1;
+        }
+        win_base += g_len;
+    }
+    if (n_active < 2) return;
+
+    var cand_sf: [max_grouped_sfb][num_states]u8 = undefined;
+    var dp_prev: [num_states]f32 = @splat(0.0);
+    var dp_curr: [num_states]f32 = @splat(0.0);
+    var backptr: [max_grouped_sfb][num_states]u8 = undefined;
+
+    for (0..n_active) |a| {
+        const idx = active_idx[a];
+        const b = idx % max_sfb;
+        const start: usize = input.swb_offsets[b];
+        const end: usize = input.swb_offsets[b + 1];
+        const min_sf: i32 = scratch.band_min_sf[idx];
+        const base_sf: i32 = scratch.base_sf[idx];
+        const thr = @max(input.thresholds[idx] * threshold_scale, 1e-12);
+        const n_lines: f32 = @floatFromInt(scratch.band_lines[idx]);
+        // Exact Gaussian RD slope: 0.5 * N / ln(2) bits per nat of distortion.
+        const rd_slope: f32 = 0.7213475 * n_lines;
+
+        var node_cost: [num_states]f32 = undefined;
+        for (0..num_states) |k| {
+            const sf_u8: u8 = @intCast(std.math.clamp(base_sf + offsets[k], min_sf, 255));
+            cand_sf[a][k] = sf_u8;
+
+            const rd = evalBandRateDistortion(
+                input.spectrum,
+                scratch,
+                is_short,
+                active_win_base[a],
+                active_g_len[a],
+                start,
+                end,
+                sf_u8,
+            );
+            const ratio = @max(rd.dist, 1e-12) / thr;
+            const dist_pen: f32 = if (ratio > 1.0)
+                1.60 * rd_slope * @log(ratio)
+            else
+                0.35 * rd_slope * @log(ratio);
+            node_cost[k] = @as(f32, @floatFromInt(rd.spec_bits)) + dist_pen;
+        }
+
+        if (a == 0) {
+            dp_prev = node_cost;
+            for (0..num_states) |k| backptr[0][k] = @intCast(k);
+        } else {
+            for (0..num_states) |k| {
+                const cur_sf: i32 = cand_sf[a][k];
+                var best_cost: f32 = 1e30;
+                var best_p: u8 = 2;
+                for (0..num_states) |p| {
+                    const prev_sf: i32 = cand_sf[a - 1][p];
+                    const diff = cur_sf - prev_sf;
+                    const sf_bits: f32 = if (diff >= -60 and diff <= 60)
+                        @floatFromInt(huffman.scalefactorDeltaBits(diff))
+                    else
+                        1000.0;
+                    const total = dp_prev[p] + sf_bits + node_cost[k];
+                    if (total < best_cost) {
+                        best_cost = total;
+                        best_p = @intCast(p);
+                    }
+                }
+                dp_curr[k] = best_cost;
+                backptr[a][k] = best_p;
+            }
+            dp_prev = dp_curr;
+        }
+    }
+
+    var best_last: usize = 2;
+    var best_total: f32 = dp_prev[best_last];
+    for (0..num_states) |k| {
+        if (dp_prev[k] < best_total) {
+            best_total = dp_prev[k];
+            best_last = k;
+        }
+    }
+
+    var state: usize = best_last;
+    var a: usize = n_active;
+    while (a > 0) {
+        a -= 1;
+        scratch.base_sf[active_idx[a]] = cand_sf[a][state];
+        state = backptr[a][state];
+    }
 }
 
 /// Computes exact squared quantization distortion for a single (group, band) at scalefactor `sf`.
@@ -321,21 +506,50 @@ pub fn quantizeChannelAtOffset(
             const end: usize = input.swb_offsets[b + 1];
 
             var any_nonzero = false;
+            var max_abs_q: i32 = 0;
+            var band_dist: f32 = 0.0;
             if (is_short) {
                 for (0..g_len) |w| {
                     const base = (win_base + w) * 128;
                     for (start..end) |k| {
                         const q = quant_tables.quantizeLine(scratch.abs_pow34[base + k], scratch.is_neg[base + k], sf_u8);
                         ch.quantized[base + k] = q;
-                        if (q != 0) any_nonzero = true;
+                        if (q != 0) {
+                            any_nonzero = true;
+                            const aq: i32 = @abs(q);
+                            if (aq > max_abs_q) max_abs_q = aq;
+                        }
+                        const d = input.spectrum[base + k] - quant_tables.dequantizeLine(q, sf_u8);
+                        band_dist += d * d;
                     }
                 }
             } else {
                 for (start..end) |k| {
                     const q = quant_tables.quantizeLine(scratch.abs_pow34[k], scratch.is_neg[k], sf_u8);
                     ch.quantized[k] = q;
-                    if (q != 0) any_nonzero = true;
+                    if (q != 0) {
+                        any_nonzero = true;
+                        const aq: i32 = @abs(q);
+                        if (aq > max_abs_q) max_abs_q = aq;
+                    }
+                    const d = input.spectrum[k] - quant_tables.dequantizeLine(q, sf_u8);
+                    band_dist += d * d;
                 }
+            }
+
+            // Marginal-band zeroing: if a band only produces sparse ±1 lines whose
+            // quantized distortion is >= 95% of the band's total energy (< 0.22 dB SNR),
+            // zeroing saves spectral + scalefactor + section bits without creating HF holes.
+            if (any_nonzero and max_abs_q <= 1 and band_dist >= 0.95 * scratch.band_energy[idx]) {
+                if (is_short) {
+                    for (0..g_len) |w| {
+                        const base = (win_base + w) * 128;
+                        @memset(ch.quantized[base + start .. base + end], 0);
+                    }
+                } else {
+                    @memset(ch.quantized[start..end], 0);
+                }
+                any_nonzero = false;
             }
 
             if (any_nonzero) {

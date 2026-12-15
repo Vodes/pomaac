@@ -66,6 +66,7 @@ pub fn applyJointStereo(
     max_sfb: u8,
     sample_rate: u32,
     effective_per_ch_bps: u32,
+    threshold_scale: f32,
 ) frame.MidSideInfo {
     const is_short = left_ch.isShort();
     std.debug.assert(is_short == right_ch.isShort());
@@ -97,11 +98,11 @@ pub fn applyJointStereo(
 
     var any_is = false;
     var any_ms_preferred = false;
-    var all_ms_safe = true;
     var total_cost_lr: f32 = 0.0;
     var total_cost_ms_all: f32 = 0.0;
     var total_cost_mixed: f32 = 0.0;
     var prev_is: i32 = 0;
+    const thr_scale = @max(threshold_scale, 1e-6);
 
     // Pass 1: Evaluate per-(group, band) energies, select & apply IS on eligible HF bands,
     // and compute L/R vs M/S perceptual bit demand on remaining bands.
@@ -126,7 +127,9 @@ pub fn applyJointStereo(
             const stats = computeBandStats(left_spec, right_spec, is_short, win_base, g_len, start, end);
             const thr_l = @max(left_thr[idx], min_threshold);
             const thr_r = @max(right_thr[idx], min_threshold);
-            const is_audible = (stats.e_l > @as(f64, thr_l) * 0.92) or (stats.e_r > @as(f64, thr_r) * 0.92);
+            const thr_l_eff = @max(thr_l * thr_scale, min_threshold);
+            const thr_r_eff = @max(thr_r * thr_scale, min_threshold);
+            const is_audible = (stats.e_l > @as(f64, thr_l_eff) * 0.92) or (stats.e_r > @as(f64, thr_r_eff) * 0.92);
 
             // 1. Intensity Stereo on correlated high-frequency bands at low bitrates.
             const band_above_is_freq = (@as(u64, start) * @as(u64, sample_rate)) >= is_freq_limit;
@@ -180,42 +183,45 @@ pub fn applyJointStereo(
 
             // 2. Perceptual M/S bit-demand comparison with exact noise-budget split.
             //    Decoder reconstructs L = M + S, R = M - S, so var(e_L) = var(e_M) + var(e_S).
-            //    Below 2 kHz use strict BMLD budget `min(thr_L, thr_R)`; above 2 kHz allow
-            //    gentle averaging capped at `1.5 * min(thr_L, thr_R)`.
+            //    Below 2 kHz enforce strict BMLD protection on panned bands (`min(thr_L, thr_R)`),
+            //    while allowing gentle geometric averaging on well-balanced bands; above 2 kHz
+            //    allow averaging capped at `1.6 * min(thr_L, thr_R)`.
             //    When one component (M or S) is below half the budget, allocate the remaining
             //    headroom to the dominant component so mono/near-mono pays zero -3 dB penalty.
+            const max_e = @max(stats.e_l, stats.e_r);
+            const close_balance = (max_e <= min_energy) or (@abs(stats.e_l - stats.e_r) < max_e * 0.5);
             const min_thr = @min(thr_l, thr_r);
             const band_above_bmld = (@as(u64, start) * @as(u64, sample_rate)) >= bmld_freq_limit;
             const t_budget: f32 = @max(
                 if (band_above_bmld)
-                    @min(1.5 * min_thr, 0.5 * (thr_l + thr_r))
+                    @min(1.6 * min_thr, 0.5 * (thr_l + thr_r))
+                else if (close_balance)
+                    @min(1.25 * min_thr, @sqrt(thr_l * thr_r))
                 else
                     min_thr,
                 min_threshold,
             );
-            const half_budget: f64 = 0.5 * @as(f64, t_budget);
+            const t_budget_eff = @max(t_budget * thr_scale, min_threshold);
+            const half_budget: f64 = 0.5 * @as(f64, t_budget_eff);
             var thr_m: f32 = 0.5 * t_budget;
             var thr_s: f32 = 0.5 * t_budget;
             if (stats.e_s < half_budget) {
-                thr_m = @max(t_budget - @as(f32, @floatCast(stats.e_s)), 0.5 * t_budget);
+                thr_m = @max(t_budget - @as(f32, @floatCast(stats.e_s)) / thr_scale, 0.5 * t_budget);
                 thr_s = t_budget;
             } else if (stats.e_m < half_budget) {
-                thr_s = @max(t_budget - @as(f32, @floatCast(stats.e_m)), 0.5 * t_budget);
+                thr_s = @max(t_budget - @as(f32, @floatCast(stats.e_m)) / thr_scale, 0.5 * t_budget);
                 thr_m = t_budget;
             }
             thr_m_buf[idx] = thr_m;
             thr_s_buf[idx] = thr_s;
 
+            const thr_m_eff = @max(thr_m * thr_scale, min_threshold);
+            const thr_s_eff = @max(thr_s * thr_scale, min_threshold);
             const n_lines: f32 = @floatFromInt((end - start) * g_len);
-            const cost_lr = bandPeBits(stats.e_l, thr_l, n_lines) + bandPeBits(stats.e_r, thr_r, n_lines);
-            const cost_ms = bandPeBits(stats.e_m, thr_m, n_lines) + bandPeBits(stats.e_s, thr_s, n_lines);
+            const cost_lr = bandPeBits(stats.e_l, thr_l_eff, n_lines) + bandPeBits(stats.e_r, thr_r_eff, n_lines);
+            const cost_ms = bandPeBits(stats.e_m, thr_m_eff, n_lines) + bandPeBits(stats.e_s, thr_s_eff, n_lines);
 
-            const max_e = @max(stats.e_l, stats.e_r);
             const balanced = (max_e <= min_energy) or (@abs(stats.e_l - stats.e_r) < max_e * @as(f64, ms_energy_agreement));
-            if (is_audible and !balanced) {
-                all_ms_safe = false;
-            }
-
             const prefer_ms = balanced and (cost_ms + 1e-3 < cost_lr);
             if (prefer_ms) {
                 ms_flags[idx] = 1;
@@ -231,12 +237,15 @@ pub fn applyJointStereo(
 
     // Frame-level mode arbitration across mask_present = 0 (all L/R), 1 (per-band mask),
     // and 2 (all M/S, saving `total_bands` mask bits when no IS band is active).
+    // Hard-panned bands naturally carry a large `cost_ms` penalty (from `min_thr`), so
+    // `total_cost_ms_all` beats `mixed_with_overhead` only when forcing all-M/S genuinely
+    // saves more mask bits than any per-band penalty.
     const mask_overhead: f32 = @floatFromInt(total_bands);
     const mixed_with_overhead = total_cost_mixed + mask_overhead;
 
     if (!any_ms_preferred) {
         @memset(ms_flags[0..total_bands], 0);
-    } else if (!any_is and all_ms_safe and total_cost_ms_all <= mixed_with_overhead and total_cost_ms_all + 1e-3 < total_cost_lr) {
+    } else if (!any_is and total_cost_ms_all <= mixed_with_overhead and total_cost_ms_all + 1e-3 < total_cost_lr) {
         @memset(ms_flags[0..total_bands], 1);
     } else if (mixed_with_overhead >= total_cost_lr) {
         @memset(ms_flags[0..total_bands], 0);
@@ -470,6 +479,7 @@ test "M/S stereo long block: exact ISO round-trip and bit-demand reduction on co
         max_sfb,
         48_000,
         64_000,
+        1.0,
     );
 
     // Every band is correlated and balanced -> compacted to mask_present = 2 (all M/S).
@@ -542,6 +552,7 @@ test "M/S stereo mixed long block selects per-band mask and protects hard-panned
         max_sfb,
         48_000,
         64_000,
+        1.0,
     );
 
     try std.testing.expectEqual(@as(u2, 1), ms.mask_present);
@@ -634,6 +645,7 @@ test "M/S stereo grouped short blocks: exact round-trip, bit reduction, and mask
         max_sfb,
         48_000,
         64_000,
+        1.0,
     );
 
     try std.testing.expectEqual(@as(u2, 1), ms.mask_present);
@@ -723,6 +735,7 @@ test "uncorrelated stereo stays pure L/R (mask_present == 0)" {
         max_sfb,
         48_000,
         32_000,
+        1.0,
     );
 
     try std.testing.expectEqual(@as(u2, 0), ms.mask_present);
@@ -791,6 +804,7 @@ test "Intensity Stereo triggers at <= 48 kbps/ch above 6 kHz, matches ISO §4.6.
             max_sfb,
             48_000,
             48_000,
+            1.0,
         );
 
         try std.testing.expect(ms.mask_present != 2);
@@ -872,6 +886,7 @@ test "Intensity Stereo triggers at <= 48 kbps/ch above 6 kHz, matches ISO §4.6.
             max_sfb,
             48_000,
             64_000,
+            1.0,
         );
 
         for (0..max_sfb) |b| {
@@ -937,6 +952,7 @@ test "Intensity Stereo works on grouped short blocks at low bitrate" {
         max_sfb,
         48_000,
         32_000,
+        1.0,
     );
 
     try std.testing.expect(ms.mask_present != 2);

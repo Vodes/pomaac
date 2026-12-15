@@ -562,7 +562,10 @@ pub const Encoder = struct {
             }
         }
 
-        // 4c. Joint Stereo (Intensity Stereo at <= 48 kbps/ch + Mid/Side stereo) per CPE.
+        // 4c. Plan frame bit budget so joint stereo and quantization share the exact
+        //     scaled masking thresholds, then run Joint Stereo (IS + M/S) per CPE.
+        const budget = self.rate_controller.planFrame(total_pe, any_short);
+
         var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
         var cpe_idx: usize = 0;
         for (self.layout_map.slice()) |elem| {
@@ -582,6 +585,7 @@ pub const Encoder = struct {
                         cpe_max_sfb,
                         self.cfg.sample_rate,
                         policy.effective_per_ch_bps,
+                        budget.threshold_scale,
                     );
                     cpe_idx += 1;
                 },
@@ -589,8 +593,7 @@ pub const Encoder = struct {
             }
         }
 
-        // 5. Plan frame bit budget and run joint quantization across all channels.
-        const budget = self.rate_controller.planFrame(total_pe, any_short);
+        // 5. Run joint quantization across all channels using the planned frame bit budget.
 
         var ch_ptrs: [max_channels]*frame.ChannelStream = undefined;
         var q_inputs: [max_channels]quantizer.ChannelQuantInput = undefined;

@@ -7,8 +7,8 @@ const std = @import("std");
 const mdct = @import("../mdct/mdct.zig");
 const frame = @import("../bitstream/frame.zig");
 
-pub const subblocks_per_hop: usize = 8;
-pub const samples_per_subblock: usize = 128; // 8 * 128 = 1024
+pub const subblocks_per_hop: usize = 16;
+pub const samples_per_subblock: usize = 64; // 16 * 64 = 1024 (~1.33 ms at 48 kHz)
 
 /// High-pass 2nd-order Butterworth coefficients (~1.5 kHz normalized to `sample_rate`)
 /// for isolating crisp attack transients from steady low-frequency bass energy.
@@ -45,7 +45,7 @@ pub const ChannelSwitchState = struct {
     z2: f32 = 0.0,
 
     /// Smoothed sub-block high-pass energy and peak followers (16-bit PCM scale).
-    avg_energy: f32 = 1e6,
+    avg_energy: f32 = 5e5,
     avg_peak: f32 = 100.0,
 
     /// Current and queued window sequences (1-hop lookahead).
@@ -78,27 +78,27 @@ pub const BlockSwitcher = struct {
         // at lower bitrates (<= 32 kbps/ch), require stronger attacks to avoid excessive
         // short-block header/scalefactor overhead.
         const energy_ratio: f32 = if (effective_per_ch_bps >= 80_000)
-            8.5
+            5.0
         else if (effective_per_ch_bps >= 48_000)
-            10.5
+            6.0
         else if (effective_per_ch_bps >= 28_000)
-            14.0
+            8.5
         else
-            18.0;
+            12.0;
 
         const peak_ratio: f32 = if (effective_per_ch_bps >= 80_000)
-            3.4
+            2.6
         else if (effective_per_ch_bps >= 48_000)
-            3.9
+            2.9
         else
-            4.6;
+            3.6;
 
         return .{
             .hpf = BiquadHpf.init(sample_rate),
             .energy_ratio = energy_ratio,
             .peak_ratio = peak_ratio,
             // 16-bit PCM scale (`[-32768, 32768]`): ignore quiet background < ~-42 dBFS.
-            .min_energy_gate = 128.0 * 320.0 * 320.0,
+            .min_energy_gate = 64.0 * 320.0 * 320.0,
             .min_peak_gate = 450.0,
             .allow_short = effective_per_ch_bps >= 16_000,
         };
@@ -145,19 +145,19 @@ pub const BlockSwitcher = struct {
                 attack = true;
             }
 
-            // Asymmetric follower: fast attack rise, moderate decay so sustained loud
-            // signals don't keep false-triggering after the initial transient onset.
+            // Asymmetric follower: fast attack rise, responsive decay (~4 ms half-life at 48 kHz)
+            // so crisp drum/percussion hits inside dense mixes still trigger short blocks.
             if (sub_e > avg_e) {
                 avg_e = 0.35 * avg_e + 0.65 * sub_e;
             } else {
-                avg_e = 0.85 * avg_e + 0.15 * sub_e;
+                avg_e = 0.78 * avg_e + 0.22 * sub_e;
             }
-            avg_e = @max(avg_e, 1e5);
+            avg_e = @max(avg_e, 5e4);
 
             if (sub_p > avg_p) {
                 avg_p = 0.35 * avg_p + 0.65 * sub_p;
             } else {
-                avg_p = 0.85 * avg_p + 0.15 * sub_p;
+                avg_p = 0.78 * avg_p + 0.22 * sub_p;
             }
             avg_p = @max(avg_p, 80.0);
         }
