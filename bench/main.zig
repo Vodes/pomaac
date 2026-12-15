@@ -70,8 +70,74 @@ fn benchComplexPowerVector(dst: []f32, re: []const f32, im: []const f32) void {
     std.mem.doNotOptimizeAway(dst[0]);
 }
 
+fn benchEncodeThroughput(
+    allocator: std.mem.Allocator,
+    io_ctx: Io,
+    out: *Io.Writer,
+    name: []const u8,
+    cfg: libpomaac.Config,
+    num_frames: usize,
+) !void {
+    var enc = try libpomaac.Encoder.init(allocator, cfg);
+    defer enc.deinit();
+
+    // Synthesize a realistic multi-tone + transient stereo PCM frame (1024 stereo frames).
+    var pcm: [1024 * 2]f32 = undefined;
+    for (0..1024) |i| {
+        const t: f32 = @as(f32, @floatFromInt(i)) / 48000.0;
+        const base = 0.25 * @sin(2.0 * std.math.pi * 440.0 * t) +
+            0.15 * @sin(2.0 * std.math.pi * 1760.0 * t) +
+            0.10 * @sin(2.0 * std.math.pi * 6200.0 * t);
+        const side = 0.08 * @cos(2.0 * std.math.pi * 980.0 * t);
+        pcm[i * 2] = base + side;
+        pcm[i * 2 + 1] = base - side;
+    }
+
+    var pkt_buf: [4096]u8 = undefined;
+    // Warmup 32 frames.
+    for (0..32) |_| {
+        _ = try enc.pushInterleavedF32(&pcm);
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |p| std.mem.doNotOptimizeAway(p.bytes.len),
+                .need_more_input, .end_of_stream => break,
+            }
+        }
+    }
+
+    const t0 = Io.Clock.awake.now(io_ctx);
+    var total_bytes: usize = 0;
+    var coded_packets: usize = 0;
+    for (0..num_frames) |_| {
+        _ = try enc.pushInterleavedF32(&pcm);
+        while (true) {
+            switch (try enc.pullPacket(&pkt_buf)) {
+                .packet => |p| {
+                    total_bytes += p.bytes.len;
+                    coded_packets += 1;
+                },
+                .need_more_input, .end_of_stream => break,
+            }
+        }
+    }
+    const t1 = Io.Clock.awake.now(io_ctx);
+
+    const elapsed_ns: f64 = @floatFromInt(t0.durationTo(t1).nanoseconds);
+    const us_per_frame = (elapsed_ns / 1000.0) / @as(f64, @floatFromInt(@max(coded_packets, 1)));
+    const audio_sec = @as(f64, @floatFromInt(coded_packets * 1024)) / 48000.0;
+    const elapsed_sec = elapsed_ns / 1.0e9;
+    const realtime_x = if (elapsed_sec > 0.0) audio_sec / elapsed_sec else 0.0;
+    const kbps = if (audio_sec > 0.0) (@as(f64, @floatFromInt(total_bytes * 8)) / 1000.0) / audio_sec else 0.0;
+
+    try out.print(
+        "{s:<34} {d:>10.1} us/frm ({d:>6.1}x realtime, {d:.1} kbps, {d} frames)\n",
+        .{ name, us_per_frame, realtime_x, kbps, coded_packets },
+    );
+}
+
 pub fn main(init: std.process.Init) !void {
     const io_ctx = init.io;
+    const allocator = init.gpa;
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_fw: Io.File.Writer = .init(.stdout(), io_ctx, &stdout_buf);
@@ -126,6 +192,21 @@ pub fn main(init: std.process.Init) !void {
 
     try runBench(io_ctx, out, "complexPower (1024) scalar", 200_000, benchComplexPowerScalar, .{ &dst, &src, &im });
     try runBench(io_ctx, out, "complexPower (1024) @Vector(8)", 200_000, benchComplexPowerVector, .{ &dst, &src, &im });
+
+    // 3. End-to-end 48 kHz stereo AAC-LC encoder throughput (1000 frames ≈ 21.3 s audio)
+    try out.print("\n", .{});
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 91", .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 91,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo CBR 128", .{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+    }, 1000);
 
     try out.flush();
 }
