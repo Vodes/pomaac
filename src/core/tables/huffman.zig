@@ -371,6 +371,95 @@ pub inline fn writeEscape(bw: *bit_writer.BitWriter, magnitude: u32) bit_writer.
     try bw.writeBits(packed_esc, total_bits);
 }
 
+const lengths_3_with_signs = blk: {
+    var tbl: [81]u8 = undefined;
+    for (0..3) |a0| {
+        for (0..3) |a1| {
+            for (0..3) |a2| {
+                for (0..3) |a3| {
+                    const sym = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
+                    const signs: u8 = @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0)) +
+                        @as(u8, @intFromBool(a2 != 0)) + @as(u8, @intFromBool(a3 != 0));
+                    tbl[sym] = lengths_3[sym] + signs;
+                }
+            }
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_4_with_signs = blk: {
+    var tbl: [81]u8 = undefined;
+    for (0..3) |a0| {
+        for (0..3) |a1| {
+            for (0..3) |a2| {
+                for (0..3) |a3| {
+                    const sym = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
+                    const signs: u8 = @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0)) +
+                        @as(u8, @intFromBool(a2 != 0)) + @as(u8, @intFromBool(a3 != 0));
+                    tbl[sym] = lengths_4[sym] + signs;
+                }
+            }
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_7_with_signs = blk: {
+    var tbl: [64]u8 = undefined;
+    for (0..8) |a0| {
+        for (0..8) |a1| {
+            const sym = (a0 << 3) | a1;
+            tbl[sym] = lengths_7[sym] + @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0));
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_8_with_signs = blk: {
+    var tbl: [64]u8 = undefined;
+    for (0..8) |a0| {
+        for (0..8) |a1| {
+            const sym = (a0 << 3) | a1;
+            tbl[sym] = lengths_8[sym] + @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0));
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_9_with_signs = blk: {
+    var tbl: [169]u8 = undefined;
+    for (0..13) |a0| {
+        for (0..13) |a1| {
+            const sym = a0 * 13 + a1;
+            tbl[sym] = lengths_9[sym] + @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0));
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_10_with_signs = blk: {
+    var tbl: [169]u8 = undefined;
+    for (0..13) |a0| {
+        for (0..13) |a1| {
+            const sym = a0 * 13 + a1;
+            tbl[sym] = lengths_10[sym] + @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0));
+        }
+    }
+    break :blk tbl;
+};
+
+const lengths_11_with_signs = blk: {
+    var tbl: [289]u8 = undefined;
+    for (0..17) |a0| {
+        for (0..17) |a1| {
+            const sym = a0 * 17 + a1;
+            tbl[sym] = lengths_11[sym] + @as(u8, @intFromBool(a0 != 0)) + @as(u8, @intFromBool(a1 != 0));
+        }
+    }
+    break :blk tbl;
+};
+
 fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
     switch (cb) {
         1, 2 => {
@@ -387,7 +476,7 @@ fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
             return bits;
         },
         3, 4 => {
-            const lens = if (cb == 3) &lengths_3 else &lengths_4;
+            const lens = if (cb == 3) &lengths_3_with_signs else &lengths_4_with_signs;
             var bits: u32 = 0;
             var at: usize = 0;
             while (at < values.len) : (at += 4) {
@@ -395,9 +484,7 @@ fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
                 const a1: usize = @abs(values[at + 1]);
                 const a2: usize = @abs(values[at + 2]);
                 const a3: usize = @abs(values[at + 3]);
-                bits += lens[((a0 * 3 + a1) * 3 + a2) * 3 + a3] +
-                    @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
-                    @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+                bits += lens[((a0 * 3 + a1) * 3 + a2) * 3 + a3];
             }
             return bits;
         },
@@ -413,24 +500,24 @@ fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
             return bits;
         },
         7, 8 => {
-            const lens = if (cb == 7) &lengths_7 else &lengths_8;
+            const lens = if (cb == 7) &lengths_7_with_signs else &lengths_8_with_signs;
             var bits: u32 = 0;
             var at: usize = 0;
             while (at < values.len) : (at += 2) {
                 const a0: usize = @abs(values[at]);
                 const a1: usize = @abs(values[at + 1]);
-                bits += lens[(a0 << 3) | a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+                bits += lens[(a0 << 3) | a1];
             }
             return bits;
         },
         9, 10 => {
-            const lens = if (cb == 9) &lengths_9 else &lengths_10;
+            const lens = if (cb == 9) &lengths_9_with_signs else &lengths_10_with_signs;
             var bits: u32 = 0;
             var at: usize = 0;
             while (at < values.len) : (at += 2) {
                 const a0: usize = @abs(values[at]);
                 const a1: usize = @abs(values[at + 1]);
-                bits += lens[a0 * 13 + a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+                bits += lens[a0 * 13 + a1];
             }
             return bits;
         },
@@ -442,7 +529,7 @@ fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
                 const a1: u32 = @abs(values[at + 1]);
                 const s0: usize = @min(a0, 16);
                 const s1: usize = @min(a1, 16);
-                bits += lengths_11[s0 * 17 + s1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+                bits += lengths_11_with_signs[s0 * 17 + s1];
                 if (a0 >= 16) bits += escapeBits(a0);
                 if (a1 >= 16) bits += escapeBits(a1);
             }
@@ -450,6 +537,49 @@ fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
         },
         else => unreachable,
     }
+}
+
+/// Fast bit count for signed codebook 1 given pre-offset symbols `d[i] = q[i] + 1` in `0..2`.
+pub fn spectralBandBitsSigned1Offset(d: []const u8) u32 {
+    std.debug.assert(d.len % 4 == 0);
+    var bits: u32 = 0;
+    var at: usize = 0;
+    while (at < d.len) : (at += 4) {
+        const d0: usize = d[at];
+        const d1: usize = d[at + 1];
+        const d2: usize = d[at + 2];
+        const d3: usize = d[at + 3];
+        bits += lengths_1[((d0 * 3 + d1) * 3 + d2) * 3 + d3];
+    }
+    return bits;
+}
+
+/// Fast bit count for unsigned codebook 3 (including sign bits) given magnitudes `m[i] = |q[i]|` in `0..2`.
+pub fn spectralBandBitsUnsigned3Mag(m: []const u8) u32 {
+    std.debug.assert(m.len % 4 == 0);
+    var bits: u32 = 0;
+    var at: usize = 0;
+    while (at < m.len) : (at += 4) {
+        const a0: usize = m[at];
+        const a1: usize = m[at + 1];
+        const a2: usize = m[at + 2];
+        const a3: usize = m[at + 3];
+        bits += lengths_3_with_signs[((a0 * 3 + a1) * 3 + a2) * 3 + a3];
+    }
+    return bits;
+}
+
+/// Fast bit count for signed codebook 5 given pre-offset symbols `d[i] = q[i] + 4` in `0..8`.
+pub fn spectralBandBitsSigned5Offset(d: []const u8) u32 {
+    std.debug.assert(d.len % 2 == 0);
+    var bits: u32 = 0;
+    var at: usize = 0;
+    while (at < d.len) : (at += 2) {
+        const d0: usize = d[at];
+        const d1: usize = d[at + 1];
+        bits += lengths_5[d0 * 9 + d1];
+    }
+    return bits;
 }
 
 /// Returns the exact bit cost of encoding `values` with spectral `codebook` (0..11).

@@ -163,13 +163,38 @@ pub fn computePeakProminenceDb(
 /// Order-4 spectral Levinson-Durbin ParCor micro-transient detector for wide long SFBs
 /// (`width >= 12`). A time-localized micro-transient inside a long MDCT window creates a
 /// smooth spectral envelope with strong lag-1..4 autocorrelation across MDCT lines;
-/// returns threshold tightening in dB (`0.0 .. 5.5 dB`) when prediction gain exceeds `2.4`.
+/// returns threshold tightening in dB (`0.0 .. 3.5 dB`) when prediction gain exceeds `3.0`.
 pub fn computeMicroTransientTightenDb(band_mdct: []const f32) f32 {
     const n = band_mdct.len;
     if (n < 12) return 0.0;
 
     var r: [5]f32 = @splat(0.0);
-    for (0..n) |i| {
+    const limit = n - 4;
+    const F4 = @Vector(4, f32);
+    var v0: F4 = @splat(0.0);
+    var v1: F4 = @splat(0.0);
+    var v2: F4 = @splat(0.0);
+    var v3: F4 = @splat(0.0);
+    var v4: F4 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= limit) : (i += 4) {
+        const x0: F4 = band_mdct[i..][0..4].*;
+        const x1: F4 = band_mdct[i + 1 ..][0..4].*;
+        const x2: F4 = band_mdct[i + 2 ..][0..4].*;
+        const x3: F4 = band_mdct[i + 3 ..][0..4].*;
+        const x4: F4 = band_mdct[i + 4 ..][0..4].*;
+        v0 = @mulAdd(F4, x0, x0, v0);
+        v1 = @mulAdd(F4, x0, x1, v1);
+        v2 = @mulAdd(F4, x0, x2, v2);
+        v3 = @mulAdd(F4, x0, x3, v3);
+        v4 = @mulAdd(F4, x0, x4, v4);
+    }
+    r[0] = @reduce(.Add, v0);
+    r[1] = @reduce(.Add, v1);
+    r[2] = @reduce(.Add, v2);
+    r[3] = @reduce(.Add, v3);
+    r[4] = @reduce(.Add, v4);
+    while (i < n) : (i += 1) {
         const x0 = band_mdct[i];
         r[0] += x0 * x0;
         if (i + 1 < n) r[1] += x0 * band_mdct[i + 1];

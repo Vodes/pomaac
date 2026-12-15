@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const libpomaac = @import("libpomaac");
+const resample = @import("resample");
 const t = @import("types.zig");
 
 const alloc = std.heap.c_allocator;
@@ -72,7 +73,7 @@ fn defaultBitrateForChannels(channels: u8) u32 {
     return if (channels <= 2) 128_000 else @as(u32, channels) * 64_000;
 }
 
-fn channelLayoutFromTag(tag: t.UInt32) ?libpomaac.ChannelLayout {
+fn channelLayoutFromOutputTag(tag: t.UInt32) ?libpomaac.ChannelLayout {
     return switch (tag) {
         t.kAudioChannelLayoutTag_Mono => .mono,
         t.kAudioChannelLayoutTag_Stereo => .stereo,
@@ -82,6 +83,55 @@ fn channelLayoutFromTag(tag: t.UInt32) ?libpomaac.ChannelLayout {
         t.kAudioChannelLayoutTag_MPEG_5_1_D => .ch_5_1,
         t.kAudioChannelLayoutTag_MPEG_7_1_B, t.kAudioChannelLayoutTag_AAC_7_1_Rear => .ch_7_1_b,
         else => null,
+    };
+}
+
+fn channelLayoutFromInputTag(tag: t.UInt32) ?libpomaac.ChannelLayout {
+    return switch (tag) {
+        t.kAudioChannelLayoutTag_Mono => .mono,
+        t.kAudioChannelLayoutTag_Stereo => .stereo,
+        t.kAudioChannelLayoutTag_MPEG_3_0_A, t.kAudioChannelLayoutTag_MPEG_3_0_B => .ch_3_0,
+        t.kAudioChannelLayoutTag_MPEG_4_0_A, t.kAudioChannelLayoutTag_MPEG_4_0_B => .ch_4_0,
+        t.kAudioChannelLayoutTag_MPEG_5_0_A, t.kAudioChannelLayoutTag_MPEG_5_0_D => .ch_5_0,
+        t.kAudioChannelLayoutTag_MPEG_5_1_A, t.kAudioChannelLayoutTag_MPEG_5_1_D => .ch_5_1,
+        t.kAudioChannelLayoutTag_MPEG_7_1_A,
+        t.kAudioChannelLayoutTag_MPEG_7_1_B,
+        t.kAudioChannelLayoutTag_MPEG_7_1_C,
+        t.kAudioChannelLayoutTag_AAC_7_1_Rear,
+        => .ch_7_1_b,
+        else => null,
+    };
+}
+
+const ChannelPerm = struct {
+    /// Source channel index for each `libpomaac` WAVE/SMPTE destination channel: `dst[d] = src[src_for_dst[d]]`.
+    src_for_dst: [libpomaac.encoder.max_channels]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    is_identity: bool = true,
+};
+
+fn inputChannelPerm(tag: t.UInt32, channels: u8) ChannelPerm {
+    if (channels <= 2) return .{};
+    return switch (tag) {
+        t.kAudioChannelLayoutTag_MPEG_3_0_B,
+        t.kAudioChannelLayoutTag_MPEG_4_0_B,
+        t.kAudioChannelLayoutTag_MPEG_5_0_D,
+        => .{ .src_for_dst = .{ 1, 2, 0, 3, 4, 5, 6, 7 }, .is_identity = false },
+        t.kAudioChannelLayoutTag_MPEG_5_1_D => .{
+            .src_for_dst = .{ 1, 2, 0, 5, 3, 4, 6, 7 },
+            .is_identity = false,
+        },
+        t.kAudioChannelLayoutTag_MPEG_7_1_B,
+        t.kAudioChannelLayoutTag_AAC_7_1_Rear,
+        => .{ .src_for_dst = .{ 1, 2, 0, 7, 5, 6, 3, 4 }, .is_identity = false },
+        t.kAudioChannelLayoutTag_MPEG_7_1_C => .{
+            .src_for_dst = .{ 0, 1, 2, 3, 6, 7, 4, 5 },
+            .is_identity = false,
+        },
+        t.kAudioChannelLayoutTag_MPEG_7_1_A => .{
+            .src_for_dst = .{ 6, 7, 2, 3, 4, 5, 0, 1 },
+            .is_identity = false,
+        },
+        else => .{},
     };
 }
 
@@ -243,25 +293,26 @@ fn readSampleF32(
             break :blk (@as(f32, @floatFromInt(u)) - 32768.0) * (1.0 / 32768.0);
         },
         24 => blk: {
-            if (stride == 3) {
-                const raw: u32 = switch (endian) {
-                    .little => @as(u32, p[0]) | (@as(u32, p[1]) << 8) | (@as(u32, p[2]) << 16),
-                    .big => (@as(u32, p[0]) << 16) | (@as(u32, p[1]) << 8) | @as(u32, p[2]),
-                };
-                const signed: i32 = @as(i32, @bitCast(raw << 8)) >> 8;
+            const raw24: u32 = if (stride == 3) switch (endian) {
+                .little => @as(u32, p[0]) | (@as(u32, p[1]) << 8) | (@as(u32, p[2]) << 16),
+                .big => (@as(u32, p[0]) << 16) | (@as(u32, p[1]) << 8) | @as(u32, p[2]),
+            } else blk24: {
+                const raw_u32 = std.mem.readInt(u32, p[0..4], endian);
+                break :blk24 if (is_aligned_high) (raw_u32 >> 8) else (raw_u32 & 0x00FF_FFFF);
+            };
+            if (is_signed or default_signed) {
+                const signed: i32 = @as(i32, @bitCast(raw24 << 8)) >> 8;
                 break :blk @as(f32, @floatFromInt(signed)) * (1.0 / 8388608.0);
             }
-            const raw_u32 = std.mem.readInt(u32, p[0..4], endian);
-            if (is_aligned_high) {
-                const signed: i32 = @bitCast(raw_u32);
-                break :blk @as(f32, @floatFromInt(signed)) * (1.0 / 2147483648.0);
-            }
-            const signed: i32 = @as(i32, @bitCast(raw_u32 << 8)) >> 8;
-            break :blk @as(f32, @floatFromInt(signed)) * (1.0 / 8388608.0);
+            break :blk @floatCast((@as(f64, @floatFromInt(raw24)) - 8388608.0) * (1.0 / 8388608.0));
         },
         32 => blk: {
-            const v = std.mem.readInt(i32, p[0..4], endian);
-            break :blk @as(f32, @floatFromInt(v)) * (1.0 / 2147483648.0);
+            if (is_signed or default_signed) {
+                const v = std.mem.readInt(i32, p[0..4], endian);
+                break :blk @as(f32, @floatFromInt(v)) * (1.0 / 2147483648.0);
+            }
+            const u = std.mem.readInt(u32, p[0..4], endian);
+            break :blk @floatCast((@as(f64, @floatFromInt(u)) - 2147483648.0) * (1.0 / 2147483648.0));
         },
         else => 0.0,
     };
@@ -275,40 +326,93 @@ fn appleVbrQualityToPomaac(apple_q: u32) f32 {
         7.0 + (q_f - 91.0) / 12.0;
 }
 
+const rs_chunk_frames: usize = 1024;
+
 const ConverterObject = struct {
     src_asbd: t.AudioStreamBasicDescription,
     dst_asbd: t.AudioStreamBasicDescription,
     cfg: libpomaac.Config,
+    input_layout_tag: t.UInt32,
+    output_layout_tag: t.UInt32,
     apple_vbr_quality: u32 = 91,
     codec_quality: u32 = 64,
     encoder: ?libpomaac.Encoder = null,
+    resampler: ?resample.Resampler = null,
+    rs_draining: bool = false,
     flushed: bool = false,
     trailing_frames: u32 = 0,
 
-    /// Reusable scratch for unpushed / format-converted interleaved f32 PCM frames.
+    /// Reusable scratch for unpushed / format-converted output-rate interleaved f32 PCM frames.
     pcm_buf: []f32 = &.{},
     pcm_head_frames: usize = 0,
     pcm_len_frames: usize = 0,
+
+    /// Reusable scratch for input-rate converted PCM and one `r8brain` output chunk.
+    rs_in_buf: []f32 = &.{},
+    rs_out_buf: []f32 = &.{},
 
     /// Reusable scratch for pulling and optionally staging one encoded packet.
     pkt_scratch: []u8 = &.{},
     staged_pkt_len: usize = 0,
 
+    fn needsResampling(self: *const ConverterObject) bool {
+        return @abs(self.src_asbd.mSampleRate - @as(f64, @floatFromInt(self.cfg.sample_rate))) > 1e-6;
+    }
+
+    fn nominalBitrateBps(self: *const ConverterObject) u32 {
+        return switch (self.cfg.bitrate_mode) {
+            .tvbr => libpomaac.quant.rate_control.tvbrNominalPerChannelBps(self.cfg.sample_rate, self.cfg.vbr_quality) *
+                @as(u32, self.cfg.channels),
+            .cbr, .abr, .cvbr => self.cfg.bitrate_bps,
+        };
+    }
+
     fn ensureEncoder(self: *ConverterObject) t.OSStatus {
         if (self.encoder != null) return t.noErr;
+
+        var rs_opt: ?resample.Resampler = null;
+        if (self.needsResampling()) {
+            var rs = resample.Resampler.initF64(
+                self.src_asbd.mSampleRate,
+                self.cfg.sample_rate,
+                rs_chunk_frames,
+                self.cfg.channels,
+            ) catch {
+                return t.kAudioConverterErr_FormatNotSupported;
+            };
+            const max_out_frames = rs.maxOutFrames(rs_chunk_frames);
+            const needed_out_samples = std.math.mul(usize, max_out_frames, self.cfg.channels) catch {
+                rs.deinit();
+                return t.kAudio_ParamError;
+            };
+            if (self.rs_out_buf.len < needed_out_samples) {
+                const new_out = alloc.alloc(f32, needed_out_samples) catch {
+                    rs.deinit();
+                    return t.kAudio_ParamError;
+                };
+                if (self.rs_out_buf.len > 0) alloc.free(self.rs_out_buf);
+                self.rs_out_buf = new_out;
+            }
+            rs_opt = rs;
+        }
+
         var enc = libpomaac.Encoder.init(alloc, self.cfg) catch {
+            if (rs_opt) |*rs| rs.deinit();
             return t.kAudioConverterErr_FormatNotSupported;
         };
         const max_pkt: usize = enc.streamInfo().max_packet_bytes;
         if (self.pkt_scratch.len < max_pkt) {
             const new_scratch = alloc.alloc(u8, max_pkt) catch {
                 enc.deinit();
+                if (rs_opt) |*rs| rs.deinit();
                 return t.kAudio_ParamError;
             };
             if (self.pkt_scratch.len > 0) alloc.free(self.pkt_scratch);
             self.pkt_scratch = new_scratch;
         }
         self.encoder = enc;
+        self.resampler = rs_opt;
+        self.rs_draining = false;
         self.flushed = false;
         self.trailing_frames = 0;
         self.pcm_head_frames = 0;
@@ -322,6 +426,11 @@ const ConverterObject = struct {
             enc.deinit();
             self.encoder = null;
         }
+        if (self.resampler) |*rs| {
+            rs.deinit();
+            self.resampler = null;
+        }
+        self.rs_draining = false;
         self.flushed = false;
         self.trailing_frames = 0;
         self.pcm_head_frames = 0;
@@ -331,6 +440,8 @@ const ConverterObject = struct {
 
     fn resetState(self: *ConverterObject) void {
         if (self.encoder) |*enc| enc.reset();
+        if (self.resampler) |*rs| rs.reset();
+        self.rs_draining = false;
         self.flushed = false;
         self.trailing_frames = 0;
         self.pcm_head_frames = 0;
@@ -341,6 +452,8 @@ const ConverterObject = struct {
     fn deinit(self: *ConverterObject) void {
         self.invalidateEncoder();
         if (self.pcm_buf.len > 0) alloc.free(self.pcm_buf);
+        if (self.rs_in_buf.len > 0) alloc.free(self.rs_in_buf);
+        if (self.rs_out_buf.len > 0) alloc.free(self.rs_out_buf);
         if (self.pkt_scratch.len > 0) alloc.free(self.pkt_scratch);
         alloc.destroy(self);
     }
@@ -354,12 +467,100 @@ const ConverterObject = struct {
         return true;
     }
 
+    fn ensureRsInScratch(self: *ConverterObject, needed_samples: usize) bool {
+        if (self.rs_in_buf.len >= needed_samples) return true;
+        const target = @max(needed_samples, 1024 * @as(usize, self.cfg.channels));
+        const new_buf = alloc.alloc(f32, target) catch return false;
+        if (self.rs_in_buf.len > 0) alloc.free(self.rs_in_buf);
+        self.rs_in_buf = new_buf;
+        return true;
+    }
+
+    fn appendPcmFrames(self: *ConverterObject, samples: []const f32) bool {
+        const ch: usize = self.cfg.channels;
+        const new_frames = samples.len / ch;
+        if (new_frames == 0) return true;
+
+        if (self.pcm_len_frames == 0) {
+            self.pcm_head_frames = 0;
+        } else if (self.pcm_head_frames > 0) {
+            const cur_samples = self.pcm_len_frames * ch;
+            const head_off = self.pcm_head_frames * ch;
+            std.mem.copyForwards(f32, self.pcm_buf[0..cur_samples], self.pcm_buf[head_off .. head_off + cur_samples]);
+            self.pcm_head_frames = 0;
+        }
+
+        const existing_samples = self.pcm_len_frames * ch;
+        const needed = existing_samples + samples.len;
+        if (self.pcm_buf.len < needed) {
+            const target = @max(needed, @max(self.pcm_buf.len * 2, 1024 * ch));
+            const new_buf = alloc.alloc(f32, target) catch return false;
+            if (existing_samples > 0) {
+                @memcpy(new_buf[0..existing_samples], self.pcm_buf[0..existing_samples]);
+            }
+            if (self.pcm_buf.len > 0) alloc.free(self.pcm_buf);
+            self.pcm_buf = new_buf;
+        }
+
+        @memcpy(self.pcm_buf[existing_samples..needed], samples);
+        self.pcm_len_frames += new_frames;
+        return true;
+    }
+
     fn markFlushed(self: *ConverterObject, enc: *libpomaac.Encoder) void {
         if (!self.flushed) {
             enc.flush();
             self.flushed = true;
             self.trailing_frames = if (enc.finishStats()) |fs| fs.padding_samples else |_| 0;
         }
+    }
+
+    fn handleInputEof(self: *ConverterObject, enc: *libpomaac.Encoder) t.OSStatus {
+        if (self.resampler != null) {
+            self.rs_draining = true;
+            return self.drainResamplerStep(enc);
+        }
+        self.markFlushed(enc);
+        return t.noErr;
+    }
+
+    fn drainResamplerStep(self: *ConverterObject, enc: *libpomaac.Encoder) t.OSStatus {
+        if (self.resampler) |*rs| {
+            const drained = rs.drainInterleavedF32(self.rs_out_buf) catch return t.kAudio_ParamError;
+            if (drained > 0) {
+                const ch: usize = self.cfg.channels;
+                if (!self.appendPcmFrames(self.rs_out_buf[0 .. drained * ch])) return t.kAudio_ParamError;
+                self.drainPendingPcm(enc) catch return t.kAudio_ParamError;
+                return t.noErr;
+            }
+        }
+        self.rs_draining = false;
+        self.markFlushed(enc);
+        return t.noErr;
+    }
+
+    fn feedResamplerChunks(
+        self: *ConverterObject,
+        enc: *libpomaac.Encoder,
+        in_pcm: []const f32,
+        frames: usize,
+    ) t.OSStatus {
+        const rs = &self.resampler.?;
+        const ch: usize = self.cfg.channels;
+        var offset: usize = 0;
+        while (offset < frames) {
+            const chunk = @min(rs.max_in_frames, frames - offset);
+            const produced = rs.processInterleavedF32(
+                in_pcm[offset * ch .. (offset + chunk) * ch],
+                self.rs_out_buf,
+            ) catch return t.kAudio_ParamError;
+            if (produced > 0) {
+                if (!self.appendPcmFrames(self.rs_out_buf[0 .. produced * ch])) return t.kAudio_ParamError;
+                self.drainPendingPcm(enc) catch return t.kAudio_ParamError;
+            }
+            offset += chunk;
+        }
+        return t.noErr;
     }
 
     fn drainPendingPcm(self: *ConverterObject, enc: *libpomaac.Encoder) !void {
@@ -405,11 +606,7 @@ const ConverterObject = struct {
         out[16] = 0x18;
         out[17] = 0x00;
 
-        const max_bps: u32 = switch (self.cfg.bitrate_mode) {
-            .tvbr => libpomaac.quant.rate_control.tvbrNominalPerChannelBps(self.cfg.sample_rate, self.cfg.vbr_quality) *
-                @as(u32, self.cfg.channels),
-            .cbr, .abr, .cvbr => self.cfg.bitrate_bps,
-        };
+        const max_bps: u32 = self.nominalBitrateBps();
         const avg_bps: u32 = if (self.cfg.bitrate_mode == .tvbr) 0 else self.cfg.bitrate_bps;
         std.mem.writeInt(u32, out[18..22], max_bps, .big);
         std.mem.writeInt(u32, out[22..26], avg_bps, .big);
@@ -476,9 +673,11 @@ const ConverterObject = struct {
         if (cb_status != t.noErr) return cb_status;
 
         if (num_packets == 0 or input_abl.mNumberBuffers == 0) {
-            self.markFlushed(enc);
-            return t.noErr;
+            return self.handleInputEof(enc);
         }
+
+        const perm = inputChannelPerm(self.input_layout_tag, self.cfg.channels);
+        const use_resampler = self.resampler != null;
 
         if (is_non_interleaved) {
             if (input_abl.mNumberBuffers < ch) return t.kAudioConverterErr_InvalidInputSize;
@@ -486,25 +685,30 @@ const ConverterObject = struct {
             for (0..ch) |c| {
                 const buf = input_abl.mBuffers[c];
                 if (buf.mData == null or buf.mDataByteSize == 0) {
-                    self.markFlushed(enc);
-                    return t.noErr;
+                    return self.handleInputEof(enc);
                 }
                 frames = @min(frames, @as(usize, buf.mDataByteSize) / sample_stride);
             }
             if (frames == 0) {
-                self.markFlushed(enc);
-                return t.noErr;
+                return self.handleInputEof(enc);
             }
 
             const total_samples = std.math.mul(usize, frames, ch) catch return t.kAudio_ParamError;
-            if (!self.ensurePcmScratch(total_samples)) return t.kAudio_ParamError;
+            const dst_buf = if (use_resampler) blk: {
+                if (!self.ensureRsInScratch(total_samples)) return t.kAudio_ParamError;
+                break :blk self.rs_in_buf;
+            } else blk: {
+                if (!self.ensurePcmScratch(total_samples)) return t.kAudio_ParamError;
+                break :blk self.pcm_buf;
+            };
 
             const endian: std.builtin.Endian = if (is_big_endian) .big else .little;
             const default_signed = (flags == 0);
-            for (0..ch) |c| {
-                const src_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[c].mData.?);
+            for (0..ch) |d| {
+                const src_ch: usize = perm.src_for_dst[d];
+                const src_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[src_ch].mData.?);
                 for (0..frames) |f| {
-                    self.pcm_buf[f * ch + c] = readSampleF32(
+                    dst_buf[f * ch + d] = readSampleF32(
                         src_bytes + f * sample_stride,
                         bits,
                         sample_stride,
@@ -516,6 +720,9 @@ const ConverterObject = struct {
                     );
                 }
             }
+            if (use_resampler) {
+                return self.feedResamplerChunks(enc, dst_buf[0..total_samples], frames);
+            }
             self.pcm_head_frames = 0;
             self.pcm_len_frames = frames;
             self.drainPendingPcm(enc) catch return t.kAudio_ParamError;
@@ -525,24 +732,25 @@ const ConverterObject = struct {
         // Interleaved PCM input.
         const buf0 = input_abl.mBuffers[0];
         if (buf0.mData == null or buf0.mDataByteSize == 0) {
-            self.markFlushed(enc);
-            return t.noErr;
+            return self.handleInputEof(enc);
         }
         const frame_bytes = sample_stride * ch;
         const frames = @min(@as(usize, num_packets), @as(usize, buf0.mDataByteSize) / frame_bytes);
         if (frames == 0) {
-            self.markFlushed(enc);
-            return t.noErr;
+            return self.handleInputEof(enc);
         }
 
         const total_samples = std.math.mul(usize, frames, ch) catch return t.kAudio_ParamError;
         const raw_ptr = buf0.mData.?;
 
-        // Fast path: packed little-endian interleaved float32 with 4-byte alignment.
-        if (is_float and !is_big_endian and bits == 32 and sample_stride == 4 and
+        // Fast path: packed little-endian interleaved float32 with 4-byte alignment and identity channel map.
+        if (perm.is_identity and is_float and !is_big_endian and bits == 32 and sample_stride == 4 and
             (@intFromPtr(raw_ptr) % @alignOf(f32)) == 0)
         {
             const f32_ptr: [*]const f32 = @ptrCast(@alignCast(raw_ptr));
+            if (use_resampler) {
+                return self.feedResamplerChunks(enc, f32_ptr[0..total_samples], frames);
+            }
             const accepted = enc.pushInterleavedF32(f32_ptr[0..total_samples]) catch return t.kAudio_ParamError;
             if (accepted < frames) {
                 const rem_frames = frames - accepted;
@@ -555,22 +763,51 @@ const ConverterObject = struct {
             return t.noErr;
         }
 
-        // General conversion path (unaligned float32, float64, int8/16/24/32, big-endian).
-        if (!self.ensurePcmScratch(total_samples)) return t.kAudio_ParamError;
+        // General conversion and/or channel-permutation path.
+        const dst_buf = if (use_resampler) blk: {
+            if (!self.ensureRsInScratch(total_samples)) return t.kAudio_ParamError;
+            break :blk self.rs_in_buf;
+        } else blk: {
+            if (!self.ensurePcmScratch(total_samples)) return t.kAudio_ParamError;
+            break :blk self.pcm_buf;
+        };
         const src_bytes: [*]const u8 = @ptrCast(raw_ptr);
         const endian: std.builtin.Endian = if (is_big_endian) .big else .little;
         const default_signed = (flags == 0);
-        for (0..total_samples) |i| {
-            self.pcm_buf[i] = readSampleF32(
-                src_bytes + i * sample_stride,
-                bits,
-                sample_stride,
-                is_float,
-                is_signed,
-                is_aligned_high,
-                endian,
-                default_signed,
-            );
+        if (perm.is_identity) {
+            for (0..total_samples) |i| {
+                dst_buf[i] = readSampleF32(
+                    src_bytes + i * sample_stride,
+                    bits,
+                    sample_stride,
+                    is_float,
+                    is_signed,
+                    is_aligned_high,
+                    endian,
+                    default_signed,
+                );
+            }
+        } else {
+            for (0..frames) |f| {
+                const frame_base = f * frame_bytes;
+                const dst_base = f * ch;
+                for (0..ch) |d| {
+                    const src_ch: usize = perm.src_for_dst[d];
+                    dst_buf[dst_base + d] = readSampleF32(
+                        src_bytes + frame_base + src_ch * sample_stride,
+                        bits,
+                        sample_stride,
+                        is_float,
+                        is_signed,
+                        is_aligned_high,
+                        endian,
+                        default_signed,
+                    );
+                }
+            }
+        }
+        if (use_resampler) {
+            return self.feedResamplerChunks(enc, dst_buf[0..total_samples], frames);
         }
         self.pcm_head_frames = 0;
         self.pcm_len_frames = frames;
@@ -805,11 +1042,14 @@ pub export fn AudioConverterNew(
         .mReserved = 0,
     };
 
+    const default_layout_tag = channelLayoutTagForConfig(cfg) orelse return t.kAudioConverterErr_FormatNotSupported;
     const obj = alloc.create(ConverterObject) catch return t.kAudio_ParamError;
     obj.* = .{
         .src_asbd = src.*,
         .dst_asbd = resolved_dst,
         .cfg = cfg,
+        .input_layout_tag = default_layout_tag,
+        .output_layout_tag = default_layout_tag,
     };
     out.* = @ptrCast(obj);
     return t.noErr;
@@ -882,14 +1122,27 @@ pub export fn AudioConverterSetProperty(
             obj.invalidateEncoder();
             return t.noErr;
         },
-        t.kAudioConverterInputChannelLayout, t.kAudioConverterOutputChannelLayout => {
+        t.kAudioConverterInputChannelLayout => {
             if (inPropertyDataSize < @sizeOf(t.AudioChannelLayout)) return t.kAudio_ParamError;
             const tag = readValue(t.UInt32, data);
-            const layout = channelLayoutFromTag(tag) orelse return t.kAudioConverterErr_FormatNotSupported;
+            const layout = channelLayoutFromInputTag(tag) orelse return t.kAudioConverterErr_FormatNotSupported;
+            if (layout.channelCount().? != obj.cfg.channels) {
+                return t.kAudioConverterErr_FormatNotSupported;
+            }
+            obj.input_layout_tag = tag;
+            obj.cfg.channel_layout = layout;
+            obj.invalidateEncoder();
+            return t.noErr;
+        },
+        t.kAudioConverterOutputChannelLayout => {
+            if (inPropertyDataSize < @sizeOf(t.AudioChannelLayout)) return t.kAudio_ParamError;
+            const tag = readValue(t.UInt32, data);
+            const layout = channelLayoutFromOutputTag(tag) orelse return t.kAudioConverterErr_FormatNotSupported;
             if (layout.channelCount().? != obj.cfg.channels) {
                 return t.kAudioConverterErr_FormatNotSupported;
             }
             obj.cfg.channel_layout = layout;
+            obj.output_layout_tag = channelLayoutTagForConfig(obj.cfg) orelse tag;
             obj.invalidateEncoder();
             return t.noErr;
         },
@@ -968,12 +1221,7 @@ pub export fn AudioConverterGetProperty(
     switch (inPropertyID) {
         t.kAudioConverterPropertyBitRate => {
             if (size_ptr.* < @sizeOf(u32)) return t.kAudio_ParamError;
-            const bps: u32 = switch (obj.cfg.bitrate_mode) {
-                .tvbr => libpomaac.quant.rate_control.tvbrNominalPerChannelBps(obj.cfg.sample_rate, obj.cfg.vbr_quality) *
-                    @as(u32, obj.cfg.channels),
-                .cbr, .abr, .cvbr => obj.cfg.bitrate_bps,
-            };
-            writeValue(u32, dst, bps);
+            writeValue(u32, dst, obj.nominalBitrateBps());
             size_ptr.* = @sizeOf(u32);
             return t.noErr;
         },
@@ -1018,7 +1266,17 @@ pub export fn AudioConverterGetProperty(
             size_ptr.* = @sizeOf(t.AudioStreamBasicDescription);
             return t.noErr;
         },
-        t.kAudioConverterInputChannelLayout, t.kAudioConverterOutputChannelLayout => {
+        t.kAudioConverterInputChannelLayout => {
+            if (size_ptr.* < @sizeOf(t.AudioChannelLayout)) return t.kAudio_ParamError;
+            writeValue(t.AudioChannelLayout, dst, .{
+                .mChannelLayoutTag = obj.input_layout_tag,
+                .mChannelBitmap = 0,
+                .mNumberChannelDescriptions = 0,
+            });
+            size_ptr.* = @sizeOf(t.AudioChannelLayout);
+            return t.noErr;
+        },
+        t.kAudioConverterOutputChannelLayout => {
             if (size_ptr.* < @sizeOf(t.AudioChannelLayout)) return t.kAudio_ParamError;
             const tag = channelLayoutTagForConfig(obj.cfg) orelse return t.kAudioConverterErr_FormatNotSupported;
             writeValue(t.AudioChannelLayout, dst, .{
@@ -1169,6 +1427,15 @@ pub export fn AudioConverterFillComplexBuffer(
             .end_of_stream => break,
             .need_more_input => {
                 if (obj.pcm_len_frames > 0) continue;
+                if (obj.rs_draining) {
+                    const dr_status = obj.drainResamplerStep(enc);
+                    if (dr_status != t.noErr) {
+                        io_pkts.* = produced;
+                        out_list.mBuffers[0].mDataByteSize = @intCast(total_written);
+                        return dr_status;
+                    }
+                    continue;
+                }
                 const input_proc = inInputDataProc orelse {
                     io_pkts.* = produced;
                     out_list.mBuffers[0].mDataByteSize = @intCast(total_written);
@@ -1628,5 +1895,126 @@ test "AudioConverterFillComplexBuffer encodes float32 and int16 streams with exa
         try std.testing.expectEqual(t.noErr, AudioConverterReset(conv));
         try std.testing.expectEqual(t.noErr, AudioConverterGetProperty(conv, t.kAudioConverterPrimeInfo, &prime_sz, &prime));
         try std.testing.expectEqual(@as(t.UInt32, 0), prime.trailingFrames);
+    }
+}
+
+test "CoreAudio compat: unsigned 24/32-bit LPCM, channel permutations, and r8brain resampling" {
+    // 1) Unsigned 24-bit (packed & aligned-high) and unsigned 32-bit LPCM decode cleanly.
+    const u24_zero = [_]u8{ 0x00, 0x00, 0x80 }; // 0x800000 -> 0.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), readSampleF32(&u24_zero, 24, 3, false, false, false, .little, false), 1e-6);
+    const u24_min = [_]u8{ 0x00, 0x00, 0x00 }; // 0 -> -1.0
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), readSampleF32(&u24_min, 24, 3, false, false, false, .little, false), 1e-6);
+    const u24_hi_zero = [_]u8{ 0x00, 0x00, 0x00, 0x80 }; // aligned-high 0x80000000 -> 0.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), readSampleF32(&u24_hi_zero, 24, 4, false, false, true, .little, false), 1e-6);
+    const u32_zero = [_]u8{ 0x00, 0x00, 0x00, 0x80 }; // 0x80000000 -> 0.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), readSampleF32(&u32_zero, 32, 4, false, false, false, .little, false), 1e-6);
+    const u32_min = [_]u8{ 0x00, 0x00, 0x00, 0x00 }; // 0 -> -1.0
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), readSampleF32(&u32_min, 32, 4, false, false, false, .little, false), 1e-6);
+
+    // 2) Multichannel layout permutations map CoreAudio MPEG order into WAVE/SMPTE order.
+    const perm_51_d = inputChannelPerm(t.kAudioChannelLayoutTag_MPEG_5_1_D, 6);
+    try std.testing.expect(!perm_51_d.is_identity);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 0, 5, 3, 4 }, perm_51_d.src_for_dst[0..6]);
+    const perm_51_a = inputChannelPerm(t.kAudioChannelLayoutTag_MPEG_5_1_A, 6);
+    try std.testing.expect(perm_51_a.is_identity);
+    const perm_71_b = inputChannelPerm(t.kAudioChannelLayoutTag_MPEG_7_1_B, 8);
+    try std.testing.expect(!perm_71_b.is_identity);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 0, 7, 5, 6, 3, 4 }, perm_71_b.src_for_dst[0..8]);
+    const perm_71_c = inputChannelPerm(t.kAudioChannelLayoutTag_MPEG_7_1_C, 8);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 6, 7, 4, 5 }, perm_71_c.src_for_dst[0..8]);
+
+    // 3) Automatic r8brain resampling: 9000 frames @ 96 kHz -> 4500 frames @ 48 kHz -> 7 packets, trailing = 556.
+    const F32Feed = struct {
+        samples: []const f32,
+        channels: usize,
+        pos_frames: usize = 0,
+
+        fn callback(
+            _: t.AudioConverterRef,
+            io_pkts: *t.UInt32,
+            io_data: *t.AudioBufferList,
+            _: ?*?*t.AudioStreamPacketDescription,
+            user_data: ?*anyopaque,
+        ) callconv(.c) t.OSStatus {
+            const self: *@This() = @ptrCast(@alignCast(user_data.?));
+            const total_frames = self.samples.len / self.channels;
+            if (self.pos_frames >= total_frames) {
+                io_pkts.* = 0;
+                io_data.mBuffers[0].mData = null;
+                io_data.mBuffers[0].mDataByteSize = 0;
+                return t.noErr;
+            }
+            const chunk = @min(@as(usize, io_pkts.*), total_frames - self.pos_frames);
+            const slice = self.samples[self.pos_frames * self.channels .. (self.pos_frames + chunk) * self.channels];
+            self.pos_frames += chunk;
+            io_pkts.* = @intCast(chunk);
+            io_data.mBuffers[0].mNumberChannels = @intCast(self.channels);
+            io_data.mBuffers[0].mData = @ptrCast(@constCast(slice.ptr));
+            io_data.mBuffers[0].mDataByteSize = @intCast(slice.len * @sizeOf(f32));
+            return t.noErr;
+        }
+    };
+
+    const src_96k: t.AudioStreamBasicDescription = .{
+        .mSampleRate = 96000.0,
+        .mFormatID = t.kAudioFormatLinearPCM,
+        .mFormatFlags = t.kAudioFormatFlagIsFloat | t.kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 8,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = 8,
+        .mChannelsPerFrame = 2,
+        .mBitsPerChannel = 32,
+    };
+    const dst_48k: t.AudioStreamBasicDescription = .{
+        .mSampleRate = 48000.0,
+        .mFormatID = t.kAudioFormatMPEG4AAC,
+        .mChannelsPerFrame = 2,
+    };
+    var conv: t.AudioConverterRef = null;
+    try std.testing.expectEqual(t.noErr, AudioConverterNew(&src_96k, &dst_48k, &conv));
+    defer _ = AudioConverterDispose(conv);
+
+    const in_frames: usize = 9000;
+    const pcm = try std.testing.allocator.alloc(f32, in_frames * 2);
+    defer std.testing.allocator.free(pcm);
+    for (0..in_frames) |f| {
+        const phase = 2.0 * std.math.pi * 1000.0 * @as(f32, @floatFromInt(f)) / 96000.0;
+        const v = 0.4 * @sin(phase);
+        pcm[f * 2 + 0] = v;
+        pcm[f * 2 + 1] = -v;
+    }
+
+    for (0..2) |_| {
+        var feed: F32Feed = .{ .samples = pcm, .channels = 2 };
+        var pkt_buf: [4096]u8 = undefined;
+        var pkt_count: usize = 0;
+        while (true) {
+            var n_pkts: t.UInt32 = 1;
+            var out_abl: t.AudioBufferList = .{
+                .mNumberBuffers = 1,
+                .mBuffers = .{.{
+                    .mNumberChannels = 2,
+                    .mDataByteSize = pkt_buf.len,
+                    .mData = &pkt_buf,
+                }},
+            };
+            var desc: [1]t.AudioStreamPacketDescription = undefined;
+            try std.testing.expectEqual(
+                t.noErr,
+                AudioConverterFillComplexBuffer(conv, &F32Feed.callback, &feed, &n_pkts, &out_abl, &desc),
+            );
+            if (n_pkts == 0) break;
+            pkt_count += n_pkts;
+        }
+        try std.testing.expectEqual(@as(usize, 7), pkt_count);
+
+        var prime: t.AudioConverterPrimeInfo = .{};
+        var prime_sz: t.UInt32 = @sizeOf(t.AudioConverterPrimeInfo);
+        try std.testing.expectEqual(t.noErr, AudioConverterGetProperty(conv, t.kAudioConverterPrimeInfo, &prime_sz, &prime));
+        try std.testing.expectEqual(@as(t.UInt32, 2112), prime.leadingFrames);
+        try std.testing.expectEqual(@as(t.UInt32, 556), prime.trailingFrames);
+
+        // Reset resampler and encoder cleanly for a second identical pass.
+        try std.testing.expectEqual(t.noErr, AudioConverterReset(conv));
     }
 }

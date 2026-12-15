@@ -1,12 +1,7 @@
-//! Runtime CPU feature detection and SIMD kernel dispatch table.
-//!
-//! Portable Zig `@Vector` kernels provide the baseline across x86-64 and AArch64.
-//! Architecture-specific specializations are added to `KernelTable` only when
-//! justified by `zig build bench -Doptimize=ReleaseFast` and assembly inspection.
+//! Runtime CPU feature detection for diagnostic reporting and SIMD tier selection.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const ops = @import("ops.zig");
 
 pub const CpuTier = enum {
     scalar_portable,
@@ -33,30 +28,6 @@ pub const CpuFeatures = struct {
     fma: bool = false,
     avx512f: bool = false,
     neon: bool = false,
-};
-
-pub const KernelTable = struct {
-    features: CpuFeatures,
-    mulWindow: *const fn (dst: []f32, src: []const f32, window: []const f32) void,
-    dotProduct: *const fn (a: []const f32, b: []const f32) f32,
-    complexPower: *const fn (dst_power: []f32, re: []const f32, im: []const f32) void,
-
-    pub fn detect() KernelTable {
-        const features = detectCpuFeatures();
-        return forFeatures(features);
-    }
-
-    pub fn forFeatures(features: CpuFeatures) KernelTable {
-        // Portable @Vector kernels compile directly to SSE2/AVX2/NEON depending
-        // on target CPU flags; dispatch slots allow dropping in specialized
-        // target-feature kernels later without changing callers.
-        return .{
-            .features = features,
-            .mulWindow = &ops.mulWindowVector,
-            .dotProduct = &ops.dotProductVector,
-            .complexPower = &ops.complexPowerVector,
-        };
-    }
 };
 
 pub fn detectCpuFeatures() CpuFeatures {
@@ -155,7 +126,7 @@ fn xgetbv0() u64 {
     return (@as(u64, edx) << 32) | @as(u64, eax);
 }
 
-test "runtime CPU detection produces a valid KernelTable" {
-    const kernels = KernelTable.detect();
-    try std.testing.expect(kernels.features.tier.name().len > 0);
+test "runtime CPU detection produces valid features" {
+    const features = detectCpuFeatures();
+    try std.testing.expect(features.tier.name().len > 0);
 }

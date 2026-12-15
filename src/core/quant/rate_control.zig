@@ -137,10 +137,29 @@ fn sfbCountForCutoff(tbl: sfb_tables.BandTable, sample_rate: u32, num_lines: u32
     return @intCast(std.math.clamp(count, 1, tbl.num_sfb));
 }
 
+/// Per-frame psychoacoustic and coding complexity features fed to `RateController`.
+pub const FrameComplexity = struct {
+    /// Total perceptual entropy across active channels.
+    total_pe: f32 = 0.0,
+    /// True when any channel uses `EIGHT_SHORT_SEQUENCE`.
+    has_short_window: bool = false,
+    /// Maximum temporal-masking attack estimate `[0.0, 1.0]` across active channels.
+    tf_estimate: f32 = 0.0,
+    /// Maximum pure-tone / LPC tonality `[0.0, 1.0]` across active channels.
+    tonality: f32 = 0.0,
+    /// Mean stereo bit-saving fraction `[0.0, 0.5]` from M/S + IS (`0.0` for mono).
+    stereo_saving: f32 = 0.0,
+    /// Fraction `[0.0, 1.0]` of active mid/high bands exhibiting flat broadband noise density.
+    spectral_density: f32 = 0.0,
+    /// True when the frame is effectively silent / below audible threshold.
+    is_silent: bool = false,
+};
+
 /// Bit-reservoir and frame-budget controller supporting `TVBR`, `CBR`, `ABR`, and `CVBR`.
 pub const RateController = struct {
     mode: config.BitrateMode,
     effective_channels: u8,
+    vbr_quality: f32,
     policy: BandwidthPolicy,
     /// Precomputed perceptual masking threshold multiplier (`10^(offset_db / 10)`).
     base_threshold_scale: f32,
@@ -156,6 +175,19 @@ pub const RateController = struct {
     /// Running totals for ABR/CVBR/CBR long-term rate convergence.
     frames_coded: u64 = 0,
     total_bits_coded: u64 = 0,
+    /// Active (non-silent) frame/bit counters for the ABR/CVBR silence-guarded drift servo.
+    abr_active_frames: u64 = 0,
+    abr_active_bits: u64 = 0,
+
+    /// Smoothed PE baseline, short-block run counter, and trellis warm-start predictors.
+    pe_ema: f32 = 0.0,
+    short_run_len: u16 = 0,
+    last_lambda_long: f32 = 0.0,
+    last_lambda_short: f32 = 0.0,
+    side_bits_ema_long: f32 = 0.0,
+    side_bits_ema_short: f32 = 0.0,
+    has_side_ema_long: bool = false,
+    has_side_ema_short: bool = false,
 
     pub fn init(cfg: config.ResolvedConfig) RateController {
         const policy = bandwidthPolicyForConfig(cfg);
@@ -190,6 +222,7 @@ pub const RateController = struct {
         return .{
             .mode = cfg.bitrate_mode,
             .effective_channels = eff_ch,
+            .vbr_quality = if (std.math.isFinite(cfg.vbr_quality)) std.math.clamp(cfg.vbr_quality, 0.0, 10.0) else 7.0,
             .policy = policy,
             .base_threshold_scale = std.math.pow(f32, 10.0, offset_db * 0.1),
             .avg_frame_bits = avg_bits,
@@ -203,6 +236,16 @@ pub const RateController = struct {
         self.reservoir_bits = self.max_reservoir_bits * 0.90;
         self.frames_coded = 0;
         self.total_bits_coded = 0;
+        self.abr_active_frames = 0;
+        self.abr_active_bits = 0;
+        self.pe_ema = 0.0;
+        self.short_run_len = 0;
+        self.last_lambda_long = 0.0;
+        self.last_lambda_short = 0.0;
+        self.side_bits_ema_long = 0.0;
+        self.side_bits_ema_short = 0.0;
+        self.has_side_ema_long = false;
+        self.has_side_ema_short = false;
     }
 
     pub const FrameBudget = struct {
@@ -214,18 +257,69 @@ pub const RateController = struct {
         high_bits: ?u32,
         /// Hard maximum bits allowed for this frame.
         max_bits: u32,
+        /// Previous-frame Lagrangian multiplier hint for warm-starting the trellis (`0` = none).
+        warm_lambda: f32 = 0.0,
+        /// Predicted variable side-info residual bits (`null` until EMA is primed).
+        side_bits_hint: ?i32 = null,
     };
 
-    /// Computes this frame's quantization acceptance band `[low_bits, high_bits]`
-    /// from the bit-reservoir fill ratio and whether any channel uses short blocks.
+    /// Backward-compatible wrapper around `planFrameComplex`.
     pub fn planFrame(self: *const RateController, pe: f32, has_short_window: bool) FrameBudget {
-        _ = pe;
+        return self.planFrameComplex(.{
+            .total_pe = pe,
+            .has_short_window = has_short_window,
+        });
+    }
+
+    /// Computes this frame's perceptual threshold scale, quantization acceptance band
+    /// `[low_bits, high_bits]`, and trellis warm-start hints from psychoacoustic complexity
+    /// and bit-reservoir state.
+    pub fn planFrameComplex(self: *const RateController, cx: FrameComplexity) FrameBudget {
+        const pe: f32 = if (std.math.isFinite(cx.total_pe) and cx.total_pe >= 0.0) cx.total_pe else 0.0;
+        const tf_est: f32 = if (std.math.isFinite(cx.tf_estimate)) std.math.clamp(cx.tf_estimate, 0.0, 1.0) else 0.0;
+        const tonality: f32 = if (std.math.isFinite(cx.tonality)) std.math.clamp(cx.tonality, 0.0, 1.0) else 0.0;
+        const density: f32 = if (std.math.isFinite(cx.spectral_density)) std.math.clamp(cx.spectral_density, 0.0, 1.0) else 0.0;
+        const stereo_saving: f32 = if (std.math.isFinite(cx.stereo_saving)) std.math.clamp(cx.stereo_saving, 0.0, 0.5) else 0.0;
+
+        const warm_lam: f32 = if (cx.has_short_window) self.last_lambda_short else self.last_lambda_long;
+        const side_hint: ?i32 = if (cx.has_short_window)
+            (if (self.has_side_ema_short) @as(i32, @intFromFloat(@round(self.side_bits_ema_short))) else null)
+        else
+            (if (self.has_side_ema_long) @as(i32, @intFromFloat(@round(self.side_bits_ema_long))) else null);
+
         switch (self.mode) {
-            .tvbr => return .{
-                .threshold_scale = self.base_threshold_scale,
-                .low_bits = null,
-                .high_bits = null,
-                .max_bits = self.max_frame_bits,
+            .tvbr => {
+                // Near-zero-mean perceptual complexity modulation:
+                // - Tighten slightly on isolated transients (damped across sustained short runs)
+                //   and high-tonality pure harmonic passages.
+                // - Relax gently on dense broadband noise / applause and silent passages so
+                //   corpus mean bitrate stays tightly calibrated without perceptual loss.
+                var delta_db: f32 = 0.0;
+                const transient_strength: f32 = @max(tf_est, if (cx.has_short_window) @as(f32, 0.65) else @as(f32, 0.0));
+                if (transient_strength > 0.35) {
+                    const run_damp: f32 = 1.0 / (1.0 + 0.5 * @as(f32, @floatFromInt(self.short_run_len)));
+                    delta_db -= ((transient_strength - 0.35) / 0.65) * 0.60 * run_damp;
+                }
+                if (!cx.has_short_window and tonality > 0.78) {
+                    delta_db -= ((tonality - 0.78) / 0.22) * 0.40;
+                }
+                if (density > 0.72 and tonality < 0.35) {
+                    const archival_fade: f32 = std.math.clamp((10.0 - self.vbr_quality) / 2.5, 0.25, 1.0);
+                    delta_db += ((density - 0.72) / 0.28) * 0.55 * archival_fade;
+                }
+                if (cx.is_silent) {
+                    delta_db += 0.50;
+                }
+                delta_db = std.math.clamp(delta_db, -0.80, 0.75);
+                const scale = self.base_threshold_scale * std.math.pow(f32, 10.0, delta_db * 0.1);
+                return .{
+                    .threshold_scale = scale,
+                    .low_bits = null,
+                    .high_bits = null,
+                    .max_bits = self.max_frame_bits,
+                    .warm_lambda = warm_lam,
+                    .side_bits_hint = side_hint,
+                };
             },
             .cbr, .abr, .cvbr => {
                 const r: f64 = if (self.max_reservoir_bits > 1.0)
@@ -233,7 +327,7 @@ pub const RateController = struct {
                 else
                     0.5;
 
-                const low_frac: f64 = if (has_short_window) blk: {
+                var low_frac: f64 = if (cx.has_short_window) blk: {
                     const r_lo = std.math.clamp(r, 0.10, 0.75);
                     break :blk 0.60 - (r_lo - 0.10) * ((0.60 - 0.05) / (0.75 - 0.10));
                 } else blk: {
@@ -241,7 +335,7 @@ pub const RateController = struct {
                     break :blk 0.70 - (r_lo - 0.20) * ((0.70 - 0.05) / (0.95 - 0.20));
                 };
 
-                const high_frac: f64 = if (has_short_window) blk: {
+                var high_frac: f64 = if (cx.has_short_window) blk: {
                     const r_hi = std.math.clamp(r, 0.05, 0.75);
                     break :blk -0.02 + (r_hi - 0.05) * ((0.50 - (-0.02)) / (0.75 - 0.05));
                 } else blk: {
@@ -249,15 +343,49 @@ pub const RateController = struct {
                     break :blk -0.04 + (r_hi - 0.10) * ((0.40 - (-0.04)) / (0.95 - 0.10));
                 };
 
+                const pe_ratio: f64 = if (self.pe_ema > 50.0 and pe > 0.0)
+                    std.math.clamp(@as(f64, pe / self.pe_ema), 0.55, 1.65)
+                else
+                    1.0;
+                const is_dense_noise = density > 0.84 and tonality < 0.25;
+
+                // Isolated transient reservoir boost (damped on sustained short-block runs).
+                if ((cx.has_short_window or tf_est > 0.45) and r > 0.25 and self.short_run_len <= 2 and !is_dense_noise) {
+                    const damp: f64 = 1.0 - 0.30 * @as(f64, @floatFromInt(self.short_run_len));
+                    high_frac = @min(high_frac + 0.08 * damp, 0.58);
+                } else if (!cx.has_short_window and pe_ratio > 1.15 and r > 0.30 and !is_dense_noise) {
+                    high_frac = @min(high_frac + (pe_ratio - 1.15) * 0.08, 0.45);
+                }
+
+                // Easy / silent / strong-M/S-collapse frames relax the lower floor so the
+                // reservoir refills naturally for upcoming transients.
+                if (cx.is_silent or pe_ratio < 0.78) {
+                    const easy_boost: f64 = if (cx.is_silent) 0.10 else (0.78 - pe_ratio) * 0.12;
+                    low_frac = @min(low_frac + easy_boost, 0.80);
+                }
+                if (self.policy.effective_per_ch_bps < 56000 and stereo_saving > 0.18) {
+                    low_frac = @min(low_frac + 0.04, 0.80);
+                }
+
+                // Dense broadband noise / applause guard: only trim reservoir borrowing once
+                // the reservoir dips below 45% so true applause preserves emergency transient headroom
+                // without starving dense music when the reservoir is healthy.
+                if (is_dense_noise and r < 0.45 and high_frac > 0.0) {
+                    high_frac *= 0.82;
+                }
+
                 const high_allow = @min(high_frac * self.max_reservoir_bits, self.reservoir_bits * 0.90);
                 const low_allow = @min(low_frac * self.max_reservoir_bits, @max(0.0, self.max_reservoir_bits - self.reservoir_bits));
 
                 var available_bits: f64 = self.avg_frame_bits;
                 if (self.mode == .abr or self.mode == .cvbr) {
-                    // Gentle long-term drift correction in f64 keeps ABR/CVBR tightly on target.
-                    if (self.frames_coded > 4) {
-                        const expected_total = self.avg_frame_bits * @as(f64, @floatFromInt(self.frames_coded));
-                        const actual_total: f64 = @floatFromInt(self.total_bits_coded);
+                    // Silence-guarded long-term drift correction in f64 keeps ABR/CVBR tightly
+                    // on target without creating post-silence bitrate overshoot spikes.
+                    const ref_frames = if (self.abr_active_frames > 4) self.abr_active_frames else self.frames_coded;
+                    const ref_bits = if (self.abr_active_frames > 4) self.abr_active_bits else self.total_bits_coded;
+                    if (ref_frames > 4) {
+                        const expected_total = self.avg_frame_bits * @as(f64, @floatFromInt(ref_frames));
+                        const actual_total: f64 = @floatFromInt(ref_bits);
                         const error_bits = expected_total - actual_total;
                         const drift_adj = std.math.clamp(
                             error_bits * 0.08,
@@ -268,15 +396,22 @@ pub const RateController = struct {
                     }
                 }
 
+                // Keep `threshold_scale` anchored to `base_threshold_scale` in CBR/ABR/CVBR so
+                // M/S, IS, and band-activity gating stay rock-steady while `available_bits` and
+                // reservoir corridors handle rate adaptation cleanly.
+                const scale: f32 = self.base_threshold_scale;
+
                 const max_frame_f64: f64 = @floatFromInt(self.max_frame_bits);
                 const high_f64 = std.math.clamp(@round(available_bits + high_allow), 64.0, max_frame_f64);
                 const low_f64 = std.math.clamp(@round(available_bits - low_allow), 0.0, high_f64);
 
                 return .{
-                    .threshold_scale = self.base_threshold_scale,
+                    .threshold_scale = scale,
                     .low_bits = @intFromFloat(low_f64),
                     .high_bits = @intFromFloat(high_f64),
                     .max_bits = self.max_frame_bits,
+                    .warm_lambda = warm_lam,
+                    .side_bits_hint = side_hint,
                 };
             },
         }
@@ -296,13 +431,65 @@ pub const RateController = struct {
         return @min(@as(u32, @intFromFloat(clamped)), headroom);
     }
 
-    /// Updates reservoir and long-term bitrate accounting after a frame is coded.
+    /// Backward-compatible wrapper around `recordFrameOutcome`.
     pub fn recordFrameBits(self: *RateController, coded_bits: u32) void {
+        self.recordFrameOutcome(coded_bits, .{}, 0.0, null);
+    }
+
+    /// Updates bit reservoir, long-term rate servo, complexity baselines, and trellis warm-start
+    /// predictors after a frame is coded.
+    pub fn recordFrameOutcome(
+        self: *RateController,
+        coded_bits: u32,
+        cx: FrameComplexity,
+        final_lambda: f32,
+        side_bits: ?i32,
+    ) void {
         self.frames_coded += 1;
         self.total_bits_coded += coded_bits;
         if (self.mode != .tvbr) {
             const delta = self.avg_frame_bits - @as(f64, @floatFromInt(coded_bits));
             self.reservoir_bits = std.math.clamp(self.reservoir_bits + delta, 0.0, self.max_reservoir_bits);
+        }
+
+        // Update active ABR/CVBR counters (silence-guarded).
+        const coded_f64: f64 = @floatFromInt(coded_bits);
+        const active_frame = !cx.is_silent or (coded_f64 >= self.avg_frame_bits * 0.25);
+        if (active_frame) {
+            self.abr_active_frames += 1;
+            self.abr_active_bits += coded_bits;
+        }
+
+        // Update smoothed PE baseline on active frames.
+        const pe: f32 = if (std.math.isFinite(cx.total_pe) and cx.total_pe > 0.0) cx.total_pe else 0.0;
+        if (!cx.is_silent and pe > 0.0) {
+            self.pe_ema = if (self.pe_ema <= 0.0) pe else self.pe_ema * 0.92 + pe * 0.08;
+        }
+
+        // Track consecutive short-block run length.
+        if (cx.has_short_window) {
+            self.short_run_len = @min(self.short_run_len + 1, 64);
+        } else {
+            self.short_run_len = 0;
+        }
+
+        // Update trellis warm-start lambda and side-bits EMAs per window type.
+        if (final_lambda > 0.0 and std.math.isFinite(final_lambda)) {
+            if (cx.has_short_window) {
+                self.last_lambda_short = final_lambda;
+            } else {
+                self.last_lambda_long = final_lambda;
+            }
+        }
+        if (side_bits) |sb| {
+            const sb_f: f32 = @floatFromInt(std.math.clamp(sb, -128, 2048));
+            if (cx.has_short_window) {
+                self.side_bits_ema_short = if (!self.has_side_ema_short) sb_f else self.side_bits_ema_short * 0.75 + sb_f * 0.25;
+                self.has_side_ema_short = true;
+            } else {
+                self.side_bits_ema_long = if (!self.has_side_ema_long) sb_f else self.side_bits_ema_long * 0.75 + sb_f * 0.25;
+                self.has_side_ema_long = true;
+            }
         }
     }
 
@@ -480,4 +667,70 @@ test "RateController computes CBR reservoir fill bits on quiet frames and preser
     try std.testing.expect(nan_budget.low_bits != null and nan_budget.high_bits != null);
     try std.testing.expect(nan_budget.low_bits.? <= nan_budget.high_bits.?);
     try std.testing.expect(nan_budget.high_bits.? <= nan_budget.max_bits);
+}
+
+test "RateController Phase 7 complexity modulation, applause guard, ABR silence guard, and warm-start hints" {
+    // 1. TVBR complexity modulation: isolated transient & pure tone tighten; dense noise relaxes.
+    const cfg_tvbr = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+    }).validate();
+    var rc_tvbr = RateController.init(cfg_tvbr);
+    const neutral = rc_tvbr.planFrameComplex(.{ .total_pe = 1500.0 });
+    const transient = rc_tvbr.planFrameComplex(.{ .total_pe = 2200.0, .has_short_window = true, .tf_estimate = 0.85 });
+    const tonal = rc_tvbr.planFrameComplex(.{ .total_pe = 1400.0, .tonality = 0.95 });
+    const applause = rc_tvbr.planFrameComplex(.{ .total_pe = 2000.0, .spectral_density = 0.92, .tonality = 0.10 });
+    try std.testing.expect(transient.threshold_scale < neutral.threshold_scale);
+    try std.testing.expect(tonal.threshold_scale < neutral.threshold_scale);
+    try std.testing.expect(applause.threshold_scale > neutral.threshold_scale);
+
+    // Sustained short-block runs damp the transient tightening.
+    rc_tvbr.short_run_len = 4;
+    const sustained_short = rc_tvbr.planFrameComplex(.{ .total_pe = 2200.0, .has_short_window = true, .tf_estimate = 0.85 });
+    try std.testing.expect(sustained_short.threshold_scale > transient.threshold_scale);
+
+    // 2. CBR dense-noise applause guard trims reservoir spending when reservoir is below 45%.
+    const cfg_cbr = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 96_000,
+    }).validate();
+    var rc_cbr = RateController.init(cfg_cbr);
+    rc_cbr.reservoir_bits = rc_cbr.max_reservoir_bits * 0.35;
+    const cbr_music = rc_cbr.planFrameComplex(.{ .total_pe = 2000.0, .spectral_density = 0.30, .tonality = 0.60 });
+    const cbr_applause = rc_cbr.planFrameComplex(.{ .total_pe = 2000.0, .spectral_density = 0.92, .tonality = 0.12 });
+    try std.testing.expect(cbr_applause.high_bits.? < cbr_music.high_bits.?);
+
+    // 3. ABR silence guard prevents silent frames from corrupting active-frame servo counters.
+    const cfg_abr = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .abr,
+        .bitrate_bps = 128_000,
+    }).validate();
+    var rc_abr = RateController.init(cfg_abr);
+    for (0..10) |_| {
+        rc_abr.recordFrameOutcome(48, .{ .total_pe = 0.0, .is_silent = true }, 0.0, null);
+    }
+    try std.testing.expectEqual(@as(u64, 10), rc_abr.frames_coded);
+    try std.testing.expectEqual(@as(u64, 0), rc_abr.abr_active_frames);
+    try std.testing.expectEqual(@as(u64, 0), rc_abr.abr_active_bits);
+
+    // 4. Warm-start lambda and side-bits EMA track separately for long and short windows and clear on reset.
+    rc_abr.recordFrameOutcome(2700, .{ .total_pe = 1600.0, .has_short_window = false }, 0.42, 84);
+    rc_abr.recordFrameOutcome(3200, .{ .total_pe = 2100.0, .has_short_window = true }, 0.88, 120);
+    const b_long = rc_abr.planFrameComplex(.{ .total_pe = 1600.0, .has_short_window = false });
+    const b_short = rc_abr.planFrameComplex(.{ .total_pe = 2100.0, .has_short_window = true });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.42), b_long.warm_lambda, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.88), b_short.warm_lambda, 1e-6);
+    try std.testing.expectEqual(@as(?i32, 84), b_long.side_bits_hint);
+    try std.testing.expectEqual(@as(?i32, 120), b_short.side_bits_hint);
+
+    rc_abr.reset();
+    const b_reset = rc_abr.planFrameComplex(.{ .total_pe = 1600.0, .has_short_window = false });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), b_reset.warm_lambda, 1e-6);
+    try std.testing.expectEqual(@as(?i32, null), b_reset.side_bits_hint);
 }

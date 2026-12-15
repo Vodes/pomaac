@@ -33,6 +33,7 @@ pub const Error = error{
 pub const Resampler = struct {
     handle: *Handle,
     src_rate: u32,
+    src_rate_f64: f64,
     dst_rate: u32,
     channels: u8,
     max_in_frames: usize,
@@ -41,8 +42,9 @@ pub const Resampler = struct {
     initial_skip_remaining: u64 = 0,
 
     pub fn init(src_rate: u32, dst_rate: u32, max_in_frames: usize, channels: u8) Error!Resampler {
+        const src_f64: f64 = @floatFromInt(src_rate);
         const handle = pomaac_r8b_create(
-            @floatFromInt(src_rate),
+            src_f64,
             @floatFromInt(dst_rate),
             max_in_frames,
             channels,
@@ -50,6 +52,30 @@ pub const Resampler = struct {
         return .{
             .handle = handle,
             .src_rate = src_rate,
+            .src_rate_f64 = src_f64,
+            .dst_rate = dst_rate,
+            .channels = channels,
+            .max_in_frames = max_in_frames,
+            .initial_skip_remaining = pomaac_r8b_latency_samples(handle),
+        };
+    }
+
+    pub fn initF64(src_rate: f64, dst_rate: u32, max_in_frames: usize, channels: u8) Error!Resampler {
+        if (!std.math.isFinite(src_rate) or src_rate <= 0.0 or dst_rate == 0) return error.InitFailed;
+        const rounded = @round(src_rate);
+        if (@abs(src_rate - rounded) <= 1e-6 and rounded >= 1.0 and rounded <= @as(f64, std.math.maxInt(u32))) {
+            return init(@intFromFloat(rounded), dst_rate, max_in_frames, channels);
+        }
+        const handle = pomaac_r8b_create(
+            src_rate,
+            @floatFromInt(dst_rate),
+            max_in_frames,
+            channels,
+        ) orelse return error.InitFailed;
+        return .{
+            .handle = handle,
+            .src_rate = 0,
+            .src_rate_f64 = src_rate,
             .dst_rate = dst_rate,
             .channels = channels,
             .max_in_frames = max_in_frames,
@@ -99,7 +125,12 @@ pub const Resampler = struct {
 
     /// Expected total output frame count for all input frames processed so far.
     pub fn expectedOutFrames(self: *const Resampler) u64 {
-        return expectedOutFramesFor(self.total_in_frames, self.src_rate, self.dst_rate);
+        if (self.src_rate != 0) {
+            return expectedOutFramesFor(self.total_in_frames, self.src_rate, self.dst_rate);
+        }
+        if (self.total_in_frames == 0 or self.src_rate_f64 <= 0.0 or self.dst_rate == 0) return 0;
+        const expected = @round(@as(f64, @floatFromInt(self.total_in_frames)) * @as(f64, @floatFromInt(self.dst_rate)) / self.src_rate_f64);
+        return if (expected > 0.0 and std.math.isFinite(expected)) @intFromFloat(expected) else 0;
     }
 
     fn applyInitialSkip(self: *Resampler, out_pcm: []f32, produced: usize) usize {
@@ -146,7 +177,11 @@ pub const Resampler = struct {
         if (out_cap == 0) return error.ProcessFailed;
 
         const remaining = target - self.total_out_frames;
-        const ratio_ceil: usize = @intCast((@as(u64, self.src_rate) + @as(u64, self.dst_rate) - 1) / @as(u64, self.dst_rate));
+        const src_ceil_u64: u64 = if (self.src_rate != 0)
+            self.src_rate
+        else
+            @intFromFloat(@ceil(self.src_rate_f64));
+        const ratio_ceil: usize = @intCast((src_ceil_u64 + @as(u64, self.dst_rate) - 1) / @as(u64, self.dst_rate));
         const priming_chunks: usize = (self.inLenBeforeOutStart() + self.max_in_frames - 1) / self.max_in_frames;
         const max_empty_iters: usize = priming_chunks + ratio_ceil + 16;
 

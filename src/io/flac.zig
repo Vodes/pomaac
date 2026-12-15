@@ -122,9 +122,8 @@ pub const FlacReader = struct {
     ctx: *DecodeContext,
 
     pub fn openFile(allocator: std.mem.Allocator, path_z: [:0]const u8, tags: *meta.TagSet) Error!FlacReader {
-        const decoder = c.FLAC__stream_decoder_new() orelse return error.InitFailed;
-        errdefer c.FLAC__stream_decoder_delete(decoder);
-
+        // Allocate `ctx` before `decoder` so LIFO `errdefer` tears down the decoder
+        // before freeing the `client_data` context it references.
         const ctx = allocator.create(DecodeContext) catch return error.OutOfMemory;
         errdefer allocator.destroy(ctx);
         ctx.* = .{
@@ -132,6 +131,9 @@ pub const FlacReader = struct {
             .tags = tags,
         };
         errdefer ctx.pcm_queue.deinit(allocator);
+
+        const decoder = c.FLAC__stream_decoder_new() orelse return error.InitFailed;
+        errdefer c.FLAC__stream_decoder_delete(decoder);
 
         _ = c.FLAC__stream_decoder_set_metadata_respond(decoder, c.FLAC__METADATA_TYPE_VORBIS_COMMENT);
         _ = c.FLAC__stream_decoder_set_metadata_respond(decoder, c.FLAC__METADATA_TYPE_PICTURE);
@@ -147,8 +149,13 @@ pub const FlacReader = struct {
         if (status != c.FLAC__STREAM_DECODER_INIT_STATUS_OK) {
             return error.OpenFailed;
         }
+        errdefer _ = c.FLAC__stream_decoder_finish(decoder);
 
-        if (c.FLAC__stream_decoder_process_until_end_of_metadata(decoder) == 0 or ctx.had_error) {
+        if (c.FLAC__stream_decoder_process_until_end_of_metadata(decoder) == 0 or
+            ctx.had_error or
+            ctx.info.channels == 0 or
+            ctx.info.sample_rate == 0)
+        {
             return error.DecodeFailed;
         }
 
@@ -267,6 +274,7 @@ pub const FlacReader = struct {
             },
             c.FLAC__METADATA_TYPE_VORBIS_COMMENT => {
                 const vc = md.data.vorbis_comment;
+                if (vc.comments == null) return;
                 for (0..vc.num_comments) |i| {
                     const entry = vc.comments[i];
                     if (entry.entry == null or entry.length == 0) continue;

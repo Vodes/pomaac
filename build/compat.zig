@@ -12,6 +12,7 @@ pub fn build(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
     libpomaac_mod: *std.Build.Module,
+    resample_mod: *std.Build.Module,
 ) CompatArtifacts {
     const is_windows = target.result.os.tag == .windows;
 
@@ -36,6 +37,7 @@ pub fn build(
         .link_libc = true,
         .imports = &.{
             .{ .name = "libpomaac", .module = libpomaac_mod },
+            .{ .name = "resample", .module = resample_mod },
         },
     });
     at_mod.linkLibrary(cf_dll);

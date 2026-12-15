@@ -129,6 +129,12 @@ fn decodeBytesToUtf16(bytes: []const u8, encoding: CFStringEncoding) ?[]u16 {
             for (bytes, 0..) |b, i| out[i] = b;
             break :blk out;
         },
+        kCFStringEncodingMacRoman => blk: {
+            // Preserve ASCII verbatim; map high bytes to ISO-Latin-1 code points rather than failing UTF-8 decode.
+            const out = alloc.alloc(u16, bytes.len) catch return null;
+            for (bytes, 0..) |b, i| out[i] = b;
+            break :blk out;
+        },
         kCFStringEncodingUTF8 => std.unicode.utf8ToUtf16LeAlloc(alloc, bytes) catch null,
         else => std.unicode.utf8ToUtf16LeAlloc(alloc, bytes) catch null,
     };
@@ -366,7 +372,10 @@ pub export fn CFStringGetCString(
             return 1;
         },
         else => {
-            const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, s.utf16) catch return 0;
+            const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, s.utf16) catch {
+                dst[0] = 0;
+                return 0;
+            };
             defer alloc.free(utf8);
             if (utf8.len + 1 > cap) {
                 dst[0] = 0;

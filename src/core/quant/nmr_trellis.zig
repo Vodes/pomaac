@@ -16,6 +16,7 @@ const frame = @import("../bitstream/frame.zig");
 const sections = @import("sections.zig");
 const simd = @import("../simd/ops.zig");
 const quantizer = @import("quantizer.zig");
+const pns = @import("pns.zig");
 
 const max_grouped_sfb = quantizer.max_grouped_sfb;
 const nmr_max_cand = quantizer.nmr_max_cand;
@@ -27,6 +28,7 @@ const NmrSlot = struct {
     max_sfb: usize = 0,
     is_short: bool = false,
     has_is: bool = false,
+    has_pns: bool = false,
     n_bnd: usize = 0,
     n_act: usize = 0,
     bidx: [max_grouped_sfb]u8 = @splat(0),
@@ -108,6 +110,7 @@ inline fn geomMeanF32(a: f32, b: f32) f32 {
 fn buildNmrBandCurve(
     scratch: *ChannelQuantScratch,
     slot_band: usize,
+    band_idx: usize,
     win_base: usize,
     g_len: usize,
     start: usize,
@@ -120,6 +123,8 @@ fn buildNmrBandCurve(
     reuse_nd: f32,
     reuse_nb: u16,
 ) u8 {
+    const peak_pow34 = scratch.band_peak_pow34[band_idx];
+    const band_energy = scratch.band_energy[band_idx];
     var n_cand: usize = 0;
     var sf_i: u32 = lo_sf;
     while (sf_i <= max_nz_sf and n_cand < nmr_max_cand) : (sf_i += step) {
@@ -132,7 +137,16 @@ fn buildNmrBandCurve(
                 continue;
             }
         }
-        const rd = quantizer.evalBandRateDistortion(true, true, scratch, win_base, g_len, start, end, sf_u8);
+        const rd = quantizer.evalBandRateDistortionWithPeak(
+            scratch,
+            win_base,
+            g_len,
+            start,
+            end,
+            sf_u8,
+            peak_pow34,
+            band_energy,
+        );
         if (rd.max_abs == 0 and n_cand > 0) break;
         const nd = rd.dist * inv_thr_eff;
         scratch.cand_nd[slot_band][n_cand] = if (std.math.isFinite(nd)) @min(nd, 1e30) else 1e30;
@@ -227,7 +241,7 @@ fn nmrSetupChannel(
             }
 
             const hf_db = nmrHfTaperDb(start, is_short, input.sample_rate, input.per_ch_bps, has_rate_band);
-            const hf_mul: f32 = if (hf_db > 0.0) std.math.pow(f32, 10.0, hf_db * 0.1) else 1.0;
+            const hf_mul: f32 = if (hf_db > 0.0) @exp2(hf_db * 0.33219280948873623) else 1.0;
             // Waterfilling width correction: in `sum(w_b * D_b/T_b + lam * R_b)`, since
             // `dD_b/dR_b = -(2*ln2 / N_b) * D_b`, weighting by `N_b` makes every band
             // converge to uniform `D_b / T_b = lam / (2*ln2)` regardless of SFB width (4..32 lines).
@@ -237,7 +251,7 @@ fn nmrSetupChannel(
             else if (law_blend <= 0.0)
                 1.0
             else
-                std.math.pow(f32, n_lines_f, law_blend);
+                @exp2(law_blend * @log2(n_lines_f));
             const thr_eff_raw: f32 = if (law_blend >= 1.0)
                 @max(thr_scaled * hf_mul, 1e-12)
             else blk: {
@@ -257,22 +271,35 @@ fn nmrSetupChannel(
             else
                 @as(i32, min_sf);
 
-            // TVBR (`direct_fine`): single fine window `[sf_est - 3, sf_est + 4]` (<= 8 candidates).
-            // Low-bitrate CBR/ABR (`law_blend < 0.5`): low/mid bands (< 4 kHz) reach `min_sf` so
-            // loudness-weighted allocation can fund full bass/mid clarity, while HF bands stay
-            // anchored near `[sf_est - 12, max_nz_sf]` to avoid evaluating unreachable fine SFs.
+            // TVBR (`direct_fine`): single fine window `[sf_est - 2, sf_est + 4]` (<= 7 candidates).
+            // Low-bitrate CBR/ABR (`<= 40k/ch`): bass/mid (< 4 kHz) reaches `min_sf` for the
+            // loudness-weighted allocation law while capping the unreachable coarse tail at
+            // `sf_est + 24`, and HF (>= 4 kHz) anchors at `[sf_est - 6, max_nz_sf]`.
+            // Mid/high-bitrate CBR/ABR (`> 40k/ch`): tight asymmetric brackets around `sf_est`.
             const band_freq_hz: f32 = @as(f32, @floatFromInt(start)) *
                 (@as(f32, @floatFromInt(input.sample_rate)) * 0.5 / (if (is_short) @as(f32, 128.0) else @as(f32, 1024.0)));
             const pass1_lo_i: i32 = if (direct_fine)
-                @max(@as(i32, min_sf), sf_est_i - 3)
-            else if (law_blend < 0.5 and band_freq_hz < 4000.0)
+                @max(@as(i32, min_sf), sf_est_i - 2)
+            else if (input.per_ch_bps <= 40000 and band_freq_hz < 4000.0)
                 @as(i32, min_sf)
+            else if (input.per_ch_bps <= 40000)
+                @max(@as(i32, min_sf), sf_est_i - 6)
+            else if (law_blend < 0.5 and band_freq_hz < 4000.0)
+                @max(@as(i32, min_sf), sf_est_i - 20)
+            else if (law_blend < 0.5)
+                @max(@as(i32, min_sf), sf_est_i - 10)
             else
                 @max(@as(i32, min_sf), sf_est_i - 12);
             const pass1_hi_i: i32 = if (direct_fine)
                 @min(@as(i32, max_nz_sf), sf_est_i + 4)
+            else if (input.per_ch_bps <= 40000 and band_freq_hz < 4000.0)
+                @min(@as(i32, max_nz_sf), sf_est_i + 24)
+            else if (input.per_ch_bps <= 40000)
+                @as(i32, max_nz_sf)
+            else if (band_freq_hz < 4000.0)
+                @min(@as(i32, max_nz_sf), sf_est_i + 24)
             else
-                @as(i32, max_nz_sf);
+                @min(@as(i32, max_nz_sf), sf_est_i + 30);
             const pass1_lo: u8 = @intCast(@min(pass1_lo_i, pass1_hi_i));
             const pass1_hi: u8 = @intCast(@max(pass1_lo_i, pass1_hi_i));
 
@@ -280,6 +307,7 @@ fn nmrSetupChannel(
             const n_cand = buildNmrBandCurve(
                 scratch,
                 sb,
+                idx,
                 win_base,
                 g_len,
                 start,
@@ -329,6 +357,18 @@ fn nmrSetupChannel(
     return true;
 }
 
+const sf_len_f32: [121]f32 = blk: {
+    var tbl: [121]f32 = undefined;
+    for (0..121) |i| tbl[i] = @floatFromInt(huffman.scalefactor_lengths[i]);
+    break :blk tbl;
+};
+
+const sf_len_rev_f32: [121]f32 = blk: {
+    var tbl: [121]f32 = undefined;
+    for (0..121) |i| tbl[120 - i] = @floatFromInt(huffman.scalefactor_lengths[i]);
+    break :blk tbl;
+};
+
 fn nmrEvalSlots(
     slots: []NmrSlot,
     scratches: []const ChannelQuantScratch,
@@ -337,11 +377,17 @@ fn nmrEvalSlots(
 ) u32 {
     var lamsf: [121]f32 = undefined;
     var lamsf_rev: [121]f32 = undefined;
-    for (0..121) |i| {
-        const c = lam * @as(f32, @floatFromInt(huffman.scalefactor_lengths[i]));
-        lamsf[i] = c;
-        lamsf_rev[120 - i] = c;
+    const lam8: simd.F32x8 = @splat(lam);
+    var idx_l: usize = 0;
+    while (idx_l + 8 <= 121) : (idx_l += 8) {
+        const v: simd.F32x8 = sf_len_f32[idx_l..][0..8].*;
+        const vr: simd.F32x8 = sf_len_rev_f32[idx_l..][0..8].*;
+        lamsf[idx_l..][0..8].* = v * lam8;
+        lamsf_rev[idx_l..][0..8].* = vr * lam8;
     }
+    lamsf[120] = sf_len_f32[120] * lam;
+    lamsf_rev[120] = sf_len_rev_f32[120] * lam;
+    const lamsf_s6_rev: [6][21]f32 = if (step == 6) simd.buildLamsfStep6Rev(&lamsf) else undefined;
 
     var total_bits: u32 = 0;
     var dp: [nmr_max_cand]f32 = undefined;
@@ -364,22 +410,42 @@ fn nmrEvalSlots(
             const nc: usize = slot.bnc[b];
             const pnc: usize = slot.bnc[pb];
             @memcpy(dpp[0..pnc], dp[0..pnc]);
-            for (0..nc) |o| {
-                node[o] = sc.cand_nd[b][o] + lam * @as(f32, @floatFromInt(sc.cand_nb[b][o]));
+            var o_idx: usize = 0;
+            while (o_idx + 8 <= nc) : (o_idx += 8) {
+                const nd_v: simd.F32x8 = sc.cand_nd[b][o_idx..][0..8].*;
+                const nb_u16: @Vector(8, u16) = sc.cand_nb[b][o_idx..][0..8].*;
+                const nb_f: simd.F32x8 = @floatFromInt(nb_u16);
+                node[o_idx..][0..8].* = @mulAdd(simd.F32x8, lam8, nb_f, nd_v);
+            }
+            while (o_idx < nc) : (o_idx += 1) {
+                node[o_idx] = @mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b][o_idx]), sc.cand_nd[b][o_idx]);
             }
             const base: i32 = @as(i32, slot.blo[b]) - @as(i32, slot.blo[pb]);
-            simd.nmrTrellisStep(
-                dp[0..nc],
-                bp[k][0..nc],
-                dpp[0..pnc],
-                node[0..nc],
-                &lamsf,
-                &lamsf_rev,
-                nc,
-                pnc,
-                base,
-                step,
-            );
+            if (step == 6) {
+                simd.nmrTrellisStep6(
+                    dp[0..nc],
+                    bp[k][0..nc],
+                    dpp[0..pnc],
+                    node[0..nc],
+                    &lamsf_s6_rev,
+                    nc,
+                    pnc,
+                    base,
+                );
+            } else {
+                simd.nmrTrellisStep(
+                    dp[0..nc],
+                    bp[k][0..nc],
+                    dpp[0..pnc],
+                    node[0..nc],
+                    &lamsf,
+                    &lamsf_rev,
+                    nc,
+                    pnc,
+                    base,
+                    step,
+                );
+            }
         }
 
         const blast = slot.act[slot.n_act - 1];
@@ -479,6 +545,7 @@ fn nmrSolveSlotsBits(
     lo_init: f32,
     hi_init: f32,
     iters: usize,
+    tol_bits: u32,
 ) struct { lam: f32, trellis_bits: u32 } {
     var lo_l: f32 = @max(lo_init, 1e-12);
     var hi_l: f32 = @max(hi_init, lo_l * 1.01);
@@ -488,6 +555,7 @@ fn nmrSolveSlotsBits(
     for (0..iters) |it| {
         lam = geomMeanF32(lo_l, hi_l);
         bits = nmrEvalSlots(slots, scratches, step, lam);
+        if (bits <= dest_bits and bits + tol_bits >= dest_bits) break;
         if (it + 1 == iters) break;
         if (bits > dest_bits) {
             lo_l = lam;
@@ -606,27 +674,30 @@ fn refineCommittedBandRdo(
         var n_remaining_nz: usize = 0;
         var delta_dist: f32 = 0.0;
 
-        for (0..count) |i| {
-            const q = q_buf[i];
-            if (q == 0) continue;
-            if (q == 1 or q == -1) {
-                const w = i / width;
-                const k = start + (i % width);
-                const idx_line = (win_base + w) * 128 + k;
-                const scaled = scratch.abs_pow34[idx_line] * inv_gain;
-                if (scaled < 0.78) {
-                    const abs_x = scratch.abs_spec[idx_line];
-                    const d_old = abs_x - gain;
-                    const dd = abs_x * abs_x - d_old * d_old;
-                    if (dd * inv_thr_eff < lam * 2.5) {
-                        q_try[i] = 0;
-                        delta_dist += dd;
-                        n_pruned += 1;
-                        continue;
+        for (0..g_len) |w| {
+            const base = (win_base + w) * 128 + start;
+            const row = w * width;
+            for (0..width) |j| {
+                const i = row + j;
+                const q = q_buf[i];
+                if (q == 0) continue;
+                if (q == 1 or q == -1) {
+                    const idx_line = base + j;
+                    const scaled = scratch.abs_pow34[idx_line] * inv_gain;
+                    if (scaled < 0.78) {
+                        const abs_x = scratch.abs_spec[idx_line];
+                        const d_old = abs_x - gain;
+                        const dd = abs_x * abs_x - d_old * d_old;
+                        if (dd * inv_thr_eff < lam * 2.5) {
+                            q_try[i] = 0;
+                            delta_dist += dd;
+                            n_pruned += 1;
+                            continue;
+                        }
                     }
                 }
+                n_remaining_nz += 1;
             }
-            n_remaining_nz += 1;
         }
 
         if (n_pruned > 0 and n_remaining_nz > 0) {
@@ -686,7 +757,7 @@ fn nmrCommitChannel(
         for (0..max_sfb) |b| {
             const idx = g * max_sfb + b;
             const existing_cb = ch.codebooks[idx];
-            if (existing_cb == 14 or existing_cb == 15) continue;
+            if (existing_cb == frame.noise_hcb or existing_cb == 14 or existing_cb == 15) continue;
             if (!is_planned[idx]) {
                 ch.codebooks[idx] = 0;
                 continue;
@@ -824,38 +895,30 @@ fn nmrCommitChannel(
     );
 
     // RMS-recovery guard + gain-only 1-band plateau assimilation.
+    // Exact algebraic identity for gain-only scaling by `alpha = gain(new_sf) / gain(old_sf)`:
+    //   `dist(new) = E - alpha * (E + R - D) + alpha^2 * R`,  `recon_e(new) = alpha^2 * R`.
     for (0..nonzero_count) |k| {
         const idx = nonzero_indices[k];
-        const g = idx / max_sfb;
-        const b = idx % max_sfb;
-        const wb = wg.winBase(g);
-        const g_len: usize = wg.lengths[g];
-        const start: usize = input.swb_offsets[b];
-        const end: usize = input.swb_offsets[b + 1];
         const sf = nonzero_sfs[k];
         const orig_e = scratch.band_energy[idx];
+        const cur_d = nonzero_dist[k];
+        const cur_r = nonzero_recon_e[k];
+        const two_cross = orig_e + cur_r - cur_d;
         const inv_thr_eff = 1.0 / @max(scratch.band_thr_eff[idx], 1e-12);
 
-        if (sf < 255 and orig_e > 0.0 and nonzero_recon_e[k] < 0.7071 * orig_e) {
+        if (sf < 255 and orig_e > 0.0 and cur_r < 0.7071 * orig_e) {
             const cand_sf = sf + 1;
             const ok_prev = (k == 0) or (@abs(cand_sf - nonzero_sfs[k - 1]) <= 60);
             const ok_next = (k + 1 == nonzero_count) or (@abs(nonzero_sfs[k + 1] - cand_sf) <= 60);
             if (ok_prev and ok_next) {
-                const nxt = quantizer.bandDistortionAndReconEnergy(scratch, &ch.quantized, wb, g_len, start, end, @intCast(cand_sf));
-                var old_sf_bits: i32 = 0;
-                var new_sf_bits: i32 = 0;
-                if (k > 0) {
-                    old_sf_bits += @intCast(huffman.scalefactorDeltaBits(sf - nonzero_sfs[k - 1]));
-                    new_sf_bits += @intCast(huffman.scalefactorDeltaBits(cand_sf - nonzero_sfs[k - 1]));
-                }
-                if (k + 1 < nonzero_count) {
-                    old_sf_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - sf));
-                    new_sf_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - cand_sf));
-                }
-                const d_bits: f32 = @floatFromInt(new_sf_bits - old_sf_bits);
-                if (nxt.dist < nonzero_dist[k] and ((nxt.dist - nonzero_dist[k]) * inv_thr_eff + lam * d_bits) < 0.0) {
+                const alpha: f32 = 1.189207115; // 2^(+1/4)
+                const alpha2: f32 = 1.414213562; // 2^(+1/2)
+                const nxt_dist = @max(0.0, orig_e - alpha * two_cross + alpha2 * cur_r);
+                const d_bits: f32 = @floatFromInt(sfDeltaBitDiff(nonzero_sfs[0..nonzero_count], k, sf, cand_sf));
+                if (nxt_dist < cur_d and ((nxt_dist - cur_d) * inv_thr_eff + lam * d_bits) < 0.0) {
                     nonzero_sfs[k] = cand_sf;
-                    nonzero_dist[k] = nxt.dist;
+                    nonzero_dist[k] = nxt_dist;
+                    nonzero_recon_e[k] = alpha2 * cur_r;
                     ch.scalefactors[idx] = @intCast(cand_sf);
                     continue;
                 }
@@ -877,26 +940,20 @@ fn nmrCommitChannel(
                 const ok_next = (k + 1 == nonzero_count) or (@abs(nonzero_sfs[k + 1] - t_sf) <= 60);
                 if (!ok_prev or !ok_next) continue;
 
-                var old_sf_bits: i32 = 0;
-                var new_sf_bits: i32 = 0;
-                if (k > 0) {
-                    old_sf_bits += @intCast(huffman.scalefactorDeltaBits(cur_sf - nonzero_sfs[k - 1]));
-                    new_sf_bits += @intCast(huffman.scalefactorDeltaBits(t_sf - nonzero_sfs[k - 1]));
-                }
-                if (k + 1 < nonzero_count) {
-                    old_sf_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - cur_sf));
-                    new_sf_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - t_sf));
-                }
-                if (new_sf_bits >= old_sf_bits) continue;
+                const delta_sf_bits = sfDeltaBitDiff(nonzero_sfs[0..nonzero_count], k, cur_sf, t_sf);
+                if (delta_sf_bits >= 0) continue;
 
-                const s1 = quantizer.bandDistortionAndReconEnergy(scratch, &ch.quantized, wb, g_len, start, end, @intCast(t_sf));
-                const saved: f32 = @floatFromInt(old_sf_bits - new_sf_bits);
+                const alpha: f32 = if (t_sf > cur_sf) 1.189207115 else 0.840896415; // 2^(±1/4)
+                const alpha2: f32 = if (t_sf > cur_sf) 1.414213562 else 0.707106781; // 2^(±1/2)
+                const s1_dist = @max(0.0, orig_e - alpha * two_cross + alpha2 * cur_r);
+                const saved: f32 = @floatFromInt(-delta_sf_bits);
                 // Guard against large amplitude-shift distortion on high-SNR bands: only accept
                 // gain-only snapping when distortion stays within masking threshold (or <= +25%).
-                const dist_ok = s1.dist <= @max(nonzero_dist[k] * 1.25, scratch.band_thr_real[idx]);
-                if (dist_ok and (s1.dist - nonzero_dist[k]) * inv_thr_eff < lam * saved) {
+                const dist_ok = s1_dist <= @max(cur_d * 1.25, scratch.band_thr_real[idx]);
+                if (dist_ok and (s1_dist - cur_d) * inv_thr_eff < lam * saved) {
                     nonzero_sfs[k] = t_sf;
-                    nonzero_dist[k] = s1.dist;
+                    nonzero_dist[k] = s1_dist;
+                    nonzero_recon_e[k] = alpha2 * cur_r;
                     ch.scalefactors[idx] = @intCast(t_sf);
                     break;
                 }
@@ -905,6 +962,9 @@ fn nmrCommitChannel(
     }
 
     ch.global_gain = if (nonzero_count > 0) @intCast(nonzero_sfs[0]) else 104;
+    if (slot.has_pns) {
+        pns.clampChannelNoiseEnergies(ch, wg.count);
+    }
     var had_nonzero: [max_grouped_sfb]bool = @splat(false);
     for (nonzero_indices[0..nonzero_count]) |idx| {
         had_nonzero[idx] = true;
@@ -923,6 +983,43 @@ fn nmrCommitChannel(
     return total_bits;
 }
 
+fn sfDeltaBitDiff(nonzero_sfs: []const i32, k: usize, old_sf: i32, new_sf: i32) i32 {
+    var old_bits: i32 = 0;
+    var new_bits: i32 = 0;
+    if (k > 0) {
+        old_bits += @intCast(huffman.scalefactorDeltaBits(old_sf - nonzero_sfs[k - 1]));
+        new_bits += @intCast(huffman.scalefactorDeltaBits(new_sf - nonzero_sfs[k - 1]));
+    }
+    if (k + 1 < nonzero_sfs.len) {
+        old_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - old_sf));
+        new_bits += @intCast(huffman.scalefactorDeltaBits(nonzero_sfs[k + 1] - new_sf));
+    }
+    return new_bits - old_bits;
+}
+
+fn shouldWantPns(
+    force_exit: bool,
+    was: bool,
+    has_rate_band: bool,
+    dist_frac: f32,
+    spread: f32,
+    dist_tot: f32,
+    thr_tot: f32,
+    cost_keep: f32,
+    cost_pns: f32,
+) bool {
+    if (force_exit) return false;
+    const hole_frac: f32 = if (was) 0.35 else 0.50;
+    if (dist_frac > hole_frac and spread >= pns.pns_min_spread) {
+        return true;
+    }
+    if (has_rate_band and dist_tot > thr_tot * (if (was) @as(f32, 2.0) else @as(f32, 4.0))) {
+        const bias: f32 = if (was) 1.35 else 0.70;
+        return cost_pns < cost_keep * bias;
+    }
+    return false;
+}
+
 fn nmrCommitAll(
     channels: []*frame.ChannelStream,
     inputs: []const ChannelQuantInput,
@@ -935,7 +1032,7 @@ fn nmrCommitAll(
 ) u32 {
     var total: u32 = fixed_overhead_bits;
     for (channels, inputs, scratches, include_ics_info, slots) |ch, inp, *sc, inc, *slot| {
-        if (slot.n_act == 0 and !slot.has_is) {
+        if (slot.n_act == 0 and !slot.has_is and !slot.has_pns) {
             total += frame.countChannelStreamBits(ch, inp.swb_offsets, inc);
             continue;
         }
@@ -990,6 +1087,7 @@ fn runWideCoarseFallback(
             const n_cand = buildNmrBandCurve(
                 sc,
                 b,
+                bi,
                 slot.bwin[b],
                 slot.bglen[b],
                 inp.swb_offsets[sfb],
@@ -1012,8 +1110,257 @@ fn runWideCoarseFallback(
     }
     const actual_overhead = total_bits -| trellis_bits;
     const new_target = upper -| (actual_overhead + 16);
-    const res = nmrSolveSlotsBits(active_slots, scratches, wide_step, new_target, lam_in, hi_base * 1000.0, 10);
+    const lam_hi = @max(hi_base * 1000.0, lam_in * 1000.0);
+    const res = nmrSolveSlotsBits(active_slots, scratches, wide_step, new_target, lam_in, lam_hi, 10, 12);
     return nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, wide_step, fixed_overhead_bits, res.lam);
+}
+
+fn removePnsFromSlot(slot: *NmrSlot, sc: *ChannelQuantScratch, is_pns_slot: *const [max_grouped_sfb]bool) void {
+    var n: usize = 0;
+    for (0..slot.n_act) |k| {
+        const sb = slot.act[k];
+        if (is_pns_slot[sb]) {
+            sc.band_active[slot.bidx[sb]] = false;
+        } else {
+            slot.act[n] = sb;
+            n += 1;
+        }
+    }
+    slot.n_act = n;
+    if (slot.n_act > 1) {
+        nmrChainRepair(slot, sc, 1);
+    }
+}
+
+/// Evaluates conservative dual-trigger RDO PNS (hole-fill + rate-pressure RDO) across
+/// all channels (handling CPE pairs jointly so M/S + PNS legality is strictly preserved).
+/// Returns the total number of channel-bands newly converted to ISO Codebook 13 (`NOISE_HCB`).
+fn applyRdoPns(
+    channels: []*frame.ChannelStream,
+    inputs: []const ChannelQuantInput,
+    scratches: []ChannelQuantScratch,
+    slots: []NmrSlot,
+    pns_ctx: pns.QuantPnsContext,
+    has_rate_band: bool,
+    threshold_scale: f32,
+    lam: f32,
+) u32 {
+    const n_ch = channels.len;
+    const inv_thr_scale = 1.0 / @max(threshold_scale, 1e-6);
+
+    // Map each active `(channel, bi)` -> slot band index (`0xFF` if inactive/zeroed).
+    var band_to_slot: [8][max_grouped_sfb]u8 = @splat(@splat(0xFF));
+    var ch_in_pair: [8]bool = @splat(false);
+    var slot_is_pns: [8][max_grouped_sfb]bool = @splat(@splat(false));
+    var ch_pns_added: [8]u32 = @splat(0);
+
+    for (0..n_ch) |c| {
+        for (0..slots[c].n_act) |k| {
+            const sb = slots[c].act[k];
+            band_to_slot[c][slots[c].bidx[sb]] = sb;
+        }
+    }
+
+    var total_added: u32 = 0;
+
+    // 1. Evaluate CPE pairs jointly (preserving strict ISO M/S + PNS semantics).
+    for (pns_ctx.pairs) |pair| {
+        const cl: usize = pair.left_ch;
+        const cr: usize = pair.right_ch;
+        if (cl >= n_ch or cr >= n_ch) continue;
+        ch_in_pair[cl] = true;
+        ch_in_pair[cr] = true;
+
+        const info_l = &pns_ctx.infos[cl];
+        const info_r = &pns_ctx.infos[cr];
+        if (!info_l.has_any or !info_r.has_any) continue;
+        if (inputs[cl].per_ch_bps > pns.pns_max_bitrate_per_ch_bps) continue;
+
+        const gch_l: usize = pns_ctx.global_ch[cl];
+        const gch_r: usize = pns_ctx.global_ch[cr];
+        const is_short = slots[cl].is_short;
+        const grid: usize = if (is_short) 1 else 0;
+        const bands = slots[cl].max_sfb;
+        const n_groups = slots[cl].wg.count;
+        const ms_info = pair.ms_info;
+
+        var rem_act_l = slots[cl].n_act;
+        var rem_act_r = slots[cr].n_act;
+
+        for (0..n_groups) |g| {
+            for (1..bands) |b| {
+                const bi = g * bands + b;
+                if (!info_l.can_pns[bi] or !info_r.can_pns[bi]) {
+                    pns_ctx.state.run_on[gch_l][grid][bi] = 0;
+                    pns_ctx.state.run_on[gch_r][grid][bi] = 0;
+                    continue;
+                }
+
+                const sb_l = band_to_slot[cl][bi];
+                const sb_r = band_to_slot[cr][bi];
+                // Need at least one active channel in this band, and never drop the last SF anchor.
+                if (sb_l == 0xFF and sb_r == 0xFF) continue;
+                if (sb_l != 0xFF and rem_act_l <= 1) continue;
+                if (sb_r != 0xFF and rem_act_r <= 1) continue;
+
+                // Keep `ms_mask_present` exact without inflating frame overhead:
+                // - mask_present == 2 (MS_ALL): every dual-PNS band is correlated (`ms_used = 1`).
+                // - mask_present == 0 (MS_NONE): every dual-PNS band is decorrelated (`ms_used = 0`).
+                // - mask_present == 1 (per-band): freely set `ms_used[bi]` at 0 extra bits.
+                const want_corr = info_l.want_correlated[bi];
+                if (ms_info.mask_present == 2 and !want_corr) continue;
+                if (ms_info.mask_present == 0 and want_corr) continue;
+
+                const e_l = scratches[cl].band_energy[bi];
+                const e_r = scratches[cr].band_energy[bi];
+                const thr_l = scratches[cl].band_thr_real[bi] * inv_thr_scale;
+                const thr_r = scratches[cr].band_thr_real[bi] * inv_thr_scale;
+                const eff_l = @max(scratches[cl].band_thr_eff[bi], 1e-12);
+                const eff_r = @max(scratches[cr].band_thr_eff[bi], 1e-12);
+
+                const nd_l: f32 = if (sb_l != 0xFF) scratches[cl].cand_nd[sb_l][slots[cl].chosen[sb_l]] else e_l / eff_l;
+                const nd_r: f32 = if (sb_r != 0xFF) scratches[cr].cand_nd[sb_r][slots[cr].chosen[sb_r]] else e_r / eff_r;
+                const nb_l: f32 = if (sb_l != 0xFF) @floatFromInt(scratches[cl].cand_nb[sb_l][slots[cl].chosen[sb_l]]) else 0.0;
+                const nb_r: f32 = if (sb_r != 0xFF) @floatFromInt(scratches[cr].cand_nb[sb_r][slots[cr].chosen[sb_r]]) else 0.0;
+
+                const dist_l = nd_l * eff_l;
+                const dist_r = nd_r * eff_r;
+                const dist_tot = dist_l + dist_r;
+                const e_tot = e_l + e_r;
+                const thr_tot = thr_l + thr_r;
+                const spread = @min(info_l.spread[bi], info_r.spread[bi]);
+
+                const was = pns_ctx.state.was_pns[gch_l][grid][bi] and pns_ctx.state.was_pns[gch_r][grid][bi];
+                const force_exit = (e_l > pns.pns_max_energy_to_thr * thr_l) or (e_r > pns.pns_max_energy_to_thr * thr_r);
+                const near_mask = e_tot < 2.0 * thr_tot;
+                const dist_frac = dist_tot / @max(e_tot, 1e-9);
+                const severe_hole = !force_exit and dist_frac > 0.72 and spread >= pns.pns_min_spread;
+
+                const nmr_pns_l = (e_l * @max(0.0, 1.0 - info_l.spread[bi] * info_l.spread[bi])) / eff_l;
+                const nmr_pns_r = (e_r * @max(0.0, 1.0 - info_r.spread[bi] * info_r.spread[bi])) / eff_r;
+                const want = shouldWantPns(
+                    force_exit,
+                    was,
+                    has_rate_band,
+                    dist_frac,
+                    spread,
+                    dist_tot,
+                    thr_tot,
+                    (nd_l + nd_r) + lam * (nb_l + nb_r),
+                    (nmr_pns_l + nmr_pns_r) + lam * (2.0 * pns.pns_signal_bits),
+                );
+
+                const accept = pns_ctx.state.updateDebounce(gch_l, is_short, bi, want, force_exit, near_mask, severe_hole);
+                _ = pns_ctx.state.updateDebounce(gch_r, is_short, bi, want, force_exit, near_mask, severe_hole);
+                if (!accept) continue;
+
+                const nrg_l = pns_ctx.state.quantizeNoiseEnergy(gch_l, is_short, bi, info_l.pns_energy_per_win[bi]);
+                const nrg_r = pns_ctx.state.quantizeNoiseEnergy(gch_r, is_short, bi, info_r.pns_energy_per_win[bi]);
+                channels[cl].codebooks[bi] = frame.noise_hcb;
+                channels[cl].noise_energies[bi] = nrg_l;
+                channels[cr].codebooks[bi] = frame.noise_hcb;
+                channels[cr].noise_energies[bi] = nrg_r;
+                slots[cl].has_pns = true;
+                slots[cr].has_pns = true;
+
+                if (ms_info.mask_present == 1) {
+                    ms_info.used[bi] = if (want_corr) 1 else 0;
+                }
+
+                if (sb_l != 0xFF) {
+                    slot_is_pns[cl][sb_l] = true;
+                    rem_act_l -= 1;
+                }
+                if (sb_r != 0xFF) {
+                    slot_is_pns[cr][sb_r] = true;
+                    rem_act_r -= 1;
+                }
+                ch_pns_added[cl] += 1;
+                ch_pns_added[cr] += 1;
+                total_added += 2;
+            }
+        }
+    }
+
+    // 2. Evaluate solo (SCE) channels independently.
+    for (0..n_ch) |c| {
+        if (ch_in_pair[c]) continue;
+        const info = &pns_ctx.infos[c];
+        if (!info.has_any or inputs[c].per_ch_bps > pns.pns_max_bitrate_per_ch_bps) continue;
+
+        const gch: usize = pns_ctx.global_ch[c];
+        const is_short = slots[c].is_short;
+        const grid: usize = if (is_short) 1 else 0;
+        const bands = slots[c].max_sfb;
+        var rem_act = slots[c].n_act;
+
+        for (0..slots[c].n_act) |k| {
+            if (rem_act <= 1) break;
+            const sb = slots[c].act[k];
+            const bi = slots[c].bidx[sb];
+            const sfb = bi % bands;
+            if (sfb == 0 or !info.can_pns[bi]) {
+                pns_ctx.state.run_on[gch][grid][bi] = 0;
+                continue;
+            }
+
+            const e = scratches[c].band_energy[bi];
+            const thr = scratches[c].band_thr_real[bi] * inv_thr_scale;
+            const eff = @max(scratches[c].band_thr_eff[bi], 1e-12);
+            const nd = scratches[c].cand_nd[sb][slots[c].chosen[sb]];
+            const nb: f32 = @floatFromInt(scratches[c].cand_nb[sb][slots[c].chosen[sb]]);
+            const dist = nd * eff;
+            const spread = info.spread[bi];
+
+            const was = pns_ctx.state.was_pns[gch][grid][bi];
+            const force_exit = e > pns.pns_max_energy_to_thr * thr;
+            const near_mask = e < 2.0 * thr;
+            const dist_frac = dist / @max(e, 1e-9);
+            const severe_hole = !force_exit and dist_frac > 0.72 and spread >= pns.pns_min_spread;
+
+            const nmr_pns = (e * @max(0.0, 1.0 - spread * spread)) / eff;
+            const want = shouldWantPns(
+                force_exit,
+                was,
+                has_rate_band,
+                dist_frac,
+                spread,
+                dist,
+                thr,
+                nd + lam * nb,
+                nmr_pns + lam * pns.pns_signal_bits,
+            );
+
+            if (!pns_ctx.state.updateDebounce(gch, is_short, bi, want, force_exit, near_mask, severe_hole)) {
+                continue;
+            }
+
+            const nrg = pns_ctx.state.quantizeNoiseEnergy(gch, is_short, bi, info.pns_energy_per_win[bi]);
+            channels[c].codebooks[bi] = frame.noise_hcb;
+            channels[c].noise_energies[bi] = nrg;
+            slots[c].has_pns = true;
+            slot_is_pns[c][sb] = true;
+            rem_act -= 1;
+            ch_pns_added[c] += 1;
+            total_added += 1;
+        }
+    }
+
+    if (total_added > 0) {
+        for (0..n_ch) |c| {
+            if (ch_pns_added[c] > 0) {
+                removePnsFromSlot(&slots[c], &scratches[c], &slot_is_pns[c]);
+            }
+        }
+    }
+    return total_added;
+}
+
+fn commitPnsState(channels: []*frame.ChannelStream, pns_ctx: ?pns.QuantPnsContext) void {
+    const ctx = pns_ctx orelse return;
+    for (channels, 0..) |ch, c| {
+        ctx.state.commitChannelState(ctx.global_ch[c], ch.isShort(), ch);
+    }
 }
 
 pub fn quantizeChannelsJointNmr(
@@ -1026,12 +1373,44 @@ pub fn quantizeChannelsJointNmr(
     low_bits: ?u32,
     high_bits: ?u32,
     max_bits: u32,
+    pns_ctx: ?pns.QuantPnsContext,
+) u32 {
+    return quantizeChannelsJointNmrWithHints(
+        channels,
+        inputs,
+        scratches,
+        include_ics_info,
+        fixed_overhead_bits,
+        threshold_scale,
+        low_bits,
+        high_bits,
+        max_bits,
+        pns_ctx,
+        .{},
+        null,
+    );
+}
+
+pub fn quantizeChannelsJointNmrWithHints(
+    channels: []*frame.ChannelStream,
+    inputs: []const ChannelQuantInput,
+    scratches: []ChannelQuantScratch,
+    include_ics_info: []const bool,
+    fixed_overhead_bits: u32,
+    threshold_scale: f32,
+    low_bits: ?u32,
+    high_bits: ?u32,
+    max_bits: u32,
+    pns_ctx: ?pns.QuantPnsContext,
+    hint: quantizer.QuantizeHint,
+    out_feedback: ?*quantizer.QuantizeFeedback,
 ) u32 {
     std.debug.assert(channels.len <= 8);
+    if (out_feedback) |fb| fb.* = .{};
     const has_rate_band = (low_bits != null and high_bits != null);
     const direct_fine = !has_rate_band;
-    const low_rate_law = has_rate_band and inputs[0].per_ch_bps < 50000;
-    const init_step: u8 = if (direct_fine) 1 else if (low_rate_law) 8 else 6;
+    const low_rate_law = has_rate_band and inputs[0].per_ch_bps <= 40000;
+    const init_step: u8 = if (direct_fine) 1 else 6;
     // With width-normalized waterfilling (`cand_nd = N_b * dist / thr_scaled`), every band
     // converges to uniform `dist / thr_scaled`. Use `-0.55` (`~0.68 * thr_scaled`) for normal
     // modes and `-0.75` (`~0.59 * thr_scaled`) at archival TVBR (`> 110 kbps/ch`) to match
@@ -1041,7 +1420,8 @@ pub fn quantizeChannelsJointNmr(
     var slots: [8]NmrSlot = @splat(.{});
     var any_active = false;
     var any_coded_band = false;
-    var overhead_est: u32 = fixed_overhead_bits;
+    var known_overhead: u32 = fixed_overhead_bits;
+    var var_side_heur: u32 = 0;
 
     for (channels, inputs, scratches, include_ics_info, 0..) |ch, inp, *sc, inc, c| {
         if (nmrSetupChannel(ch, inp, sc, &slots[c], threshold_scale, has_rate_band, direct_fine, init_step)) {
@@ -1051,10 +1431,18 @@ pub fn quantizeChannelsJointNmr(
             any_coded_band = true;
         }
         const is_short = ch.isShort();
-        overhead_est += 8 + 2 + frame.countTnsBits(&ch.tns, is_short);
-        if (inc) overhead_est += frame.countIcsInfoBits(is_short);
-        overhead_est += (@as(u32, @intCast(slots[c].n_act)) * 13) / 10 + 14;
+        known_overhead += 8 + 2 + frame.countTnsBits(&ch.tns, is_short);
+        if (inc) known_overhead += frame.countIcsInfoBits(is_short);
+        var_side_heur += (@as(u32, @intCast(slots[c].n_act)) * 13) / 10 + 14;
     }
+
+    const overhead_est: u32 = if (hint.side_bits_hint) |sb_hint| blk: {
+        const min_side: i32 = -64;
+        const max_side: i32 = @intCast(var_side_heur * 3 + 64);
+        const clamped_side = std.math.clamp(sb_hint, min_side, max_side);
+        const est_i: i32 = @as(i32, @intCast(known_overhead)) + clamped_side;
+        break :blk @intCast(@max(est_i, @as(i32, @intCast(fixed_overhead_bits))));
+    } else known_overhead + var_side_heur;
 
     if (!any_active) {
         var total = fixed_overhead_bits;
@@ -1062,41 +1450,83 @@ pub fn quantizeChannelsJointNmr(
             ch.max_sfb = 0;
             total += frame.countChannelStreamBits(ch, inp.swb_offsets, inc);
         }
+        commitPnsState(channels, pns_ctx);
         return total;
     }
+
+    const pairs: []const pns.PairLink = if (hint.pairs.len > 0)
+        hint.pairs
+    else if (pns_ctx) |ctx|
+        ctx.pairs
+    else
+        &.{};
 
     if (!any_coded_band) {
         const total = nmrCommitAll(channels, inputs, scratches, include_ics_info, slots[0..channels.len], 1, fixed_overhead_bits, 1.0);
         if (total > max_bits) {
-            return quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
+            const capped = quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits, pairs);
+            commitPnsState(channels, pns_ctx);
+            return capped;
         }
+        commitPnsState(channels, pns_ctx);
         return total;
     }
 
     const active_slots = slots[0..channels.len];
     const lam_center = estimateLambdaCenter(active_slots, scratches);
 
-    // TVBR single-pass direct fine trellis (`step = 1`, `[sf_est - 3, sf_est + 4]`).
+    // TVBR single-pass direct fine trellis (`step = 1`, `[sf_est - 2, sf_est + 4]`).
     // Under width-normalized waterfilling (`cand_nd = N_b * dist / thr_scaled`), the exact
     // optimality condition `d(cand_nd)/dR = -lam` gives a dimensionless theoretical
     // `lam_theory = 2 * ln(2) * 2^target_nd`; a tight bracket prevents runaway flattening.
     if (direct_fine) {
         const lam_theory: f32 = 1.38629436 * @exp2(target_nd);
-        const res = nmrSolveSlotsNd(active_slots, scratches, 1, target_nd, lam_theory * 0.25, lam_theory * 4.0, 4);
-        var lam = res.lam;
-        var trellis_bits = res.trellis_bits;
+        var tvbr_lo: f32 = lam_theory * 0.25;
+        var tvbr_hi: f32 = lam_theory * 4.0;
+        var lam: f32 = lam_theory;
+        var trellis_bits: u32 = 0;
+
+        if (hint.warm_lambda >= tvbr_lo and hint.warm_lambda <= tvbr_hi and std.math.isFinite(hint.warm_lambda)) {
+            lam = hint.warm_lambda;
+            trellis_bits = nmrEvalSlots(active_slots, scratches, 1, lam);
+            const st = nmrNdStat(active_slots, scratches) orelse target_nd;
+            if (@abs(st - target_nd) > 0.04) {
+                if (st > target_nd) {
+                    tvbr_hi = lam;
+                } else {
+                    tvbr_lo = lam;
+                }
+                const res = nmrSolveSlotsNd(active_slots, scratches, 1, target_nd, tvbr_lo, tvbr_hi, 2);
+                lam = res.lam;
+                trellis_bits = res.trellis_bits;
+            }
+        } else {
+            const res = nmrSolveSlotsNd(active_slots, scratches, 1, target_nd, tvbr_lo, tvbr_hi, 4);
+            lam = res.lam;
+            trellis_bits = res.trellis_bits;
+        }
+
+        if (pns_ctx) |ctx| {
+            const pns_added = applyRdoPns(channels, inputs, scratches, active_slots, ctx, false, threshold_scale, lam);
+            if (pns_added > 0) {
+                trellis_bits = nmrEvalSlots(active_slots, scratches, 1, lam);
+            }
+        }
+
         var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+        var used_fallback = false;
 
         const lam_pre_cap = lam;
         if (total_bits > max_bits) {
             const actual_overhead = total_bits -| trellis_bits;
             const new_target = max_bits -| (actual_overhead + 12);
-            const cap_res = nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, lam * 128.0, 7);
+            const cap_res = nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, lam * 128.0, 6, 8);
             lam = cap_res.lam;
             trellis_bits = cap_res.trellis_bits;
             total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
         }
         if (total_bits > max_bits) {
+            used_fallback = true;
             total_bits = runWideCoarseFallback(
                 channels,
                 inputs,
@@ -1112,12 +1542,20 @@ pub fn quantizeChannelsJointNmr(
             );
         }
         if (total_bits > max_bits) {
-            return quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits);
+            used_fallback = true;
+            total_bits = quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits, pairs);
         }
+        if (!used_fallback) {
+            if (out_feedback) |fb| {
+                fb.final_lambda = lam;
+                fb.side_bits = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(known_overhead + trellis_bits));
+            }
+        }
+        commitPnsState(channels, pns_ctx);
         return total_bits;
     }
 
-    // CBR / ABR / CVBR: Pass 1 coarse (`step = 6`, full coarse reach to `max_nz_sf`) -> Pass 2 fine (`step = 1`).
+    // CBR / ABR / CVBR: Pass 1 coarse (`step = 6/8`) -> Pass 2 fine (`step = 1`).
     const cstep: u8 = init_step;
     const lo_base: f32 = @max(lam_center * 1e-3, 1e-12);
     const hi_base: f32 = @min(lam_center * 1e3, 1e12);
@@ -1129,47 +1567,130 @@ pub fn quantizeChannelsJointNmr(
 
     // Bracket the natural `nd` probe around `lam_theory` when using pure perceptual
     // width-normalized waterfilling (`per_ch_bps >= 64k`), preventing runaway flattening.
-    // On low-bitrate frames, check `lam_center` first so obviously starved frames jump
-    // straight to bit-target bisection without spending 7 natural-NMR iterations.
+    // Warm-start from previous frame's `lambda` (or `lam_center` on low-rate frames) to skip
+    // or tighten the natural-NMR search when the frame is clearly rate-constrained or steady.
     const lam_theory: f32 = 1.38629436 * @exp2(target_nd);
-    const nd_lo: f32 = if (inputs[0].per_ch_bps >= 64000) lam_theory * 0.125 else lo_base;
-    const nd_hi: f32 = if (inputs[0].per_ch_bps >= 64000) lam_theory * 8.0 else hi_base;
+    var nd_lo: f32 = if (inputs[0].per_ch_bps >= 64000) lam_theory * 0.125 else lo_base;
+    var nd_hi: f32 = if (inputs[0].per_ch_bps >= 64000) lam_theory * 8.0 else hi_base;
 
     var lam: f32 = lam_center;
     var trellis_bits: u32 = 0;
-    var skipped_nd = false;
-    if (low_rate_law) {
-        const probe_bits = nmrEvalSlots(active_slots, scratches, cstep, lam_center);
+    var resolved_coarse = false;
+    var nd_iters: usize = 7;
+
+    const probe_lam: f32 = if (hint.warm_lambda > 0.0 and std.math.isFinite(hint.warm_lambda))
+        std.math.clamp(hint.warm_lambda, lo_base, hi_base)
+    else if (low_rate_law)
+        lam_center
+    else
+        0.0;
+
+    if (probe_lam > 0.0) {
+        const probe_bits = nmrEvalSlots(active_slots, scratches, cstep, probe_lam);
         const probe_st = nmrNdStat(active_slots, scratches) orelse target_nd;
-        if (probe_st >= target_nd and overhead_est + probe_bits > upper) {
-            lam = lam_center;
+        const probe_total = overhead_est + probe_bits;
+        if (probe_st >= target_nd and probe_total > upper) {
+            // Natural quality (`lam_nat <= probe_lam`) provably exceeds `upper`:
+            // jump straight to bit-target bisection using an adaptive bracket above `probe_lam`.
+            solve_mode = .target_bits;
+            target_trellis_bits = upper -| (overhead_est + 12);
+            const tight_hi: f32 = @min(probe_lam * 8.0, hi_base * 100.0);
+            const tight_bits = nmrEvalSlots(active_slots, scratches, cstep, tight_hi);
+            const res = if (tight_bits <= target_trellis_bits)
+                nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, probe_lam, tight_hi, 4, 24)
+            else
+                nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, tight_hi, hi_base * 100.0, 7, 24);
+            lam = res.lam;
+            trellis_bits = res.trellis_bits;
+            resolved_coarse = true;
+        } else if (probe_st > target_nd + 0.15 and probe_total <= upper) {
+            // Rate-constrained frame whose warm-start `probe_lam` already lands below `upper`
+            // with distortion above `target_nd`: either accept an immediate hit or step down
+            // once to bracket `target_bits` directly without a full ND + wide-Bits round-trip.
+            const dest_bits = upper -| (overhead_est + 12);
+            if (probe_bits <= dest_bits and probe_bits + 24 >= dest_bits) {
+                solve_mode = .target_bits;
+                target_trellis_bits = dest_bits;
+                lam = probe_lam;
+                trellis_bits = probe_bits;
+                resolved_coarse = true;
+            } else {
+                const step_lo: f32 = @max(probe_lam * 0.125, lo_base * 0.01);
+                const lo_bits = nmrEvalSlots(active_slots, scratches, cstep, step_lo);
+                const lo_st = nmrNdStat(active_slots, scratches) orelse target_nd;
+                if (lo_st >= target_nd and overhead_est + lo_bits > upper) {
+                    solve_mode = .target_bits;
+                    target_trellis_bits = dest_bits;
+                    const res = nmrSolveSlotsBits(active_slots, scratches, cstep, dest_bits, step_lo, probe_lam, 4, 24);
+                    lam = res.lam;
+                    trellis_bits = res.trellis_bits;
+                    resolved_coarse = true;
+                } else {
+                    if (lo_st < target_nd) {
+                        if (step_lo > nd_lo and step_lo < nd_hi) nd_lo = step_lo;
+                        if (probe_lam > nd_lo and probe_lam < nd_hi) nd_hi = probe_lam;
+                        nd_iters = 4;
+                    } else if (step_lo > nd_lo and step_lo < nd_hi) {
+                        nd_hi = step_lo;
+                        nd_iters = 5;
+                    }
+                }
+            }
+        } else if (probe_st <= target_nd and probe_total + 192 < lower) {
+            // Natural quality provably falls below `lower - 192`: jump straight to bit-target bisection.
+            solve_mode = .target_bits;
+            const aim_total = @min(upper -| 16, lower + @min((upper - lower) / 2, 40));
+            target_trellis_bits = aim_total -| overhead_est;
+            const tight_lo: f32 = @max(probe_lam * 0.125, lo_base * 0.01);
+            const tight_bits = nmrEvalSlots(active_slots, scratches, cstep, tight_lo);
+            const res = if (tight_bits >= target_trellis_bits)
+                nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, tight_lo, probe_lam, 4, 24)
+            else
+                nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, lo_base * 0.01, tight_lo, 7, 24);
+            lam = res.lam;
+            trellis_bits = res.trellis_bits;
+            resolved_coarse = true;
+        } else if (@abs(probe_st - target_nd) <= 0.03 and probe_total >= lower and probe_total <= upper) {
+            // Steady-state natural hit inside `[lower, upper]` in a single probe.
+            lam = probe_lam;
             trellis_bits = probe_bits;
-            skipped_nd = true;
+            resolved_coarse = true;
+        } else {
+            // Narrow the ND bracket using the probe result and save iterations.
+            if (probe_lam > nd_lo and probe_lam < nd_hi) {
+                if (probe_st > target_nd) {
+                    nd_hi = probe_lam;
+                } else {
+                    nd_lo = probe_lam;
+                }
+                nd_iters = 5;
+            }
         }
     }
-    if (!skipped_nd) {
-        const coarse_res = nmrSolveSlotsNd(active_slots, scratches, cstep, target_nd, nd_lo, nd_hi, 7);
+
+    if (!resolved_coarse) {
+        const coarse_res = nmrSolveSlotsNd(active_slots, scratches, cstep, target_nd, nd_lo, nd_hi, nd_iters);
         lam = coarse_res.lam;
         trellis_bits = coarse_res.trellis_bits;
-    }
-    const coarse_total_est = overhead_est + trellis_bits;
+        const coarse_total_est = overhead_est + trellis_bits;
 
-    if (coarse_total_est > upper + 256) {
-        solve_mode = .target_bits;
-        target_trellis_bits = upper -| (overhead_est + 12);
-        const res = nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, lam, hi_base * 100.0, 8);
-        lam = res.lam;
-        trellis_bits = res.trellis_bits;
-    } else if (coarse_total_est + 192 < lower) {
-        solve_mode = .target_bits;
-        const aim_total = @min(upper -| 16, lower + @min((upper - lower) / 2, 40));
-        target_trellis_bits = aim_total -| overhead_est;
-        const res = nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, lo_base * 0.01, lam, 8);
-        lam = res.lam;
-        trellis_bits = res.trellis_bits;
+        if (coarse_total_est > upper + 256) {
+            solve_mode = .target_bits;
+            target_trellis_bits = upper -| (overhead_est + 12);
+            const res = nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, lam, hi_base * 100.0, 8, 24);
+            lam = res.lam;
+            trellis_bits = res.trellis_bits;
+        } else if (coarse_total_est + 192 < lower) {
+            solve_mode = .target_bits;
+            const aim_total = @min(upper -| 16, lower + @min((upper - lower) / 2, 40));
+            target_trellis_bits = aim_total -| overhead_est;
+            const res = nmrSolveSlotsBits(active_slots, scratches, cstep, target_trellis_bits, lo_base * 0.01, lam, 8, 24);
+            lam = res.lam;
+            trellis_bits = res.trellis_bits;
+        }
     }
 
-    // PASS 2: Fine grid refinement (`step = 1`, `[coarse_sf - 3, coarse_sf + 2]`).
+    // PASS 2: Fine grid refinement (`step = 1`, contiguous coverage of `cstep`).
     for (active_slots, inputs, scratches) |*slot, inp, *sc| {
         for (0..slot.n_act) |k| {
             const b = slot.act[k];
@@ -1195,6 +1716,7 @@ pub fn quantizeChannelsJointNmr(
             const n_cand = buildNmrBandCurve(
                 sc,
                 b,
+                bi,
                 slot.bwin[b],
                 slot.bglen[b],
                 inp.swb_offsets[sfb],
@@ -1216,23 +1738,52 @@ pub fn quantizeChannelsJointNmr(
         }
     }
 
+    const pass2_span: f32 = if (inputs[0].per_ch_bps >= 50000) 12.0 else 8.0;
+    const pass2_iters: usize = if (inputs[0].per_ch_bps >= 50000) 5 else 4;
+    const pass2_tol: u32 = if (inputs[0].per_ch_bps >= 50000) 8 else 12;
     if (solve_mode == .natural) {
-        const res = nmrSolveSlotsNd(active_slots, scratches, 1, target_nd, lam / 16.0, lam * 16.0, 5);
+        const res = nmrSolveSlotsNd(active_slots, scratches, 1, target_nd, lam / pass2_span, lam * pass2_span, pass2_iters);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
     } else {
-        const res = nmrSolveSlotsBits(active_slots, scratches, 1, target_trellis_bits, lam / 16.0, lam * 16.0, 5);
+        const res = nmrSolveSlotsBits(active_slots, scratches, 1, target_trellis_bits, lam / pass2_span, lam * pass2_span, pass2_iters, pass2_tol);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
     }
 
+    // Conservative dual-trigger RDO PNS: replace starved/hole-ridden noise bands and
+    // re-spend the freed bits on surviving tonal/core bands.
+    if (pns_ctx) |ctx| {
+        const pns_added = applyRdoPns(channels, inputs, scratches, active_slots, ctx, true, threshold_scale, lam);
+        if (pns_added > 0) {
+            const pns_bits_est: u32 = pns_added * @as(u32, @intFromFloat(pns.pns_signal_bits));
+            if (solve_mode == .target_bits) {
+                const res = nmrSolveSlotsBits(
+                    active_slots,
+                    scratches,
+                    1,
+                    target_trellis_bits -| pns_bits_est,
+                    lam / 8.0,
+                    lam * 1.5,
+                    4,
+                    12,
+                );
+                lam = res.lam;
+                trellis_bits = res.trellis_bits;
+            } else {
+                trellis_bits = nmrEvalSlots(active_slots, scratches, 1, lam);
+            }
+        }
+    }
+
     var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+    var used_fallback = false;
 
     if (total_bits < lower) {
         const actual_overhead = total_bits -| trellis_bits;
         const aim_total = @min(upper, lower + @min((upper - lower) / 2, 32));
         const nudge_target = aim_total -| actual_overhead;
-        const res = nmrSolveSlotsBits(active_slots, scratches, 1, nudge_target, lam / 16.0, lam, 5);
+        const res = nmrSolveSlotsBits(active_slots, scratches, 1, nudge_target, lam / 16.0, lam, 4, 8);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
         total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
@@ -1243,13 +1794,19 @@ pub fn quantizeChannelsJointNmr(
     while (total_bits > upper and retry < 2) : (retry += 1) {
         const actual_overhead = total_bits -| trellis_bits;
         const new_target = upper -| (actual_overhead + 12);
-        const res = nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, lam * 64.0, 7);
+        const near_hi = lam * 4.0;
+        const near_bits = nmrEvalSlots(active_slots, scratches, 1, near_hi);
+        const res = if (near_bits <= new_target)
+            nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, near_hi, 3, 8)
+        else
+            nmrSolveSlotsBits(active_slots, scratches, 1, new_target, near_hi, lam * 64.0, 5, 8);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
         total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
     }
 
     if (total_bits > upper) {
+        used_fallback = true;
         total_bits = runWideCoarseFallback(
             channels,
             inputs,
@@ -1266,8 +1823,16 @@ pub fn quantizeChannelsJointNmr(
     }
 
     if (total_bits > upper) {
-        return quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, upper);
+        used_fallback = true;
+        total_bits = quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, upper, pairs);
     }
+    if (!used_fallback) {
+        if (out_feedback) |fb| {
+            fb.final_lambda = lam;
+            fb.side_bits = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(known_overhead + trellis_bits));
+        }
+    }
+    commitPnsState(channels, pns_ctx);
     return total_bits;
 }
 
@@ -1342,7 +1907,7 @@ test "pooled CPE trellis allocates more bits to complex channel under shared lam
     var scs = [_]ChannelQuantScratch{ .{}, .{} };
     const incs = [_]bool{ false, false };
 
-    const total = quantizeChannelsJointNmr(&chs, &inps, &scs, &incs, 40, 1.0, 1800, 2100, 12000);
+    const total = quantizeChannelsJointNmr(&chs, &inps, &scs, &incs, 40, 1.0, 1800, 2100, 12000, null);
     try std.testing.expect(total <= 2100);
     const bits0 = frame.countChannelStreamBits(&ch0, long_tbl.offsets, false);
     const bits1 = frame.countChannelStreamBits(&ch1, long_tbl.offsets, false);

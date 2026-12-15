@@ -5,19 +5,26 @@
 #include <algorithm>
 #include <climits>
 #include <new>
-#include <vector>
 
 struct pomaac_r8b_resampler {
     uint8_t channels;
     size_t max_in_frames;
-    std::vector<r8b::CDSPResampler24 *> resamplers;
-    std::vector<double> in_scratch;
-    std::vector<double *> out_ptrs;
+    r8b::CDSPResampler24 *resamplers[8];
+    double *in_scratch;
+    double *out_ptrs[8];
+
+    pomaac_r8b_resampler() : channels(0), max_in_frames(0), in_scratch(nullptr) {
+        for (size_t i = 0; i < 8; ++i) {
+            resamplers[i] = nullptr;
+            out_ptrs[i] = nullptr;
+        }
+    }
 
     ~pomaac_r8b_resampler() {
-        for (r8b::CDSPResampler24 *inst : resamplers) {
-            delete inst;
+        for (size_t i = 0; i < 8; ++i) {
+            delete resamplers[i];
         }
+        delete[] in_scratch;
     }
 };
 
@@ -42,11 +49,11 @@ static int64_t process_interleaved_impl(
                 r->in_scratch[i] = static_cast<double>(in_pcm[i * ch_count + ch]);
             }
         } else {
-            std::fill_n(r->in_scratch.data(), in_frames, 0.0);
+            std::fill_n(r->in_scratch, in_frames, 0.0);
         }
         double *op = nullptr;
         const int produced = r->resamplers[ch]->process(
-            r->in_scratch.data(),
+            r->in_scratch,
             static_cast<int>(in_frames),
             op
         );
@@ -87,11 +94,14 @@ pomaac_r8b_resampler *pomaac_r8b_create(
     pomaac_r8b_resampler *ctx = new (std::nothrow) pomaac_r8b_resampler();
     if (!ctx) return nullptr;
 
+    ctx->in_scratch = new (std::nothrow) double[max_in_frames];
+    if (!ctx->in_scratch) {
+        delete ctx;
+        return nullptr;
+    }
+
     ctx->channels = channels;
     ctx->max_in_frames = max_in_frames;
-    ctx->resamplers.reserve(channels);
-    ctx->in_scratch.resize(max_in_frames);
-    ctx->out_ptrs.resize(channels, nullptr);
 
     for (uint8_t ch = 0; ch < channels; ++ch) {
         r8b::CDSPResampler24 *inst = new (std::nothrow) r8b::CDSPResampler24(
@@ -103,7 +113,7 @@ pomaac_r8b_resampler *pomaac_r8b_create(
             delete ctx;
             return nullptr;
         }
-        ctx->resamplers.push_back(inst);
+        ctx->resamplers[ch] = inst;
     }
     return ctx;
 }
@@ -114,30 +124,32 @@ void pomaac_r8b_destroy(pomaac_r8b_resampler *r) {
 
 void pomaac_r8b_clear(pomaac_r8b_resampler *r) {
     if (!r) return;
-    for (r8b::CDSPResampler24 *inst : r->resamplers) {
-        inst->clear();
+    for (uint8_t ch = 0; ch < r->channels; ++ch) {
+        if (r->resamplers[ch]) {
+            r->resamplers[ch]->clear();
+        }
     }
 }
 
 double pomaac_r8b_latency_frac(const pomaac_r8b_resampler *r) {
-    if (!r || r->resamplers.empty()) return 0.0;
+    if (!r || r->channels == 0 || !r->resamplers[0]) return 0.0;
     return r->resamplers[0]->getLatencyFrac();
 }
 
 size_t pomaac_r8b_latency_samples(const pomaac_r8b_resampler *r) {
-    if (!r || r->resamplers.empty()) return 0;
+    if (!r || r->channels == 0 || !r->resamplers[0]) return 0;
     const int lat = r->resamplers[0]->getLatency();
     return lat > 0 ? static_cast<size_t>(lat) : 0;
 }
 
 size_t pomaac_r8b_in_len_before_out_start(const pomaac_r8b_resampler *r) {
-    if (!r || r->resamplers.empty()) return 0;
+    if (!r || r->channels == 0 || !r->resamplers[0]) return 0;
     const int in_len = r->resamplers[0]->getInLenBeforeOutPos(0);
     return in_len > 0 ? static_cast<size_t>(in_len) : 0;
 }
 
 size_t pomaac_r8b_max_out_frames(const pomaac_r8b_resampler *r, size_t in_frames) {
-    if (!r || r->resamplers.empty() || in_frames == 0 || in_frames > static_cast<size_t>(INT_MAX)) {
+    if (!r || r->channels == 0 || !r->resamplers[0] || in_frames == 0 || in_frames > static_cast<size_t>(INT_MAX)) {
         return 0;
     }
     const int out_len = r->resamplers[0]->getMaxOutLen(static_cast<int>(in_frames));

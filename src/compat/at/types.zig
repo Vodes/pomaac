@@ -62,11 +62,17 @@ pub const kAudioConverterOutputChannelLayout: OSType = fourcc("ocl ");
 // CoreAudio MPEG AAC-LC channel layout tags
 pub const kAudioChannelLayoutTag_Mono: UInt32 = 0x0064_0001;
 pub const kAudioChannelLayoutTag_Stereo: UInt32 = 0x0065_0002;
+pub const kAudioChannelLayoutTag_MPEG_3_0_A: UInt32 = 0x0071_0003;
 pub const kAudioChannelLayoutTag_MPEG_3_0_B: UInt32 = 0x0072_0003;
+pub const kAudioChannelLayoutTag_MPEG_4_0_A: UInt32 = 0x0073_0004;
 pub const kAudioChannelLayoutTag_MPEG_4_0_B: UInt32 = 0x0074_0004;
+pub const kAudioChannelLayoutTag_MPEG_5_0_A: UInt32 = 0x0075_0005;
 pub const kAudioChannelLayoutTag_MPEG_5_0_D: UInt32 = 0x0078_0005;
+pub const kAudioChannelLayoutTag_MPEG_5_1_A: UInt32 = 0x0079_0006;
 pub const kAudioChannelLayoutTag_MPEG_5_1_D: UInt32 = 0x007C_0006;
+pub const kAudioChannelLayoutTag_MPEG_7_1_A: UInt32 = 0x007E_0008;
 pub const kAudioChannelLayoutTag_MPEG_7_1_B: UInt32 = 0x007F_0008;
+pub const kAudioChannelLayoutTag_MPEG_7_1_C: UInt32 = 0x0080_0008;
 pub const kAudioChannelLayoutTag_AAC_7_1_Rear: UInt32 = 0x00B7_0008;
 
 pub const AudioStreamBasicDescription = extern struct {

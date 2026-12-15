@@ -115,116 +115,124 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(c_abi_smoke_exe).step);
 
-    if (deps.buildMedia(b, target, optimize)) |media| {
-        const meta_mod = b.createModule(.{
-            .root_source_file = b.path("src/meta/tags.zig"),
-            .target = target,
-            .optimize = optimize,
-        });
-
-        const io_mod = b.createModule(.{
-            .root_source_file = b.path("src/io/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "meta", .module = meta_mod },
-                .{ .name = "c_dr_wav", .module = media.c_dr_wav },
-                .{ .name = "c_flac", .module = media.c_flac },
-            },
-        });
-
-        const resample_mod = b.createModule(.{
+    const maybe_resample_mod: ?*std.Build.Module = if (deps.r8brain.build(b, target, optimize)) |r8brain_lib| blk: {
+        const mod = b.createModule(.{
             .root_source_file = b.path("src/resample/resampler.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
-        resample_mod.linkLibrary(media.r8brain_lib);
+        mod.linkLibrary(r8brain_lib);
+        break :blk mod;
+    } else null;
 
-        const mux_mod = b.createModule(.{
-            .root_source_file = b.path("src/mux/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-            .imports = &.{
-                .{ .name = "libpomaac", .module = libpomaac_mod },
-                .{ .name = "meta", .module = meta_mod },
-                .{ .name = "c_lsmash", .module = media.c_lsmash },
-            },
-        });
+    if (maybe_resample_mod) |resample_mod| {
+        const resample_tests = b.addTest(.{ .name = "resample-tests", .root_module = resample_mod });
+        test_step.dependOn(&b.addRunArtifact(resample_tests).step);
 
-        const clap_dep = b.lazyDependency("clap", .{
-            .target = target,
-            .optimize = optimize,
-        });
+        if (deps.buildMedia(b, target, optimize)) |media| {
+            const meta_mod = b.createModule(.{
+                .root_source_file = b.path("src/meta/tags.zig"),
+                .target = target,
+                .optimize = optimize,
+            });
 
-        if (clap_dep) |clap| {
-            const cli_mod = b.createModule(.{
-                .root_source_file = b.path("src/cli/main.zig"),
+            const io_mod = b.createModule(.{
+                .root_source_file = b.path("src/io/root.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
                 .imports = &.{
-                    .{ .name = "clap", .module = clap.module("clap") },
-                    .{ .name = "libpomaac", .module = libpomaac_mod },
-                    .{ .name = "io", .module = io_mod },
-                    .{ .name = "resample", .module = resample_mod },
-                    .{ .name = "mux", .module = mux_mod },
                     .{ .name = "meta", .module = meta_mod },
+                    .{ .name = "c_dr_wav", .module = media.c_dr_wav },
+                    .{ .name = "c_flac", .module = media.c_flac },
                 },
             });
 
-            const cli_exe = b.addExecutable(.{
-                .name = "pomaac",
-                .linkage = .static,
-                .root_module = cli_mod,
+            const mux_mod = b.createModule(.{
+                .root_source_file = b.path("src/mux/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "libpomaac", .module = libpomaac_mod },
+                    .{ .name = "meta", .module = meta_mod },
+                    .{ .name = "c_lsmash", .module = media.c_lsmash },
+                },
             });
-            const install_cli = b.addInstallArtifact(cli_exe, .{});
-            cli_step.dependOn(&install_cli.step);
-            b.getInstallStep().dependOn(&install_cli.step);
 
-            const run_cli = b.addRunArtifact(cli_exe);
-            run_cli.step.dependOn(&install_cli.step);
-            run_cli.addPassthruArgs();
-            const run_step = b.step("run", "Run the pomaac CLI");
-            run_step.dependOn(&run_cli.step);
+            const clap_dep = b.lazyDependency("clap", .{
+                .target = target,
+                .optimize = optimize,
+            });
 
-            const cli_tests = b.addTest(.{ .name = "cli-tests", .root_module = cli_mod });
-            test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+            if (clap_dep) |clap| {
+                const cli_mod = b.createModule(.{
+                    .root_source_file = b.path("src/cli/main.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                    .imports = &.{
+                        .{ .name = "clap", .module = clap.module("clap") },
+                        .{ .name = "libpomaac", .module = libpomaac_mod },
+                        .{ .name = "io", .module = io_mod },
+                        .{ .name = "resample", .module = resample_mod },
+                        .{ .name = "mux", .module = mux_mod },
+                        .{ .name = "meta", .module = meta_mod },
+                    },
+                });
+
+                const cli_exe = b.addExecutable(.{
+                    .name = "pomaac",
+                    .linkage = .static,
+                    .root_module = cli_mod,
+                });
+                const install_cli = b.addInstallArtifact(cli_exe, .{});
+                cli_step.dependOn(&install_cli.step);
+                b.getInstallStep().dependOn(&install_cli.step);
+
+                const run_cli = b.addRunArtifact(cli_exe);
+                run_cli.step.dependOn(&install_cli.step);
+                run_cli.addPassthruArgs();
+                const run_step = b.step("run", "Run the pomaac CLI");
+                run_step.dependOn(&run_cli.step);
+
+                const cli_tests = b.addTest(.{ .name = "cli-tests", .root_module = cli_mod });
+                test_step.dependOn(&b.addRunArtifact(cli_tests).step);
+            }
+
+            // Media unit tests
+            const meta_tests = b.addTest(.{ .name = "meta-tests", .root_module = meta_mod });
+            const io_tests = b.addTest(.{ .name = "io-tests", .root_module = io_mod });
+            const mux_tests = b.addTest(.{ .name = "mux-tests", .root_module = mux_mod });
+
+            test_step.dependOn(&b.addRunArtifact(meta_tests).step);
+            test_step.dependOn(&b.addRunArtifact(io_tests).step);
+            test_step.dependOn(&b.addRunArtifact(mux_tests).step);
         }
-
-        // Media unit tests
-        const meta_tests = b.addTest(.{ .name = "meta-tests", .root_module = meta_mod });
-        const io_tests = b.addTest(.{ .name = "io-tests", .root_module = io_mod });
-        const resample_tests = b.addTest(.{ .name = "resample-tests", .root_module = resample_mod });
-        const mux_tests = b.addTest(.{ .name = "mux-tests", .root_module = mux_mod });
-
-        test_step.dependOn(&b.addRunArtifact(meta_tests).step);
-        test_step.dependOn(&b.addRunArtifact(io_tests).step);
-        test_step.dependOn(&b.addRunArtifact(resample_tests).step);
-        test_step.dependOn(&b.addRunArtifact(mux_tests).step);
     }
 
     // -------------------------------------------------------------------------
     // 3. Slim CoreFoundation / CoreAudioToolbox compatibility DLLs for qaac
     // -------------------------------------------------------------------------
     const compat_step = b.step("compat", "Build slim CoreFoundation & CoreAudioToolbox shared libraries");
-    const compat = compat_build.build(b, target, optimize, libpomaac_mod);
-    const install_cf = b.addInstallArtifact(compat.cf_dll, .{});
-    const install_at = b.addInstallArtifact(compat.at_dll, .{});
-    compat_step.dependOn(&install_cf.step);
-    compat_step.dependOn(&install_at.step);
+    if (maybe_resample_mod) |resample_mod| {
+        const compat = compat_build.build(b, target, optimize, libpomaac_mod, resample_mod);
+        const install_cf = b.addInstallArtifact(compat.cf_dll, .{});
+        const install_at = b.addInstallArtifact(compat.at_dll, .{});
+        compat_step.dependOn(&install_cf.step);
+        compat_step.dependOn(&install_at.step);
 
-    if (build_compat) {
-        b.getInstallStep().dependOn(&install_cf.step);
-        b.getInstallStep().dependOn(&install_at.step);
+        if (build_compat) {
+            b.getInstallStep().dependOn(&install_cf.step);
+            b.getInstallStep().dependOn(&install_at.step);
+        }
+
+        const cf_tests = b.addTest(.{ .name = "compat-cf-tests", .root_module = compat.cf_mod });
+        const at_tests = b.addTest(.{ .name = "compat-at-tests", .root_module = compat.at_mod });
+        test_step.dependOn(&b.addRunArtifact(cf_tests).step);
+        test_step.dependOn(&b.addRunArtifact(at_tests).step);
     }
-
-    const cf_tests = b.addTest(.{ .name = "compat-cf-tests", .root_module = compat.cf_mod });
-    const at_tests = b.addTest(.{ .name = "compat-at-tests", .root_module = compat.at_mod });
-    test_step.dependOn(&b.addRunArtifact(cf_tests).step);
-    test_step.dependOn(&b.addRunArtifact(at_tests).step);
 
     // -------------------------------------------------------------------------
     // 4. Benchmarks

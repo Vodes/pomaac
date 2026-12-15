@@ -1,6 +1,7 @@
 //! WAV, RF64, and Wave64 streaming decoder backed by `dr_wav`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c_dr_wav");
 
 pub const Info = struct {
@@ -24,7 +25,15 @@ pub const WavReader = struct {
         // (e.g. `pUserData = &handle.memoryStream`), so the struct address must stay stable.
         const handle = try allocator.create(c.drwav);
         errdefer allocator.destroy(handle);
-        if (c.drwav_init_file(handle, path_z.ptr, null) == 0) {
+        const ok = if (builtin.os.tag == .windows) blk: {
+            const wide_z = std.unicode.utf8ToUtf16LeAllocZ(allocator, path_z) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.OpenFailed,
+            };
+            defer allocator.free(wide_z);
+            break :blk c.drwav_init_file_w(handle, wide_z.ptr, null);
+        } else c.drwav_init_file(handle, path_z.ptr, null);
+        if (ok == 0) {
             return error.OpenFailed;
         }
         return .{ .allocator = allocator, .handle = handle };
@@ -104,4 +113,22 @@ test "dr_wav decodes an in-memory 48kHz stereo PCM WAV accurately" {
     try std.testing.expectEqual(@as(usize, num_frames), read);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, -0.5), out[1], 1e-4);
+
+    // File-open round-trip with non-ASCII UTF-8 filename (verifies UTF-16LE path handling on Windows).
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const unicode_name = "caf\xC3\xA9_\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88.wav";
+    try tmp.dir.writeFile(io, .{ .sub_path = unicode_name, .data = &wav_buf });
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(tmp_path);
+    const full_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ tmp_path, unicode_name }, 0);
+    defer std.testing.allocator.free(full_path);
+
+    var file_reader = try WavReader.openFile(std.testing.allocator, full_path);
+    defer file_reader.deinit();
+    var file_out: [num_frames * channels]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, num_frames), file_reader.readFramesF32(&file_out));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), file_out[0], 1e-4);
 }

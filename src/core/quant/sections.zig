@@ -44,8 +44,8 @@ inline fn sectionHeaderBits(run_len: usize, is_short: bool) u32 {
 /// When `fast` is true, evaluates only the nearest 3 legal codebooks per band (`min_cb..min_cb+2`)
 /// instead of all 11 while preserving optimal DP section merging.
 ///
-/// Bands already assigned Intensity Stereo (`14` or `15`) in `ch.codebooks` are
-/// preserved verbatim and act as fixed section constraints.
+/// Bands already assigned PNS (`13`) or Intensity Stereo (`14` or `15`) in `ch.codebooks`
+/// are preserved verbatim and act as fixed section constraints.
 pub fn optimizeChannelSections(
     ch: *frame.ChannelStream,
     swb_offsets: []const u16,
@@ -66,6 +66,9 @@ pub fn optimizeChannelSections(
     var band_cost: [frame.max_sfb_long][12]u32 = undefined;
     var band_fixed_is: [frame.max_sfb_long]u4 = undefined;
     var band_is_zero: [frame.max_sfb_long]bool = undefined;
+    // `best_prefix[b]` = exact lower bound on total bits for bands `0..b` (sum of per-band min costs).
+    var best_prefix: [frame.max_sfb_long + 1]u32 = undefined;
+    const min_hdr: u32 = if (is_short) 7 else 9;
 
     // `dp[b]` = optimal total cost (section + spectral) covering bands `0..b`.
     var dp: [frame.max_sfb_long + 1]u32 = undefined;
@@ -77,13 +80,15 @@ pub fn optimizeChannelSections(
         const g_len: usize = g_len_u8;
         const cb_base = g * max_sfb;
 
-        // 1. Precompute spectral bit cost per (band, codebook 0..11).
+        // 1. Precompute spectral bit cost per (band, codebook 0..11) and prefix lower bounds.
+        best_prefix[0] = 0;
         for (0..max_sfb) |b| {
             const existing_cb = ch.codebooks[cb_base + b];
-            if (existing_cb == 14 or existing_cb == 15) {
+            if (existing_cb == frame.noise_hcb or existing_cb == 14 or existing_cb == 15) {
                 band_fixed_is[b] = existing_cb;
                 band_is_zero[b] = false;
                 @memset(&band_cost[b], inf_bits);
+                best_prefix[b + 1] = best_prefix[b];
                 continue;
             }
             band_fixed_is[b] = 0;
@@ -113,6 +118,7 @@ pub fn optimizeChannelSections(
                     else
                         inf_bits;
                 }
+                best_prefix[b + 1] = best_prefix[b];
             } else {
                 band_is_zero[b] = false;
                 band_cost[b][0] = inf_bits;
@@ -133,6 +139,12 @@ pub fn optimizeChannelSections(
                         huffman.accumulateSpectralBandBits(false, ch.quantized[base + start .. base + end], max_abs, &band_cost[b]);
                     }
                 }
+                var min_b: u32 = inf_bits;
+                var cb_i: usize = min_cb;
+                while (cb_i <= max_cb) : (cb_i += 1) {
+                    if (band_cost[b][cb_i] < min_b) min_b = band_cost[b][cb_i];
+                }
+                best_prefix[b + 1] = best_prefix[b] + min_b;
             }
         }
 
@@ -185,6 +197,12 @@ pub fn optimizeChannelSections(
                             dp[end_b] = cand;
                             prev_start[end_b] = @intCast(start_b);
                             chosen_cb[end_b] = @intCast(cb_idx);
+                        }
+                        // Exact branch-and-bound: for any `s < start_b`, `dp[s] >= best_prefix[s]`
+                        // and `sum(band_cost[s..start_b][cb]) >= best_prefix[start_b] - best_prefix[s]`,
+                        // so total cost is strictly `>= best_prefix[start_b] + min_hdr + run_spec[cb]`.
+                        if (best_prefix[start_b] + min_hdr + run_spec[cb_idx] >= dp[end_b]) {
+                            active_mask &= ~bit;
                         }
                     }
                     if (active_mask == 0 or start_b == 0) break;
@@ -277,6 +295,7 @@ fn compactGroupedArrays(ch: *frame.ChannelStream, old_max: usize, new_max: usize
             ch.codebooks[dst] = ch.codebooks[src];
             ch.scalefactors[dst] = ch.scalefactors[src];
             ch.intensity_positions[dst] = ch.intensity_positions[src];
+            ch.noise_energies[dst] = ch.noise_energies[src];
         }
     }
 }

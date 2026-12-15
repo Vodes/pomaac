@@ -79,6 +79,11 @@ pub fn main(init: std.process.Init) !u8 {
             var tracker = ui.ProgressTracker.init(&term_ui, stderr);
             const batch_start = Io.Clock.awake.now(io_ctx);
             var totals: ui.BatchTotals = .{};
+            var seen_outputs: std.ArrayList([]u8) = .empty;
+            defer {
+                for (seen_outputs.items) |p| gpa.free(p);
+                seen_outputs.deinit(gpa);
+            }
 
             for (opts.inputs, 0..) |in_path, idx| {
                 const resolved = args.resolveOutputPath(
@@ -102,7 +107,22 @@ pub fn main(init: std.process.Init) !u8 {
                     totals.failed += 1;
                     continue;
                 };
-                defer gpa.free(resolved.path);
+                var owns_resolved_path = true;
+                defer if (owns_resolved_path) gpa.free(resolved.path);
+
+                const is_dup = hasDuplicateOutputPath(gpa, cwd, seen_outputs.items, resolved.path) catch false;
+                if (is_dup) {
+                    try term_ui.printErrorFmt(
+                        stderr,
+                        "rename colliding inputs or encode them separately",
+                        "'{s}': output path '{s}' collides with an earlier input in this batch",
+                        .{ in_path, resolved.path },
+                    );
+                    totals.failed += 1;
+                    continue;
+                }
+                try seen_outputs.append(gpa, resolved.path);
+                owns_resolved_path = false;
 
                 const job: pipeline.EncodeJob = .{
                     .input_path = in_path,
@@ -135,6 +155,18 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+fn hasDuplicateOutputPath(
+    allocator: std.mem.Allocator,
+    cwd: ?[]const u8,
+    seen: []const []const u8,
+    candidate: []const u8,
+) !bool {
+    for (seen) |prev| {
+        if (try args.pathsEqual(allocator, cwd, prev, candidate)) return true;
+    }
+    return false;
+}
+
 fn ensureOutputDir(io_ctx: Io, dir: []const u8) !void {
     // Open first so filesystem roots (`/` or `C:\`) succeed without hitting createDirPath's BadPathName.
     if (Io.Dir.cwd().openDir(io_ctx, dir, .{})) |opened| {
@@ -159,6 +191,16 @@ fn describeParseError(err: anyerror) struct { []const u8, ?[]const u8 } {
         error.InvalidValue => .{ "invalid option value", "run `pomaac --help` for valid ranges" },
         else => .{ @errorName(err), "run `pomaac --help` for usage" },
     };
+}
+
+test "hasDuplicateOutputPath detects colliding batch outputs" {
+    const alloc = std.testing.allocator;
+    const seen = [_][]const u8{ "out/track01.m4a", "out/track02.m4a" };
+    try std.testing.expect(try hasDuplicateOutputPath(alloc, null, &seen, "out/track01.m4a"));
+    try std.testing.expect(!(try hasDuplicateOutputPath(alloc, null, &seen, "out/track03.m4a")));
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expect(try hasDuplicateOutputPath(alloc, null, &seen, "OUT\\TRACK02.M4A"));
+    }
 }
 
 test {

@@ -11,8 +11,12 @@ const huffman = @import("huffman.zig");
 
 pub const max_quant_val: usize = @intCast(huffman.max_quantized_magnitude); // 8191
 pub const quant_magic: f32 = 0.4054;
-/// Exact MSE-optimal decision boundary for `0 -> 1`: `1 - (0.5)^(3/4) = 0.4053964425`.
+/// Exact MSE-optimal decision boundaries in `|X|^(3/4)` space.
 pub const mse_magic_zero: f32 = 0.4053964425;
+pub const mse_magic_one: f32 = 0.471989;
+pub const mse_magic_two: f32 = 0.483281;
+pub const mse_magic_34: f32 = 0.4893;
+pub const mse_magic_hi: f32 = 0.4960;
 pub const sf_offset: i32 = 100;
 pub const sf_count: usize = 256;
 
@@ -21,9 +25,9 @@ pub const sf_count: usize = 256;
 /// of exact MSE-optimal borders across `q = 3..8191` with zero divisions or gathers.
 pub inline fn mseMagicVec(comptime N: usize, scaled: @Vector(N, f32)) @Vector(N, f32) {
     const F = @Vector(N, f32);
-    var m: F = @select(f32, scaled < @as(F, @splat(5.0)), @as(F, @splat(0.4893)), @as(F, @splat(0.4960)));
-    m = @select(f32, scaled < @as(F, @splat(3.0)), @as(F, @splat(0.483281)), m);
-    m = @select(f32, scaled < @as(F, @splat(2.0)), @as(F, @splat(0.471989)), m);
+    var m: F = @select(f32, scaled < @as(F, @splat(5.0)), @as(F, @splat(mse_magic_34)), @as(F, @splat(mse_magic_hi)));
+    m = @select(f32, scaled < @as(F, @splat(3.0)), @as(F, @splat(mse_magic_two)), m);
+    m = @select(f32, scaled < @as(F, @splat(2.0)), @as(F, @splat(mse_magic_one)), m);
     return @select(f32, scaled < @as(F, @splat(1.0)), @as(F, @splat(mse_magic_zero)), m);
 }
 

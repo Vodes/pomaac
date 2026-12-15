@@ -147,7 +147,6 @@ pub const PsyModel = struct {
     long_ath_db: [max_sfb_long]f32 = @splat(50.0),
     long_tmn_db: [max_sfb_long]f32 = @splat(24.0),
     long_nmt_db: [max_sfb_long]f32 = @splat(11.0),
-    short_freq_hz: [max_sfb_short]f32 = @splat(0.0),
     short_offset_lin: [max_sfb_short]f32 = @splat(0.03),
     ath_long: [max_sfb_long]f32 = @splat(1e5),
     ath_short: [max_sfb_short]f32 = @splat(1e3),
@@ -275,7 +274,6 @@ pub const PsyModel = struct {
             const z_hi = hzToBark(f_hi);
             const dz = @max(z_hi - z_lo, 0.35);
             bark_short[b] = 0.5 * (z_lo + z_hi);
-            model.short_freq_hz[b] = @floatCast(f_mid);
 
             var min_ath_db: f64 = 250.0;
             for (start..end) |line| {
@@ -327,12 +325,16 @@ pub const PsyModel = struct {
             &model.spread_short_end,
         );
 
+        for (&model.prev_long_thr) |*row| {
+            @memcpy(row, &model.ath_long);
+        }
+
         return model;
     }
 
     pub fn reset(self: *PsyModel) void {
         for (&self.prev_long_energy) |*row| @memset(row, 0.0);
-        for (&self.prev_long_thr) |*row| @memset(row, 1e12);
+        for (&self.prev_long_thr) |*row| @memcpy(row, &self.ath_long);
         @memset(&self.prev_was_long, false);
         for (&self.prev_long_mag) |*row| @memset(row, 0.0);
         for (&self.energy_hist_sqrt) |*ch_h| {
@@ -629,8 +631,9 @@ pub const PsyModel = struct {
             // an active band below its own local SNR floor (disabled when bit-starved).
             const e_m = mdct_energy[dst];
             if (is_full_mode and !low_rate_starved and e_m > self.ath_long[dst]) {
-                const lim_db: f32 = if (self.long_freq_hz[dst] < 8000.0) 5.0 else 3.0;
-                const rel_cap = @max(self.ath_long[dst], e_m * @exp2(lim_db * db_to_log2_pow));
+                // -5 dB (`10^-0.5`) below 8 kHz, -3 dB (`10^-0.3`) above 8 kHz.
+                const rel_mul: f32 = if (self.long_freq_hz[dst] < 8000.0) 0.316227766 else 0.501187234;
+                const rel_cap = @max(self.ath_long[dst], e_m * rel_mul);
                 thr = @min(thr, rel_cap);
             }
 
@@ -646,6 +649,10 @@ pub const PsyModel = struct {
                 const width_f: f32 = @floatFromInt(end - start);
                 pe += 0.5 * width_f * @log2(e_m / thr);
             }
+        }
+        for (n_sfb..self.num_long_sfb) |dst| {
+            self.prev_long_energy[ch][dst] = 0.0;
+            self.prev_long_thr[ch][dst] = self.ath_long[dst];
         }
         self.prev_was_long[ch] = true;
         return pe;
@@ -941,6 +948,20 @@ test "PsyModel short pre-echo clamp tightens sudden attack window and respects p
     psy_m.reset();
     psy_m.prepareShortChannel(0, &mdct_short, &mdst_short, &aux_long, short_tbl.offsets, 14);
     try std.testing.expect(psy_m.short_win_thr[0][2][4] < thr_w2);
+
+    // prev_long_thr initializes and resets to ath_long (not 1e12), including bands above n_sfb.
+    psy_m.reset();
+    for (0..psy_m.num_long_sfb) |b| {
+        try std.testing.expectEqual(psy_m.ath_long[b], psy_m.prev_long_thr[0][b]);
+    }
+    var long_mdct: [1024]f32 = @splat(0.0);
+    var long_mdst: [1024]f32 = @splat(0.0);
+    var long_thr: [frame.max_grouped_sfb]f32 = undefined;
+    const long_tbl = sfb_tables.longTableForRate(48000);
+    _ = psy_m.analyzeLong(0, &long_mdct, &long_mdst, long_tbl.offsets, 20, &long_thr);
+    for (20..psy_m.num_long_sfb) |b| {
+        try std.testing.expectEqual(psy_m.ath_long[b], psy_m.prev_long_thr[0][b]);
+    }
 }
 
 test {

@@ -38,14 +38,14 @@ pub const Mp4Muxer = struct {
         stream_info: libpomaac.StreamInfo,
         asc_bytes: ?[]const u8,
     ) Error!Mp4Muxer {
-        const root = c.lsmash_create_root() orelse return error.OutOfMemory;
-        errdefer c.lsmash_destroy_root(root);
-
         var file_param: c.lsmash_file_parameters_t = std.mem.zeroes(c.lsmash_file_parameters_t);
         if (c.lsmash_open_file(path_z.ptr, 0, &file_param) < 0) {
             return error.OpenFailed;
         }
         errdefer _ = c.lsmash_close_file(&file_param);
+
+        const root = c.lsmash_create_root() orelse return error.OutOfMemory;
+        errdefer c.lsmash_destroy_root(root);
 
         file_param.major_brand = c.ISOM_BRAND_TYPE_M4A;
         file_param.brands = @constCast(&m4a_brands);
@@ -199,8 +199,8 @@ pub const Mp4Muxer = struct {
     }
 
     pub fn deinit(self: *Mp4Muxer) void {
-        _ = c.lsmash_close_file(&self.file_param);
         c.lsmash_destroy_root(self.root);
+        _ = c.lsmash_close_file(&self.file_param);
         self.* = undefined;
     }
 
@@ -263,6 +263,23 @@ pub const Mp4Muxer = struct {
             std.mem.writeInt(u16, disk[2..4], tags.disc_number orelse 0, .big);
             std.mem.writeInt(u16, disk[4..6], tags.disc_total orelse 0, .big);
             self.setItunesBinary(c.ITUNES_METADATA_ITEM_DISC_NUMBER, c.ITUNES_METADATA_SUBTYPE_IMPLICIT, &disk);
+        }
+        for (tags.artworks.items) |art| {
+            if (art.data.len == 0) continue;
+            const subtype: c.lsmash_itunes_metadata_subtype = switch (art.format) {
+                .jpeg => c.ITUNES_METADATA_SUBTYPE_JPEG,
+                .png => c.ITUNES_METADATA_SUBTYPE_PNG,
+                .unknown => blk: {
+                    if (art.data.len >= 3 and art.data[0] == 0xFF and art.data[1] == 0xD8 and art.data[2] == 0xFF) {
+                        break :blk c.ITUNES_METADATA_SUBTYPE_JPEG;
+                    }
+                    if (art.data.len >= 4 and art.data[0] == 0x89 and art.data[1] == 'P' and art.data[2] == 'N' and art.data[3] == 'G') {
+                        break :blk c.ITUNES_METADATA_SUBTYPE_PNG;
+                    }
+                    break :blk c.ITUNES_METADATA_SUBTYPE_IMPLICIT;
+                },
+            };
+            self.setItunesBinary(c.ITUNES_METADATA_ITEM_COVER_ART, subtype, art.data);
         }
     }
 };
@@ -426,4 +443,51 @@ test "Mp4Muxer skips gapless edit list and iTunSMPB on zero-sample stats and rej
     try std.testing.expectEqualStrings("ftyp", bytes[4..8]);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "elst") == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "iTunSMPB") == null);
+
+    // 3. Embedded cover artwork writes a covr atom with the image payload.
+    const cover_path = try std.fmt.allocPrintSentinel(alloc, "{s}/cover.m4a", .{tmp_path}, 0);
+    defer alloc.free(cover_path);
+    const png_stub = [_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 'P', 'O', 'M', 'A' };
+    {
+        var enc = try libpomaac.Encoder.init(alloc, .{
+            .sample_rate = 48000,
+            .channels = 2,
+            .output_format = .raw,
+        });
+        defer enc.deinit();
+
+        const stream_info = enc.streamInfo();
+        var asc_buf: [libpomaac.bitstream.asc.max_asc_bytes]u8 = undefined;
+        const asc_bytes = try enc.audioSpecificConfig(&asc_buf);
+
+        var muxer = try Mp4Muxer.create(alloc, cover_path, stream_info, asc_bytes);
+        defer muxer.deinit();
+
+        var pcm: [1024 * 2]f32 = @splat(0.0);
+        const pkt_buf = try alloc.alloc(u8, stream_info.max_packet_bytes);
+        defer alloc.free(pkt_buf);
+
+        _ = try enc.pushInterleavedF32(&pcm);
+        enc.flush();
+        while (true) {
+            switch (try enc.pullPacket(pkt_buf)) {
+                .packet => |pkt| try muxer.writePacket(pkt.bytes),
+                .need_more_input => unreachable,
+                .end_of_stream => break,
+            }
+        }
+
+        var tags: meta.TagSet = .{};
+        defer tags.deinit(alloc);
+        try tags.artworks.append(alloc, .{
+            .format = .png,
+            .data = try alloc.dupe(u8, &png_stub),
+        });
+        try muxer.finish(try enc.finishStats(), &tags, true);
+    }
+
+    const cover_bytes = try readAllFileForTest(alloc, tmp.dir, io, "cover.m4a");
+    defer alloc.free(cover_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, cover_bytes, "covr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cover_bytes, &png_stub) != null);
 }

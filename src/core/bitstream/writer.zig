@@ -24,6 +24,14 @@ pub const BitWriter = struct {
         std.debug.assert(count <= 32);
         if (count == 0) return;
 
+        // Validate output capacity before mutating `bit_buf`/`bit_count` so a
+        // `BufferTooSmall` error preserves the `self.bit_count < 32` invariant.
+        const new_bit_count: usize = @as(usize, self.bit_count) + @as(usize, count);
+        if (new_bit_count >= 32) {
+            const flush_bytes = new_bit_count / 8;
+            if (flush_bytes > self.buf.len - self.byte_pos) return error.BufferTooSmall;
+        }
+
         const mask: u64 = if (count == 32) 0xFFFF_FFFF else (@as(u64, 1) << count) - 1;
         const masked: u64 = @as(u64, value) & mask;
 
@@ -106,8 +114,12 @@ test "BitWriter 32-bit word flush matches byte-level packing and detects overflo
     try bw_exact.writeBits(0xDEAD_BEEF, 32);
     try std.testing.expectEqualSlices(u8, &.{ 0xDE, 0xAD, 0xBE, 0xEF }, try bw_exact.finish());
 
-    // 3. Undersized 3-byte buffer returns BufferTooSmall on 32-bit write
+    // 3. Undersized 3-byte buffer returns BufferTooSmall on 32-bit write without corrupting bit_count.
     var small_buf: [3]u8 = undefined;
     var bw_small = BitWriter.init(&small_buf);
     try std.testing.expectError(error.BufferTooSmall, bw_small.writeBits(0xDEAD_BEEF, 32));
+    try std.testing.expect(bw_small.bit_count < 32);
+    try std.testing.expectEqual(@as(usize, 0), bw_small.totalBitsWritten());
+    try bw_small.writeBits(0xAB, 8);
+    try std.testing.expectEqualSlices(u8, &.{0xAB}, try bw_small.finish());
 }

@@ -11,7 +11,13 @@ const bit_writer = @import("writer.zig");
 pub const max_sfb_long: usize = 51;
 pub const max_sfb_short: usize = 15;
 pub const max_short_windows: usize = 8;
+pub const max_tns_filters: usize = 3;
 pub const max_grouped_sfb: usize = max_short_windows * max_sfb_short; // 120
+pub const noise_hcb: u4 = 13;
+pub const noise_offset: i32 = 90;
+pub const noise_pcm_offset: i32 = 256;
+pub const noise_energy_min: i32 = -100;
+pub const noise_energy_max: i32 = 155;
 
 pub const ElementId = enum(u3) {
     sce = 0,
@@ -50,7 +56,7 @@ pub const TnsData = struct {
     num_filters: [max_short_windows]u2 = @splat(0),
     /// Coefficient resolution per window (3 or 4).
     coef_res: [max_short_windows]u4 = @splat(4),
-    filters: [max_short_windows][3]TnsFilter = @splat(@splat(.{})),
+    filters: [max_short_windows][max_tns_filters]TnsFilter = @splat(@splat(.{})),
 
     pub fn reset(self: *TnsData) void {
         self.present = false;
@@ -118,6 +124,7 @@ pub const ChannelStream = struct {
     codebooks: [max_grouped_sfb]u4 = @splat(0),
     scalefactors: [max_grouped_sfb]u8 = @splat(104),
     intensity_positions: [max_grouped_sfb]i16 = @splat(0),
+    noise_energies: [max_grouped_sfb]i16 = @splat(0),
 
     /// Quantized MDCT lines (`1024` for long; `window * 128 + k` for 8 short windows).
     quantized: [1024]i16 = @splat(0),
@@ -145,6 +152,7 @@ pub const ChannelStream = struct {
         @memset(&self.codebooks, 0);
         @memset(&self.scalefactors, 104);
         @memset(&self.intensity_positions, 0);
+        @memset(&self.noise_energies, 0);
         @memset(&self.quantized, 0);
         self.tns.reset();
     }
@@ -328,13 +336,26 @@ pub fn countScalefactorDataBits(ch: *const ChannelStream, num_groups: usize) u32
     var bits: u32 = 0;
     var prev_sf: i32 = ch.global_gain;
     var prev_is: i32 = 0;
+    var prev_noise: i32 = @as(i32, ch.global_gain) - noise_offset;
+    var noise_pcm_flag = true;
 
     for (0..num_groups) |g| {
         for (0..bands) |b| {
             const idx = g * bands + b;
             const cb = ch.codebooks[idx];
             if (cb == 0) continue;
-            if (cb == 14 or cb == 15) {
+            if (cb == noise_hcb) {
+                const nrg: i32 = ch.noise_energies[idx];
+                if (noise_pcm_flag) {
+                    const delta = nrg - prev_noise;
+                    std.debug.assert(delta >= -256 and delta <= 255);
+                    bits += 9;
+                    noise_pcm_flag = false;
+                } else {
+                    bits += huffman.scalefactorDeltaBits(nrg - prev_noise);
+                }
+                prev_noise = nrg;
+            } else if (cb == 14 or cb == 15) {
                 const pos: i32 = ch.intensity_positions[idx];
                 bits += huffman.scalefactorDeltaBits(pos - prev_is);
                 prev_is = pos;
@@ -391,7 +412,7 @@ pub fn countChannelStreamBits(
     for (wg.slice(), 0..) |g_len, g| {
         for (0..bands) |b| {
             const cb = ch.codebooks[g * bands + b];
-            if (cb == 0 or cb == 14 or cb == 15) continue;
+            if (cb == 0 or cb == noise_hcb or cb == 14 or cb == 15) continue;
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
             for (0..g_len) |w| {
@@ -446,12 +467,25 @@ pub fn writeChannelStream(
     // scale_factor_data
     var prev_sf: i32 = ch.global_gain;
     var prev_is: i32 = 0;
+    var prev_noise: i32 = @as(i32, ch.global_gain) - noise_offset;
+    var noise_pcm_flag = true;
     for (0..wg.count) |g| {
         for (0..bands) |b| {
             const idx = g * bands + b;
             const cb = ch.codebooks[idx];
             if (cb == 0) continue;
-            if (cb == 14 or cb == 15) {
+            if (cb == noise_hcb) {
+                const nrg: i32 = ch.noise_energies[idx];
+                if (noise_pcm_flag) {
+                    const delta = nrg - prev_noise;
+                    std.debug.assert(delta >= -256 and delta <= 255);
+                    try bw.writeBits(@intCast(delta + noise_pcm_offset), 9);
+                    noise_pcm_flag = false;
+                } else {
+                    try huffman.writeScalefactorDelta(bw, nrg - prev_noise);
+                }
+                prev_noise = nrg;
+            } else if (cb == 14 or cb == 15) {
                 const pos: i32 = ch.intensity_positions[idx];
                 try huffman.writeScalefactorDelta(bw, pos - prev_is);
                 prev_is = pos;
@@ -473,7 +507,7 @@ pub fn writeChannelStream(
     for (wg.slice(), 0..) |g_len, g| {
         for (0..bands) |b| {
             const cb = ch.codebooks[g * bands + b];
-            if (cb == 0 or cb == 14 or cb == 15) continue;
+            if (cb == 0 or cb == noise_hcb or cb == 14 or cb == 15) continue;
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
             for (0..g_len) |w| {

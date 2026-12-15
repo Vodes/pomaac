@@ -29,6 +29,10 @@ const min_pred_gain_long: f32 = 1.4;
 const min_pred_gain_short: f32 = 1.35;
 const min_energy_gain_long: f32 = 1.4;
 const min_energy_gain_short: f32 = 1.35;
+const max_reflection_pole: f32 = 0.80;
+const min_tap_marginal_gain: f32 = 1.015;
+const split_freq_hz_long: f32 = 6000.0;
+const split_acf_divergence: f64 = 0.65;
 
 const primary_start_hz_long: f32 = 1500.0;
 const retry_start_hz_long: f32 = 2500.0;
@@ -77,6 +81,59 @@ pub fn tnsMaxBands(sample_rate: u32, is_short: bool) usize {
     };
 }
 
+/// Active TNS filter span covering a specific `(window, band)` without copying filter coefficients.
+pub const ActiveFilterSpan = struct {
+    coef_res: u4,
+    start_band: usize,
+    end_band: usize,
+    filter: *const frame.TnsFilter,
+
+    pub fn eql(a: ActiveFilterSpan, b: ActiveFilterSpan) bool {
+        if (a.coef_res != b.coef_res or
+            a.start_band != b.start_band or
+            a.end_band != b.end_band or
+            a.filter.order != b.filter.order or
+            a.filter.direction != b.filter.direction)
+        {
+            return false;
+        }
+        return std.mem.eql(i8, a.filter.coefs[0..a.filter.order], b.filter.coefs[0..b.filter.order]);
+    }
+};
+
+/// Returns the active TNS filter span covering `(w, band)` in ISO top-down band order,
+/// or `null` if no active (`order > 0`) filter covers `band`.
+pub fn activeFilterForBand(
+    tns_data: *const frame.TnsData,
+    w: usize,
+    band: usize,
+    num_swb: usize,
+    mmm: usize,
+) ?ActiveFilterSpan {
+    if (!tns_data.present or band >= mmm) return null;
+    const n_filt = tns_data.num_filters[w];
+    if (n_filt == 0) return null;
+
+    var bottom: usize = num_swb;
+    for (0..n_filt) |f| {
+        const flt = &tns_data.filters[w][f];
+        const top = bottom;
+        bottom = top -| @as(usize, flt.length);
+        if (flt.order == 0) continue;
+        const start_band = @min(bottom, mmm);
+        const end_band = @min(top, mmm);
+        if (band >= start_band and band < end_band) {
+            return .{
+                .coef_res = tns_data.coef_res[w],
+                .start_band = start_band,
+                .end_band = end_band,
+                .filter = flt,
+            };
+        }
+    }
+    return null;
+}
+
 /// Summary returned by `TnsState.applyTns`.
 pub const TnsResult = struct {
     active: bool = false,
@@ -93,7 +150,7 @@ pub const TnsState = struct {
 
     /// Analyzes `spectrum` (1024 MDCT lines: one 1024-line block for long/transition
     /// sequences or eight contiguous 128-line windows for `.eight_short`), applies
-    /// upward all-zero FIR TNS filtering in place where temporal shaping is beneficial,
+    /// TNS analysis FIR filtering in place where temporal shaping is beneficial,
     /// and populates `out_tns` in exact `frame.TnsData` bitstream layout.
     ///
     /// Zero heap allocations. Must be called per channel BEFORE M/S & IS stereo
@@ -107,6 +164,19 @@ pub const TnsState = struct {
         sample_rate: u32,
         out_tns: *frame.TnsData,
     ) TnsResult {
+        return self.applyTnsWithMode(spectrum, window_sequence, swb_offsets, max_sfb, sample_rate, false, out_tns);
+    }
+
+    pub fn applyTnsWithMode(
+        self: *const TnsState,
+        spectrum: *[1024]f32,
+        window_sequence: mdct.WindowSequence,
+        swb_offsets: []const u16,
+        max_sfb: u8,
+        sample_rate: u32,
+        fast_mode: bool,
+        out_tns: *frame.TnsData,
+    ) TnsResult {
         out_tns.reset();
         if (!self.enabled or max_sfb == 0 or swb_offsets.len < 2) {
             return .{};
@@ -118,44 +188,74 @@ pub const TnsState = struct {
         const applied_end_sfb = @min(@as(usize, max_sfb), @min(max_bands, num_swb));
         if (applied_end_sfb == 0) return .{};
 
-        const num_windows: usize = if (is_short) frame.max_short_windows else 1;
-        const win_len: usize = if (is_short) 128 else 1024;
-        const coef_res: u4 = if (is_short) coef_res_short else coef_res_long;
-        std.debug.assert(swb_offsets[num_swb] == win_len);
+        const plan = planChannelTns(
+            spectrum,
+            window_sequence,
+            swb_offsets,
+            applied_end_sfb,
+            sample_rate,
+            fast_mode,
+        );
+        return commitChannelTns(spectrum, &plan, swb_offsets, applied_end_sfb, is_short, out_tns);
+    }
 
-        var result: TnsResult = .{};
-        for (0..num_windows) |w| {
-            const win_spec = spectrum[w * win_len ..][0..win_len];
-            var flt: frame.TnsFilter = .{};
-            const pred_gain = analyzeAndFilterWindow(
-                win_spec,
+    /// Joint CPE TNS analysis with stereo TNS synchronization (`TnsSync`):
+    /// analyzes Left and Right channels before filtering, synchronizes matched/correlated
+    /// L/R TNS filters to preserve M/S stereo compaction and IS compatibility, then commits
+    /// both channels' FIR filters in place.
+    pub fn applyTnsPair(
+        self: *const TnsState,
+        left_spec: *[1024]f32,
+        right_spec: *[1024]f32,
+        window_sequence: mdct.WindowSequence,
+        swb_offsets: []const u16,
+        max_sfb: u8,
+        sample_rate: u32,
+        fast_mode: bool,
+        out_left: *frame.TnsData,
+        out_right: *frame.TnsData,
+    ) struct { left: TnsResult, right: TnsResult } {
+        out_left.reset();
+        out_right.reset();
+        if (!self.enabled or max_sfb == 0 or swb_offsets.len < 2) {
+            return .{ .left = .{}, .right = .{} };
+        }
+
+        const is_short = window_sequence == .eight_short;
+        const num_swb = swb_offsets.len - 1;
+        const max_bands = tnsMaxBands(sample_rate, is_short);
+        const applied_end_sfb = @min(@as(usize, max_sfb), @min(max_bands, num_swb));
+        if (applied_end_sfb == 0) return .{ .left = .{}, .right = .{} };
+
+        var plan_l = planChannelTns(left_spec, window_sequence, swb_offsets, applied_end_sfb, sample_rate, fast_mode);
+        var plan_r = planChannelTns(right_spec, window_sequence, swb_offsets, applied_end_sfb, sample_rate, fast_mode);
+
+        if (!fast_mode) {
+            syncStereoTnsPlans(
+                left_spec,
+                right_spec,
+                &plan_l,
+                &plan_r,
                 swb_offsets,
                 applied_end_sfb,
                 sample_rate,
                 is_short,
-                &flt,
             );
-            if (flt.order > 0) {
-                out_tns.present = true;
-                out_tns.num_filters[w] = 1;
-                out_tns.coef_res[w] = coef_res;
-                out_tns.filters[w][0] = flt;
-                result.active = true;
-                result.num_active_windows += 1;
-                result.max_pred_gain = @max(result.max_pred_gain, pred_gain);
-            }
         }
 
-        return result;
+        return .{
+            .left = commitChannelTns(left_spec, &plan_l, swb_offsets, applied_end_sfb, is_short, out_left),
+            .right = commitChannelTns(right_spec, &plan_r, swb_offsets, applied_end_sfb, is_short, out_right),
+        };
     }
 };
 
 /// Drops any TNS filter whose active span becomes empty (`bottom >= min(tns_max_bands, max_sfb)`)
 /// after `max_sfb` is reduced by trailing-zero band trimming, avoiding wasted TNS header bits.
 ///
-/// Because `applyTns` always uses upward (`direction = false`) filtering and sets
-/// `filter.length = num_swb - start_sfb`, trimming `max_sfb` to any value `> start_sfb`
-/// preserves exact decoder IIR reconstruction on all surviving bands `[start_sfb .. min(tns_max_bands, max_sfb))`.
+/// Handles single- and multi-filter (`1..3`) long blocks cleanly: upper out-of-range filters
+/// above an active lower filter keep their `length` spacer with `order = 0`, and trailing
+/// `order = 0` filters are stripped.
 pub fn sanitizeAfterTrim(
     tns_data: *frame.TnsData,
     num_swb: usize,
@@ -170,12 +270,32 @@ pub fn sanitizeAfterTrim(
     var any_active = false;
 
     for (0..num_windows) |w| {
-        if (tns_data.num_filters[w] == 0) continue;
-        const flt = &tns_data.filters[w][0];
-        const bottom = num_swb -| @as(usize, flt.length);
-        if (flt.order == 0 or bottom >= mmm) {
+        var n_filt: usize = tns_data.num_filters[w];
+        if (n_filt == 0) continue;
+
+        var bottom: usize = num_swb;
+        for (0..n_filt) |f| {
+            const flt = &tns_data.filters[w][f];
+            const top = bottom;
+            bottom = top -| @as(usize, flt.length);
+            if (flt.order > 0 and bottom >= mmm) {
+                flt.order = 0;
+            }
+        }
+        while (n_filt > 0 and tns_data.filters[w][n_filt - 1].order == 0) {
+            n_filt -= 1;
+        }
+        var win_has_active = false;
+        for (0..n_filt) |f| {
+            if (tns_data.filters[w][f].order > 0) {
+                win_has_active = true;
+                break;
+            }
+        }
+        if (!win_has_active) {
             tns_data.num_filters[w] = 0;
         } else {
+            tns_data.num_filters[w] = @intCast(n_filt);
             any_active = true;
         }
     }
@@ -520,9 +640,16 @@ fn sumEnergy(slice: []const f32) f64 {
     return acc;
 }
 
-/// Out-of-place forward TNS analysis FIR (`y[n] = x[n] + sum(a[i] * x[n - 1 - i])`)
-/// returning filtered output energy in a single vectorized pass without delay-line shifts.
-fn applyAnalysisFirOutOfPlaceAndEnergy(src: []const f32, dst: []f32, lpc: []const f32) f64 {
+/// Out-of-place bidirectional TNS analysis FIR returning filtered output energy in a
+/// single vectorized pass without delay-line shifts:
+/// - Upward (`direction_down == false`):   `y[n] = x[n] + sum(a[i] * x[n - 1 - i])`
+/// - Downward (`direction_down == true`):  `y[n] = x[n] + sum(a[i] * x[n + 1 + i])`
+fn applyAnalysisFirOutOfPlaceAndEnergy(
+    src: []const f32,
+    dst: []f32,
+    lpc: []const f32,
+    direction_down: bool,
+) f64 {
     const order = lpc.len;
     std.debug.assert(src.len == dst.len and order <= max_order);
     if (order == 0) {
@@ -533,42 +660,73 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(src: []const f32, dst: []f32, lpc: []cons
     var e_acc: simd.F64x4 = @splat(0.0);
     var e_scalar: f64 = 0.0;
 
-    const head = @min(order, src.len);
-    for (0..head) |n| {
-        var y = src[n];
-        for (0..n) |i| {
-            y += lpc[i] * src[n - 1 - i];
+    if (!direction_down) {
+        const head = @min(order, src.len);
+        for (0..head) |n| {
+            var y = src[n];
+            for (0..n) |i| {
+                y += lpc[i] * src[n - 1 - i];
+            }
+            dst[n] = y;
+            const yd: f64 = y;
+            e_scalar += yd * yd;
         }
-        dst[n] = y;
-        const yd: f64 = y;
-        e_scalar += yd * yd;
-    }
 
-    var n: usize = head;
-    while (n + 8 <= src.len) : (n += 8) {
-        var vy: simd.F32x8 = src[n..][0..8].*;
-        for (0..order) |i| {
-            const tap: simd.F32x8 = @splat(lpc[i]);
-            const x_prev: simd.F32x8 = src[n - 1 - i ..][0..8].*;
-            vy = @mulAdd(simd.F32x8, tap, x_prev, vy);
+        var n: usize = head;
+        while (n + 8 <= src.len) : (n += 8) {
+            var vy: simd.F32x8 = src[n..][0..8].*;
+            for (0..order) |i| {
+                const tap: simd.F32x8 = @splat(lpc[i]);
+                const x_prev: simd.F32x8 = src[n - 1 - i ..][0..8].*;
+                vy = @mulAdd(simd.F32x8, tap, x_prev, vy);
+            }
+            dst[n..][0..8].* = vy;
+            const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
+            const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
+            const lo_d: simd.F64x4 = @floatCast(lo_f);
+            const hi_d: simd.F64x4 = @floatCast(hi_f);
+            e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+            e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
         }
-        dst[n..][0..8].* = vy;
-        const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
-        const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
-        const lo_d: simd.F64x4 = @floatCast(lo_f);
-        const hi_d: simd.F64x4 = @floatCast(hi_f);
-        e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
-        e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
-    }
 
-    while (n < src.len) : (n += 1) {
-        var y = src[n];
-        for (0..order) |i| {
-            y += lpc[i] * src[n - 1 - i];
+        while (n < src.len) : (n += 1) {
+            var y = src[n];
+            for (0..order) |i| {
+                y += lpc[i] * src[n - 1 - i];
+            }
+            dst[n] = y;
+            const yd: f64 = y;
+            e_scalar += yd * yd;
         }
-        dst[n] = y;
-        const yd: f64 = y;
-        e_scalar += yd * yd;
+    } else {
+        const body_end: usize = src.len -| order;
+        var n: usize = 0;
+        while (n + 8 <= body_end) : (n += 8) {
+            var vy: simd.F32x8 = src[n..][0..8].*;
+            for (0..order) |i| {
+                const tap: simd.F32x8 = @splat(lpc[i]);
+                const x_next: simd.F32x8 = src[n + 1 + i ..][0..8].*;
+                vy = @mulAdd(simd.F32x8, tap, x_next, vy);
+            }
+            dst[n..][0..8].* = vy;
+            const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
+            const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
+            const lo_d: simd.F64x4 = @floatCast(lo_f);
+            const hi_d: simd.F64x4 = @floatCast(hi_f);
+            e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+            e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+        }
+
+        while (n < src.len) : (n += 1) {
+            var y = src[n];
+            const max_i = @min(order, src.len - 1 - n);
+            for (0..max_i) |i| {
+                y += lpc[i] * src[n + 1 + i];
+            }
+            dst[n] = y;
+            const yd: f64 = y;
+            e_scalar += yd * yd;
+        }
     }
 
     return e_scalar + @reduce(.Add, e_acc);
@@ -599,25 +757,213 @@ fn effectiveSpectralLines(slice: []const f32) f64 {
     return (sum2 * sum2) / sum4;
 }
 
-/// Runs TNS analysis, quantization, energy-gain verification, and in-place FIR
-/// filtering for one long block (1024 lines) or one short window (128 lines).
-fn analyzeAndFilterWindow(
-    win_spec: []f32,
+/// Damps sharp reflection poles (`max|k| > max_reflection_pole`) uniformly so the
+/// decoder all-pole IIR synthesis filter stays well inside the unit circle and cannot
+/// amplify quantization noise into audible ringing.
+fn dampReflections(reflections: []f32) void {
+    var max_abs: f32 = 0.0;
+    for (reflections) |k| {
+        const a = @abs(k);
+        if (a > max_abs) max_abs = a;
+    }
+    if (max_abs > max_reflection_pole) {
+        const scale = max_reflection_pole / max_abs;
+        for (reflections) |*k| {
+            k.* *= scale;
+        }
+    }
+}
+
+const QuantizedFilterFit = struct {
+    order: usize = 0,
+    coefs: [max_order_long]i8 = @splat(0),
+    lpc: [max_order_long]f32 = @splat(0.0),
+    post_q_gain: f32 = 1.0,
+};
+
+/// Quantizes `reflections` at `coef_res` (3 or 4 bits), prunes trailing zero and
+/// negligible-gain taps, computes exact post-quantization prediction gain, and builds
+/// decoder-matched LPC taps.
+fn quantizeAndPruneReflections(reflections: []const f32, coef_res: u4) QuantizedFilterFit {
+    const order = reflections.len;
+    var fit: QuantizedFilterFit = .{};
+    var k_deq: [max_order_long]f32 = @splat(0.0);
+
+    for (0..order) |i| {
+        const q = quantizeReflection(reflections[i], coef_res);
+        fit.coefs[i] = q;
+        k_deq[i] = dequantizeReflection(q, coef_res);
+    }
+
+    var retained: usize = order;
+    while (retained > 0) {
+        const q = fit.coefs[retained - 1];
+        if (q == 0) {
+            retained -= 1;
+            continue;
+        }
+        const k = k_deq[retained - 1];
+        const marginal_gain = 1.0 / @max(1.0 - k * k, 1e-6);
+        if (retained > 2 and marginal_gain < min_tap_marginal_gain) {
+            fit.coefs[retained - 1] = 0;
+            k_deq[retained - 1] = 0.0;
+            retained -= 1;
+            continue;
+        }
+        break;
+    }
+
+    if (retained == 0) return fit;
+
+    var gain: f64 = 1.0;
+    for (0..retained) |i| {
+        const k: f64 = k_deq[i];
+        gain /= @max(1.0 - k * k, 1e-6);
+    }
+    fit.order = retained;
+    fit.post_q_gain = @floatCast(@min(gain, 1e6));
+    reflectionToLpc(k_deq[0..retained], fit.lpc[0..retained]);
+    return fit;
+}
+
+/// Evaluates normalized lag-1..4 autocorrelation on `slice` to measure whether lower and
+/// upper spectral regions have divergent temporal envelopes (warranting 2-filter TNS).
+fn computeNormalizedLags4(slice: []const f32, out: *[4]f64) bool {
+    if (slice.len <= 8) return false;
+    var r0: f64 = 0.0;
+    for (slice) |v| r0 += @as(f64, v) * @as(f64, v);
+    if (r0 <= energy_epsilon or !std.math.isFinite(r0)) return false;
+    const inv_r0 = 1.0 / r0;
+    for (0..4) |k| {
+        const lag = k + 1;
+        var s: f64 = 0.0;
+        for (0..slice.len - lag) |j| {
+            s += @as(f64, slice[j]) * @as(f64, slice[j + lag]);
+        }
+        out[k] = s * inv_r0;
+    }
+    return true;
+}
+
+const SectionFit = struct {
+    active: bool = false,
+    filter: frame.TnsFilter = .{},
+    lpc: [max_order_long]f32 = @splat(0.0),
+    pred_gain: f32 = 1.0,
+    src_energy: f64 = 0.0,
+    flt_energy: f64 = 0.0,
+};
+
+fn evalFilterOnSlice(
+    src_slice: []const f32,
+    lpc: []const f32,
+    allow_down: bool,
+    prefer_down: bool,
+    scratch: *[1024]f32,
+) struct { flt_energy: f64, direction_down: bool } {
+    const dst = scratch[0..src_slice.len];
+    const e_up = applyAnalysisFirOutOfPlaceAndEnergy(src_slice, dst, lpc, false);
+    if (!allow_down) {
+        return .{ .flt_energy = e_up, .direction_down = false };
+    }
+    const e_down = applyAnalysisFirOutOfPlaceAndEnergy(src_slice, dst, lpc, true);
+    // Slight preference for upward unless downward gives a real energy reduction (or LONG_STOP).
+    const down_bias: f64 = if (prefer_down) 1.0 else 0.985;
+    if (e_down < e_up * down_bias) {
+        return .{ .flt_energy = e_down, .direction_down = true };
+    }
+    return .{ .flt_energy = e_up, .direction_down = false };
+}
+
+/// Fits a single TNS filter over `[start_sfb .. end_sfb)` at `coef_res`, without mutating `win_spec`.
+fn fitSectionFilter(
+    win_spec: []const f32,
+    whitened: []const f32,
+    swb_offsets: []const u16,
+    start_sfb: usize,
+    end_sfb: usize,
+    top_sfb: usize,
+    order: usize,
+    coef_res: u4,
+    lag_win: []const f64,
+    min_pred_gain: f32,
+    min_energy_gain: f64,
+    allow_down: bool,
+    prefer_down: bool,
+    scratch: *[1024]f32,
+) SectionFit {
+    if (end_sfb <= start_sfb or top_sfb <= start_sfb) return .{};
+    const start_line: usize = swb_offsets[start_sfb];
+    const end_line: usize = swb_offsets[end_sfb];
+    if (end_line <= start_line or (end_line - start_line) <= order * 2) return .{};
+
+    const w_slice = whitened[start_line..end_line];
+    if (effectiveSpectralLines(w_slice) < @as(f64, @floatFromInt(order * 2))) return .{};
+
+    var reflections: [max_order_long]f32 = @splat(0.0);
+    const pred_gain = computeReflections(w_slice, lag_win[0 .. order + 1], reflections[0..order]);
+    if (pred_gain <= min_pred_gain) return .{};
+
+    dampReflections(reflections[0..order]);
+    const qfit = quantizeAndPruneReflections(reflections[0..order], coef_res);
+    if (qfit.order == 0 or qfit.post_q_gain < min_pred_gain * 0.90) return .{};
+
+    const src_slice = win_spec[start_line..end_line];
+    const src_energy = sumEnergy(src_slice);
+    if (src_energy <= energy_epsilon) return .{};
+
+    const eval = evalFilterOnSlice(src_slice, qfit.lpc[0..qfit.order], allow_down, prefer_down, scratch);
+    if (src_energy < eval.flt_energy * min_energy_gain) return .{};
+
+    var flt: frame.TnsFilter = .{
+        .length = @intCast(top_sfb - start_sfb),
+        .order = @intCast(qfit.order),
+        .direction = eval.direction_down,
+    };
+    @memcpy(flt.coefs[0..qfit.order], qfit.coefs[0..qfit.order]);
+
+    return .{
+        .active = true,
+        .filter = flt,
+        .lpc = qfit.lpc,
+        .pred_gain = pred_gain,
+        .src_energy = src_energy,
+        .flt_energy = eval.flt_energy,
+    };
+}
+
+const WindowTnsPlan = struct {
+    num_filters: u2 = 0,
+    coef_res: u4 = 4,
+    filters: [frame.max_tns_filters]frame.TnsFilter = @splat(.{}),
+    lpc: [frame.max_tns_filters][max_order_long]f32 = @splat(@splat(0.0)),
+    max_pred_gain: f32 = 1.0,
+    src_energy: f64 = 0.0,
+    flt_energy: f64 = 0.0,
+};
+
+const ChannelTnsPlan = struct {
+    windows: [frame.max_short_windows]WindowTnsPlan = @splat(.{}),
+};
+
+fn planSingleFilterWindow(
+    win_spec: []const f32,
+    whitened: []const f32,
     swb_offsets: []const u16,
     applied_end_sfb: usize,
     sample_rate: u32,
     is_short: bool,
-    out_filter: *frame.TnsFilter,
-) f32 {
-    out_filter.* = .{};
-
+    allow_down: bool,
+    prefer_down: bool,
+    coef_res: u4,
+    scratch: *[1024]f32,
+) WindowTnsPlan {
+    var plan: WindowTnsPlan = .{ .coef_res = coef_res };
     const num_swb = swb_offsets.len - 1;
     const order: usize = if (is_short) max_order_short else max_order_long;
-    const coef_res: u4 = if (is_short) coef_res_short else coef_res_long;
     const min_pred_gain: f32 = if (is_short) min_pred_gain_short else min_pred_gain_long;
     const min_energy_gain: f64 = if (is_short) min_energy_gain_short else min_energy_gain_long;
     const lag_win: []const f64 = if (is_short) &lag_window_short else &lag_window_long;
-    const pole: f32 = if (is_short) whiten_pole_short else whiten_pole_long;
 
     const primary_start_sfb = frequencyToSfb(
         if (is_short) primary_start_hz_short else primary_start_hz_long,
@@ -629,100 +975,501 @@ fn analyzeAndFilterWindow(
         sample_rate,
         swb_offsets,
     );
-    if (applied_end_sfb <= primary_start_sfb) return 1.0;
+    if (applied_end_sfb <= primary_start_sfb) return plan;
 
     var analysis_end_sfb = @min(applied_end_sfb, frequencyToSfb(analysis_end_hz, sample_rate, swb_offsets));
-    if (analysis_end_sfb <= primary_start_sfb) {
-        analysis_end_sfb = applied_end_sfb;
-    }
+    if (analysis_end_sfb <= primary_start_sfb) analysis_end_sfb = applied_end_sfb;
 
     const analysis_start_line: usize = swb_offsets[primary_start_sfb];
     const analysis_end_line: usize = swb_offsets[analysis_end_sfb];
     if (analysis_end_line <= analysis_start_line or (analysis_end_line - analysis_start_line) <= order * 2) {
-        return 1.0;
+        return plan;
     }
 
-    // 1. Whiten spectrum for autocorrelation so LPC tracks temporal envelope across all bands.
-    var whitened: [1024]f32 = undefined;
-    if (!whitenSpectrum(win_spec, whitened[0..win_spec.len], pole)) {
-        return 1.0;
-    }
-
-    // Reject narrowband stationary tones whose effective spectral support is too
-    // sparse for an order-P AR model (prevents smearing ringing into silent bins).
     const analysis_slice = whitened[analysis_start_line..analysis_end_line];
     if (effectiveSpectralLines(analysis_slice) < @as(f64, @floatFromInt(order * 2))) {
-        return 1.0;
+        return plan;
     }
 
-    // 2. Autocorrelation + lag window + Schur/Levinson-Durbin recursion.
     var reflections: [max_order_long]f32 = @splat(0.0);
-    const pred_gain = computeReflections(
-        analysis_slice,
-        lag_win,
-        reflections[0..order],
-    );
-    if (pred_gain <= min_pred_gain) {
-        return pred_gain;
-    }
+    const pred_gain = computeReflections(analysis_slice, lag_win, reflections[0..order]);
+    if (pred_gain <= min_pred_gain) return plan;
 
-    // 3. Quantize & dequantize reflection coefficients per ISO/IEC 14496-3, trimming trailing zeros.
-    var quantized: [max_order_long]i8 = @splat(0);
-    var k_deq: [max_order_long]f32 = @splat(0.0);
-    for (0..order) |i| {
-        const q = quantizeReflection(reflections[i], coef_res);
-        quantized[i] = q;
-        k_deq[i] = dequantizeReflection(q, coef_res);
-    }
+    dampReflections(reflections[0..order]);
+    const qfit = quantizeAndPruneReflections(reflections[0..order], coef_res);
+    if (qfit.order == 0 or qfit.post_q_gain < min_pred_gain * 0.90) return plan;
 
-    var retained: usize = order;
-    while (retained > 0 and quantized[retained - 1] == 0) {
-        retained -= 1;
-    }
-    if (retained == 0) {
-        return pred_gain;
-    }
-
-    // 4. Convert DEQUANTIZED reflection coefficients to exact decoder-matched LPC taps.
-    var lpc: [max_order_long]f32 = @splat(0.0);
-    reflectionToLpc(k_deq[0..retained], lpc[0..retained]);
-
-    // 5. Verify actual unwhitened energy reduction (try primary start SFB, then higher retry SFB).
     const candidates = [_]usize{ primary_start_sfb, retry_start_sfb };
-    var candidate_buf: [1024]f32 = undefined;
-
     for (candidates, 0..) |start_sfb, attempt| {
-        if (attempt > 0 and (start_sfb <= primary_start_sfb or start_sfb >= applied_end_sfb)) {
-            continue;
-        }
+        if (attempt > 0 and (start_sfb <= primary_start_sfb or start_sfb >= applied_end_sfb)) continue;
         const start_line: usize = swb_offsets[start_sfb];
         const end_line: usize = swb_offsets[applied_end_sfb];
-        if (end_line <= start_line or (end_line - start_line) <= retained) {
-            continue;
-        }
+        if (end_line <= start_line or (end_line - start_line) <= qfit.order) continue;
 
-        const span_len = end_line - start_line;
         const src_slice = win_spec[start_line..end_line];
-        const dst_slice = candidate_buf[0..span_len];
-
         const src_energy = sumEnergy(src_slice);
         if (src_energy <= energy_epsilon) continue;
 
-        const flt_energy = applyAnalysisFirOutOfPlaceAndEnergy(src_slice, dst_slice, lpc[0..retained]);
-
-        if (src_energy >= flt_energy * min_energy_gain) {
-            @memcpy(src_slice, dst_slice);
-            out_filter.* = .{
+        const eval = evalFilterOnSlice(src_slice, qfit.lpc[0..qfit.order], allow_down, prefer_down, scratch);
+        if (src_energy >= eval.flt_energy * min_energy_gain) {
+            plan.num_filters = 1;
+            plan.filters[0] = .{
                 .length = @intCast(num_swb - start_sfb),
-                .order = @intCast(retained),
-                .direction = false,
+                .order = @intCast(qfit.order),
+                .direction = eval.direction_down,
             };
-            @memcpy(out_filter.coefs[0..retained], quantized[0..retained]);
-            return pred_gain;
+            @memcpy(plan.filters[0].coefs[0..qfit.order], qfit.coefs[0..qfit.order]);
+            plan.lpc[0] = qfit.lpc;
+            plan.max_pred_gain = pred_gain;
+            plan.src_energy = src_energy;
+            plan.flt_energy = eval.flt_energy;
+            return plan;
+        }
+    }
+    return plan;
+}
+
+fn planLongWindowTns(
+    win_spec: []const f32,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    sample_rate: u32,
+    window_sequence: mdct.WindowSequence,
+    fast_mode: bool,
+) WindowTnsPlan {
+    var whitened: [1024]f32 = undefined;
+    if (!whitenSpectrum(win_spec, whitened[0..win_spec.len], whiten_pole_long)) {
+        return .{};
+    }
+
+    var scratch: [1024]f32 = undefined;
+    const allow_down = !fast_mode and (window_sequence != .long_start);
+    const prefer_down = window_sequence == .long_stop;
+
+    // 1. Evaluate primary single-filter candidate at 4-bit resolution.
+    var best = planSingleFilterWindow(
+        win_spec,
+        &whitened,
+        swb_offsets,
+        applied_end_sfb,
+        sample_rate,
+        false,
+        allow_down,
+        prefer_down,
+        coef_res_long,
+        &scratch,
+    );
+
+    if (fast_mode) return best;
+
+    // 2. Multi-section 2-filter check: if lower (~1.5..6 kHz) and upper (~6..16 kHz)
+    //    normalized ACFs diverge strongly, test two non-overlapping TNS filters.
+    const num_swb = swb_offsets.len - 1;
+    const primary_start_sfb = frequencyToSfb(primary_start_hz_long, sample_rate, swb_offsets);
+    if (applied_end_sfb >= primary_start_sfb + 14) {
+        const raw_split = frequencyToSfb(split_freq_hz_long, sample_rate, swb_offsets);
+        const split_sfb = std.math.clamp(raw_split, primary_start_sfb + 6, applied_end_sfb - 6);
+        const lo_slice = whitened[swb_offsets[primary_start_sfb]..swb_offsets[split_sfb]];
+        const hi_slice = whitened[swb_offsets[split_sfb]..swb_offsets[applied_end_sfb]];
+        var r_lo: [4]f64 = undefined;
+        var r_hi: [4]f64 = undefined;
+        if (computeNormalizedLags4(lo_slice, &r_lo) and computeNormalizedLags4(hi_slice, &r_hi)) {
+            var acf_diff: f64 = 0.0;
+            for (0..4) |k| acf_diff += @abs(r_lo[k] - r_hi[k]);
+            if (acf_diff > split_acf_divergence) {
+                const hi_fit = fitSectionFilter(
+                    win_spec,
+                    &whitened,
+                    swb_offsets,
+                    split_sfb,
+                    applied_end_sfb,
+                    num_swb,
+                    8,
+                    coef_res_long,
+                    &lag_window_long,
+                    min_pred_gain_long,
+                    min_energy_gain_long,
+                    allow_down,
+                    prefer_down,
+                    &scratch,
+                );
+                const lo_fit = fitSectionFilter(
+                    win_spec,
+                    &whitened,
+                    swb_offsets,
+                    primary_start_sfb,
+                    split_sfb,
+                    split_sfb,
+                    10,
+                    coef_res_long,
+                    &lag_window_long,
+                    min_pred_gain_long,
+                    min_energy_gain_long,
+                    allow_down,
+                    prefer_down,
+                    &scratch,
+                );
+                if (hi_fit.active or lo_fit.active) {
+                    const lo_src = sumEnergy(win_spec[swb_offsets[primary_start_sfb]..swb_offsets[split_sfb]]);
+                    const hi_src = sumEnergy(win_spec[swb_offsets[split_sfb]..swb_offsets[applied_end_sfb]]);
+                    const split_src = lo_src + hi_src;
+                    const split_flt = (if (lo_fit.active) lo_fit.flt_energy else lo_src) +
+                        (if (hi_fit.active) hi_fit.flt_energy else hi_src);
+
+                    const best_total_flt = if (best.num_filters == 1) blk: {
+                        const best_start_sfb = num_swb -| @as(usize, best.filters[0].length);
+                        const unfilt_lo = if (best_start_sfb > primary_start_sfb)
+                            sumEnergy(win_spec[swb_offsets[primary_start_sfb]..swb_offsets[best_start_sfb]])
+                        else
+                            0.0;
+                        break :blk best.flt_energy + unfilt_lo;
+                    } else split_src;
+
+                    const beat_single = if (best.num_filters == 0)
+                        (split_src >= split_flt * min_energy_gain_long)
+                    else
+                        (split_flt < best_total_flt * 0.88);
+
+                    if (beat_single) {
+                        var split_plan: WindowTnsPlan = .{
+                            .coef_res = coef_res_long,
+                            .src_energy = split_src,
+                            .flt_energy = split_flt,
+                        };
+                        if (hi_fit.active and lo_fit.active) {
+                            split_plan.num_filters = 2;
+                            split_plan.filters[0] = hi_fit.filter;
+                            split_plan.lpc[0] = hi_fit.lpc;
+                            split_plan.filters[1] = lo_fit.filter;
+                            split_plan.lpc[1] = lo_fit.lpc;
+                            split_plan.max_pred_gain = @max(hi_fit.pred_gain, lo_fit.pred_gain);
+                        } else if (hi_fit.active) {
+                            split_plan.num_filters = 1;
+                            split_plan.filters[0] = hi_fit.filter;
+                            split_plan.lpc[0] = hi_fit.lpc;
+                            split_plan.max_pred_gain = hi_fit.pred_gain;
+                        } else {
+                            // Lower-only filter: emit an order-0 spacer for the upper region.
+                            split_plan.num_filters = 2;
+                            split_plan.filters[0] = .{
+                                .length = @intCast(num_swb - split_sfb),
+                                .order = 0,
+                                .direction = false,
+                            };
+                            split_plan.filters[1] = lo_fit.filter;
+                            split_plan.lpc[1] = lo_fit.lpc;
+                            split_plan.max_pred_gain = lo_fit.pred_gain;
+                        }
+                        best = split_plan;
+                    }
+                }
+            }
         }
     }
 
-    return pred_gain;
+    // 3. 3-bit vs 4-bit MSE selection for single-filter long TNS: if 3-bit stays within
+    //    3% of 4-bit filtered energy while saving >= 4 bits, use 3-bit coefficient resolution.
+    if (best.num_filters == 1 and best.filters[0].order >= 4) {
+        const plan3 = planSingleFilterWindow(
+            win_spec,
+            &whitened,
+            swb_offsets,
+            applied_end_sfb,
+            sample_rate,
+            false,
+            allow_down,
+            prefer_down,
+            coef_res_short,
+            &scratch,
+        );
+        if (plan3.num_filters == 1 and plan3.filters[0].length == best.filters[0].length) {
+            const bits4 = @as(u32, best.filters[0].order) * best.filters[0].coefficientWidth(coef_res_long);
+            const bits3 = @as(u32, plan3.filters[0].order) * plan3.filters[0].coefficientWidth(coef_res_short);
+            if (bits3 + 4 <= bits4 and plan3.flt_energy <= best.flt_energy * 1.03) {
+                best = plan3;
+            }
+        }
+    }
+
+    return best;
+}
+
+fn planChannelTns(
+    spectrum: *const [1024]f32,
+    window_sequence: mdct.WindowSequence,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    sample_rate: u32,
+    fast_mode: bool,
+) ChannelTnsPlan {
+    var plan: ChannelTnsPlan = .{};
+    const is_short = window_sequence == .eight_short;
+    const num_swb = swb_offsets.len - 1;
+    const win_len: usize = if (is_short) 128 else 1024;
+    std.debug.assert(swb_offsets[num_swb] == win_len);
+
+    if (!is_short) {
+        plan.windows[0] = planLongWindowTns(
+            spectrum[0..1024],
+            swb_offsets,
+            applied_end_sfb,
+            sample_rate,
+            window_sequence,
+            fast_mode,
+        );
+        return plan;
+    }
+
+    var whitened: [128]f32 = undefined;
+    var scratch: [1024]f32 = undefined;
+    for (0..frame.max_short_windows) |w| {
+        const win_spec = spectrum[w * 128 ..][0..128];
+        if (!whitenSpectrum(win_spec, &whitened, whiten_pole_short)) continue;
+        plan.windows[w] = planSingleFilterWindow(
+            win_spec,
+            &whitened,
+            swb_offsets,
+            applied_end_sfb,
+            sample_rate,
+            true,
+            false,
+            false,
+            coef_res_short,
+            &scratch,
+        );
+    }
+    return plan;
+}
+
+/// Evaluates whether applying `src_plan` (1..3 filters) to `target_win_spec` achieves
+/// valid energy reduction, returning total source and filtered energy over active filter spans.
+fn evalPlanOnWindow(
+    target_win_spec: []const f32,
+    src_plan: *const WindowTnsPlan,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    scratch: *[1024]f32,
+) struct { ok: bool, src_energy: f64, flt_energy: f64 } {
+    if (src_plan.num_filters == 0) {
+        return .{ .ok = false, .src_energy = 0.0, .flt_energy = 0.0 };
+    }
+    const num_swb = swb_offsets.len - 1;
+    var bottom: usize = num_swb;
+    var total_src: f64 = 0.0;
+    var total_flt: f64 = 0.0;
+    var any_active = false;
+    for (0..src_plan.num_filters) |f| {
+        const flt = &src_plan.filters[f];
+        const top = bottom;
+        bottom = top -| @as(usize, flt.length);
+        if (flt.order == 0) continue;
+
+        const start_band = @min(bottom, applied_end_sfb);
+        const end_band = @min(top, applied_end_sfb);
+        const start_line: usize = swb_offsets[start_band];
+        const end_line: usize = swb_offsets[end_band];
+        if (end_line <= start_line) continue;
+
+        const slice = target_win_spec[start_line..end_line];
+        const src_e = sumEnergy(slice);
+        if (src_e <= energy_epsilon) continue;
+        const flt_e = applyAnalysisFirOutOfPlaceAndEnergy(
+            slice,
+            scratch[0..slice.len],
+            src_plan.lpc[f][0..flt.order],
+            flt.direction,
+        );
+        total_src += src_e;
+        total_flt += flt_e;
+        any_active = true;
+    }
+    if (!any_active or total_src <= energy_epsilon) {
+        return .{ .ok = false, .src_energy = 0.0, .flt_energy = 0.0 };
+    }
+    return .{ .ok = true, .src_energy = total_src, .flt_energy = total_flt };
+}
+
+fn plansEqual(a: *const WindowTnsPlan, b: *const WindowTnsPlan) bool {
+    if (a.num_filters != b.num_filters or a.coef_res != b.coef_res) return false;
+    for (0..a.num_filters) |f| {
+        const fa = &a.filters[f];
+        const fb = &b.filters[f];
+        if (fa.length != fb.length or fa.order != fb.order or fa.direction != fb.direction) return false;
+        if (!std.mem.eql(i8, fa.coefs[0..fa.order], fb.coefs[0..fb.order])) return false;
+    }
+    return true;
+}
+
+/// Stereo TNS synchronization (`TnsSync`): keeps L and R TNS filters identical on
+/// strongly correlated CPE windows so M/S compaction and IS coherence are preserved.
+fn syncStereoTnsPlans(
+    left_spec: *const [1024]f32,
+    right_spec: *const [1024]f32,
+    plan_l: *ChannelTnsPlan,
+    plan_r: *ChannelTnsPlan,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    sample_rate: u32,
+    is_short: bool,
+) void {
+    const num_windows: usize = if (is_short) frame.max_short_windows else 1;
+    const win_len: usize = if (is_short) 128 else 1024;
+    const min_gain: f64 = if (is_short) min_energy_gain_short else min_energy_gain_long;
+    const start_sfb = frequencyToSfb(
+        if (is_short) primary_start_hz_short else primary_start_hz_long,
+        sample_rate,
+        swb_offsets,
+    );
+    if (applied_end_sfb <= start_sfb) return;
+    const start_line: usize = swb_offsets[start_sfb];
+    const end_line: usize = swb_offsets[applied_end_sfb];
+    if (end_line <= start_line) return;
+
+    var scratch: [1024]f32 = undefined;
+
+    for (0..num_windows) |w| {
+        const wl = &plan_l.windows[w];
+        const wr = &plan_r.windows[w];
+        if (wl.num_filters == 0 and wr.num_filters == 0) continue;
+
+        const sl = left_spec[w * win_len ..][0..win_len];
+        const sr = right_spec[w * win_len ..][0..win_len];
+
+        var el: f64 = 0.0;
+        var er: f64 = 0.0;
+        var dot: f64 = 0.0;
+        for (start_line..end_line) |k| {
+            const l: f64 = sl[k];
+            const r: f64 = sr[k];
+            el += l * l;
+            er += r * r;
+            dot += l * r;
+        }
+        const denom = @sqrt(el * er);
+        if (denom <= energy_epsilon) continue;
+        const ccf = @abs(dot) / denom;
+        if (ccf < 0.60) continue;
+
+        if (wl.num_filters > 0 and wr.num_filters > 0) {
+            if (plansEqual(wl, wr)) continue;
+
+            var should_sync = ccf > 0.78;
+            if (!should_sync and wl.num_filters == 1 and wr.num_filters == 1) {
+                const fl = &wl.filters[0];
+                const fr = &wr.filters[0];
+                if (fl.length == fr.length and fl.direction == fr.direction and wl.coef_res == wr.coef_res) {
+                    const max_ord = @max(@as(usize, fl.order), @as(usize, fr.order));
+                    var max_diff: i32 = 0;
+                    var sum_diff: i32 = 0;
+                    for (0..max_ord) |i| {
+                        const ql: i32 = if (i < fl.order) fl.coefs[i] else 0;
+                        const qr: i32 = if (i < fr.order) fr.coefs[i] else 0;
+                        const d = @as(i32, @intCast(@abs(ql - qr)));
+                        if (d > max_diff) max_diff = d;
+                        sum_diff += d;
+                    }
+                    should_sync = max_diff <= 1 and sum_diff <= 2;
+                }
+            }
+
+            if (should_sync) {
+                // Sync the quieter channel to the dominant channel's filter if it stays effective.
+                if (el >= er) {
+                    const ev = evalPlanOnWindow(sr, wl, swb_offsets, applied_end_sfb, &scratch);
+                    if (ev.ok and ev.src_energy >= ev.flt_energy * (min_gain * 0.85)) {
+                        wr.* = wl.*;
+                        wr.src_energy = ev.src_energy;
+                        wr.flt_energy = ev.flt_energy;
+                    }
+                } else {
+                    const ev = evalPlanOnWindow(sl, wr, swb_offsets, applied_end_sfb, &scratch);
+                    if (ev.ok and ev.src_energy >= ev.flt_energy * (min_gain * 0.85)) {
+                        wl.* = wr.*;
+                        wl.src_energy = ev.src_energy;
+                        wl.flt_energy = ev.flt_energy;
+                    }
+                }
+            }
+        } else if (ccf > 0.78 and ((wl.num_filters > 0 and wr.num_filters == 0) or (wl.num_filters == 0 and wr.num_filters > 0))) {
+            // One channel active, one inactive on a strongly correlated stereo pair:
+            // adopt the shared filter if beneficial on the silent partner, or drop marginal one-sided TNS.
+            if (wl.num_filters > 0) {
+                const ev = evalPlanOnWindow(sr, wl, swb_offsets, applied_end_sfb, &scratch);
+                if (ev.ok and ev.src_energy >= ev.flt_energy * 1.15) {
+                    wr.* = wl.*;
+                    wr.src_energy = ev.src_energy;
+                    wr.flt_energy = ev.flt_energy;
+                } else if (wl.src_energy < wl.flt_energy * 1.55) {
+                    wl.* = .{};
+                }
+            } else {
+                const ev = evalPlanOnWindow(sl, wr, swb_offsets, applied_end_sfb, &scratch);
+                if (ev.ok and ev.src_energy >= ev.flt_energy * 1.15) {
+                    wl.* = wr.*;
+                    wl.src_energy = ev.src_energy;
+                    wl.flt_energy = ev.flt_energy;
+                } else if (wr.src_energy < wr.flt_energy * 1.55) {
+                    wr.* = .{};
+                }
+            }
+        }
+    }
+}
+
+/// Applies all planned TNS FIR filters in-place on `spectrum` and populates `out_tns`.
+fn commitChannelTns(
+    spectrum: *[1024]f32,
+    plan: *const ChannelTnsPlan,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    is_short: bool,
+    out_tns: *frame.TnsData,
+) TnsResult {
+    out_tns.reset();
+    const num_swb = swb_offsets.len - 1;
+    const num_windows: usize = if (is_short) frame.max_short_windows else 1;
+    const win_len: usize = if (is_short) 128 else 1024;
+    var result: TnsResult = .{};
+    var scratch: [1024]f32 = undefined;
+
+    for (0..num_windows) |w| {
+        const wp = &plan.windows[w];
+        if (wp.num_filters == 0) continue;
+
+        const win_spec = spectrum[w * win_len ..][0..win_len];
+        var bottom: usize = num_swb;
+        var win_active = false;
+        for (0..wp.num_filters) |f| {
+            const flt = &wp.filters[f];
+            const top = bottom;
+            bottom = top -| @as(usize, flt.length);
+            if (flt.order == 0) continue;
+
+            const start_band = @min(bottom, applied_end_sfb);
+            const end_band = @min(top, applied_end_sfb);
+            const start_line: usize = swb_offsets[start_band];
+            const end_line: usize = swb_offsets[end_band];
+            if (end_line <= start_line) continue;
+
+            const slice = win_spec[start_line..end_line];
+            _ = applyAnalysisFirOutOfPlaceAndEnergy(slice, scratch[0..slice.len], wp.lpc[f][0..flt.order], flt.direction);
+            @memcpy(slice, scratch[0..slice.len]);
+            win_active = true;
+        }
+
+        if (win_active) {
+            out_tns.present = true;
+            out_tns.num_filters[w] = wp.num_filters;
+            out_tns.coef_res[w] = wp.coef_res;
+            for (0..wp.num_filters) |f| {
+                out_tns.filters[w][f] = wp.filters[f];
+            }
+            result.active = true;
+            result.num_active_windows += 1;
+            result.max_pred_gain = @max(result.max_pred_gain, wp.max_pred_gain);
+        }
+    }
+    return result;
 }
 
 // ============================================================================
@@ -993,4 +1740,132 @@ test "sanitizeAfterTrim clears TNS when max_sfb trims below start_sfb and preser
     sanitizeAfterTrim(&tns_data, long_tbl.num_sfb, 10, 48000, false);
     try std.testing.expect(!tns_data.present);
     try std.testing.expectEqual(@as(u2, 0), tns_data.num_filters[0]);
+}
+
+test "downward FIR and 2-filter multi-section TNS round-trip accurately and sanitize cleanly" {
+    const sfb_tables = @import("../tables/sfb.zig");
+    const bit_writer = @import("../bitstream/writer.zig");
+    const long_tbl = sfb_tables.longTableForRate(48000);
+    const state = TnsState.init(true);
+
+    // 1. Direct downward FIR <-> applyInverseIir exact inverse test.
+    {
+        var orig: [256]f32 = undefined;
+        for (0..256) |k| {
+            const kf: f32 = @floatFromInt(k);
+            orig[k] = (1000.0 + 4.0 * kf) * @cos(0.41 * kf + 0.3);
+        }
+        const lpc = [_]f32{ -0.65, 0.32, -0.14, 0.08 };
+        var filtered: [256]f32 = undefined;
+        _ = applyAnalysisFirOutOfPlaceAndEnergy(&orig, &filtered, &lpc, true);
+        applyInverseIir(&filtered, &lpc, true);
+        for (0..256) |k| {
+            try std.testing.expectApproxEqAbs(orig[k], filtered[k], 1e-2);
+        }
+    }
+
+    // 2. Divergent lower vs upper temporal envelopes (opposing spectral AR correlation)
+    //    trigger 2-filter long TNS & round-trip cleanly through ISO decoder synthesis.
+    {
+        var orig: [1024]f32 = @splat(0.0);
+        var prng = std.Random.DefaultPrng.init(0x5eed_1234);
+        const rng = prng.random();
+        var prev_lo: f32 = 0.0;
+        for (0..256) |k| {
+            const drive = (rng.float(f32) * 2.0 - 1.0) * 1500.0;
+            prev_lo = 0.86 * prev_lo + drive;
+            orig[k] = prev_lo;
+        }
+        var prev_hi: f32 = 0.0;
+        for (256..1024) |k| {
+            const drive = (rng.float(f32) * 2.0 - 1.0) * 1500.0;
+            prev_hi = -0.86 * prev_hi + drive;
+            orig[k] = prev_hi;
+        }
+        var spec = orig;
+        var ch: frame.ChannelStream = .{};
+        ch.window_sequence = .only_long;
+        ch.max_sfb = 44;
+
+        const res = state.applyTns(&spec, .only_long, long_tbl.offsets, ch.max_sfb, 48000, &ch.tns);
+        try std.testing.expect(res.active);
+        try std.testing.expect(ch.tns.num_filters[0] >= 2);
+
+        // Exact bit-count vs writer check for multi-filter TNS.
+        var out_buf: [2048]u8 = undefined;
+        const counted = frame.countChannelStreamBits(&ch, long_tbl.offsets, true);
+        var bw = bit_writer.BitWriter.init(&out_buf);
+        try frame.writeChannelStream(&bw, &ch, long_tbl.offsets, true);
+        try std.testing.expectEqual(@as(usize, counted), bw.totalBitsWritten());
+
+        // Exact decoder IIR round-trip.
+        applyDecoderTns(&spec, &ch.tns, long_tbl.offsets, ch.max_sfb, 48000, false);
+        var err_e: f64 = 0.0;
+        var ref_e: f64 = 0.0;
+        for (0..1024) |k| {
+            const d: f64 = @as(f64, spec[k]) - @as(f64, orig[k]);
+            err_e += d * d;
+            ref_e += @as(f64, orig[k]) * @as(f64, orig[k]);
+        }
+        try std.testing.expect(@sqrt(err_e / ref_e) < 1e-4);
+
+        // Trimming max_sfb to split_sfb clears upper filter into an order-0 spacer while preserving lower filter.
+        const split_sfb_actual: u8 = @intCast(long_tbl.num_sfb - @as(usize, ch.tns.filters[0][0].length));
+        sanitizeAfterTrim(&ch.tns, long_tbl.num_sfb, split_sfb_actual, 48000, false);
+        try std.testing.expect(ch.tns.present);
+        try std.testing.expectEqual(@as(u5, 0), ch.tns.filters[0][0].order);
+        try std.testing.expect(ch.tns.filters[0][1].order > 0);
+    }
+}
+
+test "applyTnsPair synchronizes correlated stereo transients to preserve M/S coherence" {
+    const sfb_tables = @import("../tables/sfb.zig");
+    const long_tbl = sfb_tables.longTableForRate(48000);
+    const state = TnsState.init(true);
+
+    var spec_l: [1024]f32 = undefined;
+    var spec_r: [1024]f32 = undefined;
+    for (0..1024) |k| {
+        const kf: f32 = @floatFromInt(k);
+        const env = 5000.0 / (1.0 + 0.003 * kf);
+        const base = env * @cos(0.31 * (kf + 0.5) + 0.4);
+        spec_l[k] = base;
+        // Slightly perturbed right channel (high correlation, minor level/phase difference).
+        spec_r[k] = base * 0.92 + 120.0 * @sin(0.73 * kf);
+    }
+    const orig_l = spec_l;
+    const orig_r = spec_r;
+
+    var tns_l: frame.TnsData = .{};
+    var tns_r: frame.TnsData = .{};
+    const res = state.applyTnsPair(&spec_l, &spec_r, .only_long, long_tbl.offsets, 44, 48000, false, &tns_l, &tns_r);
+
+    try std.testing.expect(res.left.active and res.right.active);
+    try std.testing.expectEqual(tns_l.num_filters[0], tns_r.num_filters[0]);
+    try std.testing.expectEqual(tns_l.coef_res[0], tns_r.coef_res[0]);
+    try std.testing.expectEqual(tns_l.filters[0][0].order, tns_r.filters[0][0].order);
+    try std.testing.expectEqual(tns_l.filters[0][0].length, tns_r.filters[0][0].length);
+    try std.testing.expectEqualSlices(
+        i8,
+        tns_l.filters[0][0].coefs[0..tns_l.filters[0][0].order],
+        tns_r.filters[0][0].coefs[0..tns_r.filters[0][0].order],
+    );
+
+    // Both channels must still round-trip cleanly through ISO decoder TNS synthesis.
+    applyDecoderTns(&spec_l, &tns_l, long_tbl.offsets, 44, 48000, false);
+    applyDecoderTns(&spec_r, &tns_r, long_tbl.offsets, 44, 48000, false);
+    var err_l: f64 = 0.0;
+    var ref_l: f64 = 0.0;
+    var err_r: f64 = 0.0;
+    var ref_r: f64 = 0.0;
+    for (0..1024) |k| {
+        const dl: f64 = @as(f64, spec_l[k]) - @as(f64, orig_l[k]);
+        const dr: f64 = @as(f64, spec_r[k]) - @as(f64, orig_r[k]);
+        err_l += dl * dl;
+        ref_l += @as(f64, orig_l[k]) * @as(f64, orig_l[k]);
+        err_r += dr * dr;
+        ref_r += @as(f64, orig_r[k]) * @as(f64, orig_r[k]);
+    }
+    try std.testing.expect(@sqrt(err_l / ref_l) < 1e-4);
+    try std.testing.expect(@sqrt(err_r / ref_r) < 1e-4);
 }

@@ -247,7 +247,8 @@ pub const TermUi = struct {
         const has_tags = tags.title != null or tags.artist != null or tags.album != null or
             tags.album_artist != null or tags.genre != null or tags.date != null or
             tags.comment != null or tags.encoder != null or tags.track_number != null or
-            tags.disc_number != null or tags.artworks.items.len > 0 or tags.chapters.items.len > 0;
+            tags.track_total != null or tags.disc_number != null or tags.disc_total != null or
+            tags.artworks.items.len > 0 or tags.chapters.items.len > 0;
         if (has_tags) {
             try writer.writeByte('\n');
             try printSectionTitle(t, "Metadata:");
@@ -725,11 +726,14 @@ fn printKv(t: Io.Terminal, key: []const u8, comptime fmt: []const u8, fmt_args: 
 }
 
 fn printCountPair(t: Io.Terminal, label: []const u8, num_opt: ?u16, total_opt: ?u16) !void {
-    const num = num_opt orelse return;
-    if (total_opt) |tot| {
-        try printKv(t, label, "{d}/{d}", .{ num, tot });
-    } else {
-        try printKv(t, label, "{d}", .{num});
+    if (num_opt) |num| {
+        if (total_opt) |tot| {
+            try printKv(t, label, "{d}/{d}", .{ num, tot });
+        } else {
+            try printKv(t, label, "{d}", .{num});
+        }
+    } else if (total_opt) |tot| {
+        try printKv(t, label, "/{d}", .{tot});
     }
 }
 

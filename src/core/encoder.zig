@@ -66,9 +66,10 @@ const Workspace = struct {
     /// Per-channel psychoacoustic masking thresholds.
     thresholds: [][frame.max_grouped_sfb]f32,
 
-    /// Per-channel encoded stream structs and quantization scratch.
+    /// Per-channel encoded stream structs, quantization scratch, and PNS analysis metadata.
     ch_streams: []frame.ChannelStream,
     quant_scratch: []quantizer.ChannelQuantScratch,
+    pns_info: []quantizer.pns.ChannelPnsInfo,
 
     /// Per-channel previous window shape (for MDCT left-half continuity).
     prev_window_shape: []mdct.WindowShape,
@@ -112,6 +113,10 @@ const Workspace = struct {
         errdefer allocator.free(quant_scratch);
         for (quant_scratch) |*q| q.* = .{};
 
+        const pns_info = try allocator.alloc(quantizer.pns.ChannelPnsInfo, ch);
+        errdefer allocator.free(pns_info);
+        for (pns_info) |*p| p.* = .{};
+
         const prev_window_shape = try allocator.alloc(mdct.WindowShape, ch);
         errdefer allocator.free(prev_window_shape);
         @memset(prev_window_shape, .sine);
@@ -126,12 +131,14 @@ const Workspace = struct {
             .thresholds = thresholds,
             .ch_streams = ch_streams,
             .quant_scratch = quant_scratch,
+            .pns_info = pns_info,
             .prev_window_shape = prev_window_shape,
         };
     }
 
     fn deinit(self: *Workspace, allocator: std.mem.Allocator) void {
         allocator.free(self.prev_window_shape);
+        allocator.free(self.pns_info);
         allocator.free(self.quant_scratch);
         allocator.free(self.ch_streams);
         allocator.free(self.thresholds);
@@ -153,6 +160,7 @@ const Workspace = struct {
         for (self.mdst_spec) |*b| @memset(b, 0.0);
         for (self.thresholds) |*b| @memset(b, 1.0);
         for (self.ch_streams) |*s| s.* = .{};
+        for (self.pns_info) |*p| p.reset();
         @memset(self.prev_window_shape, .sine);
         self.queue_head = 0;
         self.queue_len = 0;
@@ -190,6 +198,8 @@ pub const Encoder = struct {
     psy_model: psy.PsyModel,
     block_switcher: psy.block_switch.BlockSwitcher,
     tns_state: tns.TnsState,
+    stereo_states: [max_channels / 2]stereo.StereoState = @splat(.{}),
+    pns_state: quantizer.pns.PnsState = .{},
     rate_controller: rate_control.RateController,
 
     total_input_samples: u64 = 0,
@@ -248,6 +258,8 @@ pub const Encoder = struct {
         self.workspace.reset();
         self.psy_model.reset();
         self.block_switcher.reset();
+        for (&self.stereo_states) |*st| st.reset();
+        self.pns_state.reset();
         self.rate_controller.reset();
         @memset(self.workspace.prev_window_shape, self.rate_controller.defaultWindowShape());
         for (0..self.cfg.channels) |c| {
@@ -480,8 +492,11 @@ pub const Encoder = struct {
         var shapes: [max_channels]mdct.WindowShape = @splat(default_shape);
         const any_short = self.block_switcher.decideFrame(
             self.layout_map,
+            self.workspace.curr_hop[0..ch],
             self.workspace.next_hop[0..ch],
+            &self.psy_model.last_max_leak_boost_db,
             default_shape,
+            self.cfg.fast,
             seqs[0..ch],
             shapes[0..ch],
         );
@@ -496,19 +511,27 @@ pub const Encoder = struct {
         // 3. Window & forward MDCT/MDST per channel (long or 8x short).
         self.runFilterbank(&seqs, &shapes);
 
-        // 4. Bark-domain psychoacoustic analysis, short-window grouping, and TNS analysis FIR.
-        const total_pe = self.runPsyAndTns(&seqs, long_tbl, short_tbl);
+        // 4. Signal-adaptive bandwidth, Bark-domain psychoacoustic analysis, short grouping, and TNS.
+        var active_max_sfb: [max_channels]u8 = @splat(0);
+        const total_pe = self.runPsyAndTns(&seqs, long_tbl, short_tbl, &active_max_sfb);
 
-        // 5. Rate control, Joint Stereo (IS + M/S), quantization, and trailing-zero band trimming.
-        const budget = self.rate_controller.planFrame(total_pe, any_short);
+        // 5. Rate control, Joint Stereo (IS + M/S), RDO PNS + quantization, and trailing-zero trimming.
+        const complexity = self.computeFrameComplexity(&seqs, &active_max_sfb, total_pe, any_short);
+        const budget = self.rate_controller.planFrameComplex(complexity);
         var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
-        self.runStereoAndQuantize(&seqs, long_tbl, short_tbl, budget, &cpe_ms_info);
+        var quant_fb: quantizer.QuantizeFeedback = .{};
+        self.runStereoAndQuantize(&seqs, long_tbl, short_tbl, &active_max_sfb, budget, &cpe_ms_info, &quant_fb);
 
         // 6. Assemble ISO/IEC 14496-3 `raw_data_block` directly into `out_buf` and update bit reservoir.
         const raw_offset: usize = if (self.cfg.output_format == .adts) adts.header_size else 0;
         if (out_buf.len < raw_offset) return error.BufferTooSmall;
         const raw_slice = try self.serializeFrame(out_buf[raw_offset..], &seqs, long_tbl, short_tbl, &cpe_ms_info);
-        self.rate_controller.recordFrameBits(@intCast(raw_slice.len * 8));
+        self.rate_controller.recordFrameOutcome(
+            @intCast(raw_slice.len * 8),
+            complexity,
+            quant_fb.final_lambda,
+            quant_fb.side_bits,
+        );
 
         // 7. Slide overlap buffer (`prev_hop <- curr_hop`) for the next frame.
         for (0..ch) |c| {
@@ -615,13 +638,75 @@ pub const Encoder = struct {
         seqs: *const [max_channels]mdct.WindowSequence,
         long_tbl: sfb_tables.BandTable,
         short_tbl: sfb_tables.BandTable,
+        active_max_sfb: *[max_channels]u8,
     ) f32 {
         const policy = self.rate_controller.policy;
+
+        // Signal-adaptive bandwidth per element (synchronized across common-window CPE pairs).
+        for (self.layout_map.slice()) |elem| {
+            switch (elem) {
+                .sce => |s| {
+                    const is_short = seqs[s.ch] == .eight_short;
+                    const p_max = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
+                    const ath: []const f32 = if (is_short) &self.psy_model.ath_short else &self.psy_model.ath_long;
+                    active_max_sfb[s.ch] = if (self.cfg.fast)
+                        p_max
+                    else
+                        self.pns_state.detectAdaptiveMaxSfb(
+                            s.ch,
+                            &self.workspace.mdct_spec[s.ch],
+                            if (is_short) short_tbl.offsets else long_tbl.offsets,
+                            ath,
+                            p_max,
+                            self.cfg.sample_rate,
+                            policy.effective_per_ch_bps,
+                            is_short,
+                        );
+                },
+                .lfe => |l| {
+                    active_max_sfb[l.ch] = self.lfe_max_sfb;
+                },
+                .cpe => |p| {
+                    const is_short = seqs[p.left] == .eight_short;
+                    const p_max = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
+                    const offsets = if (is_short) short_tbl.offsets else long_tbl.offsets;
+                    const ath: []const f32 = if (is_short) &self.psy_model.ath_short else &self.psy_model.ath_long;
+                    const bw = if (self.cfg.fast)
+                        p_max
+                    else
+                        @max(
+                            self.pns_state.detectAdaptiveMaxSfb(
+                                p.left,
+                                &self.workspace.mdct_spec[p.left],
+                                offsets,
+                                ath,
+                                p_max,
+                                self.cfg.sample_rate,
+                                policy.effective_per_ch_bps,
+                                is_short,
+                            ),
+                            self.pns_state.detectAdaptiveMaxSfb(
+                                p.right,
+                                &self.workspace.mdct_spec[p.right],
+                                offsets,
+                                ath,
+                                p_max,
+                                self.cfg.sample_rate,
+                                policy.effective_per_ch_bps,
+                                is_short,
+                            ),
+                        );
+                    active_max_sfb[p.left] = bw;
+                    active_max_sfb[p.right] = bw;
+                },
+            }
+        }
+
         var total_pe: f32 = 0.0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .sce => |s| {
-                    total_pe += self.analyzeSingleChannel(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy);
+                    total_pe += self.analyzeSingleChannel(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy, active_max_sfb[s.ch]);
                 },
                 .lfe => |l| {
                     total_pe += self.psy_model.analyzeLong(
@@ -637,6 +722,7 @@ pub const Encoder = struct {
                     const mdst_l: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.left];
                     const mdst_r: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.right];
                     if (seqs[p.left] == .eight_short) {
+                        const cpe_short_sfb = active_max_sfb[p.left];
                         const aux_l = self.computeAuxLongMdct(p.left);
                         self.psy_model.prepareShortChannel(
                             p.left,
@@ -657,33 +743,37 @@ pub const Encoder = struct {
                         );
                         var combined_e: [frame.max_short_windows][frame.max_sfb_short]f32 = @splat(@splat(0.0));
                         for (0..frame.max_short_windows) |w| {
-                            for (0..policy.short_max_sfb) |b| {
+                            for (0..cpe_short_sfb) |b| {
                                 combined_e[w][b] = self.psy_model.short_band_energy[p.left][w][b] +
                                     self.psy_model.short_band_energy[p.right][w][b];
                             }
                         }
-                        const grp = psy.block_switch.groupShortWindows(&combined_e, policy.short_max_sfb);
+                        const grp = psy.block_switch.groupShortWindows(
+                            &combined_e,
+                            cpe_short_sfb,
+                            policy.effective_per_ch_bps,
+                        );
                         self.workspace.ch_streams[p.left].scale_factor_grouping = grp.mask;
                         self.workspace.ch_streams[p.right].scale_factor_grouping = grp.mask;
                         total_pe += self.psy_model.finalizeShortChannel(
                             p.left,
                             grp,
                             short_tbl.offsets,
-                            policy.short_max_sfb,
+                            cpe_short_sfb,
                             &self.workspace.thresholds[p.left],
                         );
                         total_pe += self.psy_model.finalizeShortChannel(
                             p.right,
                             grp,
                             short_tbl.offsets,
-                            policy.short_max_sfb,
+                            cpe_short_sfb,
                             &self.workspace.thresholds[p.right],
                         );
                         if (!self.cfg.fast) {
                             psy.heuristics.applyStereoCrossTalkFloor(
                                 &self.workspace.thresholds[p.left],
                                 &self.workspace.thresholds[p.right],
-                                grp.num_groups * policy.short_max_sfb,
+                                grp.num_groups * @as(usize, cpe_short_sfb),
                             );
                         }
                     } else {
@@ -707,7 +797,7 @@ pub const Encoder = struct {
                             psy.heuristics.applyStereoCrossTalkFloor(
                                 &self.workspace.thresholds[p.left],
                                 &self.workspace.thresholds[p.right],
-                                policy.long_max_sfb,
+                                active_max_sfb[p.left],
                             );
                         }
                     }
@@ -734,19 +824,107 @@ pub const Encoder = struct {
             }
         }
 
-        // Temporal Noise Shaping (TNS analysis FIR) per non-LFE channel, BEFORE M/S & IS
+        // Temporal Noise Shaping (TNS analysis FIR) per element, BEFORE M/S & IS
         // (exact mirror of ISO/IEC 14496-3 decoder order: Dequant -> M/S -> IS -> TNS IIR).
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
-                .sce => |s| self.applyTnsAndAdjustThresholds(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, policy),
+                .sce => |s| self.applyTnsAndAdjustThresholds(s.ch, seqs[s.ch], long_tbl.offsets, short_tbl.offsets, active_max_sfb[s.ch]),
                 .lfe => {}, // LFE channels never use TNS.
-                .cpe => |p| {
-                    self.applyTnsAndAdjustThresholds(p.left, seqs[p.left], long_tbl.offsets, short_tbl.offsets, policy);
-                    self.applyTnsAndAdjustThresholds(p.right, seqs[p.right], long_tbl.offsets, short_tbl.offsets, policy);
-                },
+                .cpe => |p| self.applyTnsPairAndAdjustThresholds(
+                    p.left,
+                    p.right,
+                    seqs[p.left],
+                    long_tbl.offsets,
+                    short_tbl.offsets,
+                    active_max_sfb[p.left],
+                ),
             }
         }
         return total_pe;
+    }
+
+    fn computeFrameComplexity(
+        self: *const Encoder,
+        seqs: *const [max_channels]mdct.WindowSequence,
+        active_max_sfb: *const [max_channels]u8,
+        total_pe: f32,
+        any_short: bool,
+    ) rate_control.FrameComplexity {
+        const eff_ch_f: f32 = @floatFromInt(@max(self.cfg.effectiveChannels(), 1));
+        if (self.cfg.fast) {
+            return .{
+                .total_pe = total_pe,
+                .has_short_window = any_short,
+                .is_silent = total_pe < 15.0 * eff_ch_f,
+            };
+        }
+
+        var max_tf: f32 = 0.0;
+        var max_tone: f32 = 0.0;
+        var audible_bands: u32 = 0;
+        var mid_hi_total: u32 = 0;
+        var dense_noise_bands: u32 = 0;
+
+        for (0..self.cfg.channels) |c| {
+            if (self.is_lfe[c]) continue;
+            max_tf = @max(max_tf, self.block_switcher.last_tf_estimate[c]);
+            max_tone = @max(max_tone, self.block_switcher.last_toneishness[c]);
+            const n_sfb: usize = active_max_sfb[c];
+            if (seqs[c] != .eight_short) {
+                for (0..n_sfb) |b| {
+                    const e = self.psy_model.prev_long_energy[c][b];
+                    const thr = self.workspace.thresholds[c][b];
+                    if (e > thr) audible_bands += 1;
+                    if (self.psy_model.long_freq_hz[b] >= 1000.0) {
+                        mid_hi_total += 1;
+                        if (e > thr * 1.5 and self.psy_model.prev_band_tonality[c][b] < 0.35) {
+                            dense_noise_bands += 1;
+                        }
+                    }
+                }
+            } else {
+                for (0..n_sfb) |b| {
+                    var sum_e: f32 = 0.0;
+                    var sum_thr: f32 = 0.0;
+                    for (0..frame.max_short_windows) |w| {
+                        sum_e += self.psy_model.short_band_energy[c][w][b];
+                        sum_thr += self.psy_model.short_win_thr[c][w][b];
+                    }
+                    if (sum_e > sum_thr) audible_bands += 1;
+                    if (b >= 3) {
+                        mid_hi_total += 1;
+                        if (sum_e > sum_thr * 1.5) {
+                            dense_noise_bands += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        var sum_stereo_saving: f32 = 0.0;
+        var n_cpe: usize = 0;
+        for (self.layout_map.slice()) |elem| {
+            if (elem == .cpe) {
+                sum_stereo_saving += self.stereo_states[n_cpe].last_stereo_saving;
+                n_cpe += 1;
+            }
+        }
+        const mean_stereo_saving: f32 = if (n_cpe > 0) sum_stereo_saving / @as(f32, @floatFromInt(n_cpe)) else 0.0;
+        const density: f32 = if (mid_hi_total > 0)
+            @as(f32, @floatFromInt(dense_noise_bands)) / @as(f32, @floatFromInt(mid_hi_total))
+        else
+            0.0;
+        const is_silent = (total_pe < 25.0 * eff_ch_f) and (audible_bands == 0 or total_pe < 5.0 * eff_ch_f);
+
+        return .{
+            .total_pe = total_pe,
+            .has_short_window = any_short,
+            .tf_estimate = max_tf,
+            .tonality = max_tone,
+            .stereo_saving = mean_stereo_saving,
+            .spectral_density = density,
+            .is_silent = is_silent,
+        };
     }
 
     fn runStereoAndQuantize(
@@ -754,21 +932,64 @@ pub const Encoder = struct {
         seqs: *const [max_channels]mdct.WindowSequence,
         long_tbl: sfb_tables.BandTable,
         short_tbl: sfb_tables.BandTable,
+        active_max_sfb: *const [max_channels]u8,
         budget: rate_control.RateController.FrameBudget,
         cpe_ms_info: *[max_channels / 2]frame.MidSideInfo,
+        out_feedback: *quantizer.QuantizeFeedback,
     ) void {
         const ch: usize = self.cfg.channels;
         const policy = self.rate_controller.policy;
 
+        // Pre-M/S PNS noise-band candidacy & outlier-trimmed energy estimation (original L/R domain).
+        if (!self.cfg.fast and policy.effective_per_ch_bps <= quantizer.pns.pns_max_bitrate_per_ch_bps) {
+            for (0..ch) |c| {
+                const is_short = seqs[c] == .eight_short;
+                const offsets = if (is_short) short_tbl.offsets else long_tbl.offsets;
+                quantizer.pns.analyzeChannelPns(
+                    &self.workspace.mdct_spec[c],
+                    &self.workspace.ch_streams[c],
+                    offsets,
+                    active_max_sfb[c],
+                    self.cfg.sample_rate,
+                    policy.effective_per_ch_bps,
+                    self.is_lfe[c],
+                    &self.workspace.pns_info[c],
+                );
+            }
+            for (self.layout_map.slice()) |elem| {
+                switch (elem) {
+                    .cpe => |p| {
+                        const is_short = seqs[p.left] == .eight_short;
+                        const offsets = if (is_short) short_tbl.offsets else long_tbl.offsets;
+                        quantizer.pns.finalizePairPns(
+                            &self.workspace.mdct_spec[p.left],
+                            &self.workspace.mdct_spec[p.right],
+                            &self.workspace.ch_streams[p.left],
+                            &self.workspace.ch_streams[p.right],
+                            offsets,
+                            active_max_sfb[p.left],
+                            &self.workspace.pns_info[p.left],
+                            &self.workspace.pns_info[p.right],
+                        );
+                    },
+                    else => {},
+                }
+            }
+        } else {
+            for (0..ch) |c| self.workspace.pns_info[c].reset();
+        }
+
         // Joint Stereo (IS + M/S) per CPE using the planned threshold scale.
         var cpe_idx: usize = 0;
+        var pns_pairs: [max_channels / 2]quantizer.pns.PairLink = undefined;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
                 .cpe => |p| {
                     const is_short = seqs[p.left] == .eight_short;
                     const offsets = if (is_short) short_tbl.offsets else long_tbl.offsets;
-                    const cpe_max_sfb = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
-                    cpe_ms_info[cpe_idx] = stereo.applyJointStereo(
+                    const cpe_max_sfb = active_max_sfb[p.left];
+                    const pns_active = !self.cfg.fast and policy.effective_per_ch_bps <= quantizer.pns.pns_max_bitrate_per_ch_bps;
+                    cpe_ms_info[cpe_idx] = stereo.applyJointStereoWithState(
                         &self.workspace.mdct_spec[p.left],
                         &self.workspace.mdct_spec[p.right],
                         &self.workspace.thresholds[p.left],
@@ -780,16 +1001,37 @@ pub const Encoder = struct {
                         self.cfg.sample_rate,
                         policy.effective_per_ch_bps,
                         budget.threshold_scale,
+                        if (self.cfg.fast) null else &self.stereo_states[cpe_idx],
+                        if (pns_active) &self.workspace.pns_info[p.left].can_pns else null,
+                        if (pns_active) &self.workspace.pns_info[p.right].can_pns else null,
                     );
+                    // Exclude bands claimed by Intensity Stereo from PNS candidacy.
+                    if (self.workspace.pns_info[p.left].has_any) {
+                        const total = self.workspace.ch_streams[p.left].windowGroups().count * @as(usize, cpe_max_sfb);
+                        for (0..total) |idx| {
+                            const rcb = self.workspace.ch_streams[p.right].codebooks[idx];
+                            if (rcb == 14 or rcb == 15) {
+                                self.workspace.pns_info[p.left].can_pns[idx] = false;
+                                self.workspace.pns_info[p.right].can_pns[idx] = false;
+                            }
+                        }
+                    }
+                    pns_pairs[cpe_idx] = .{
+                        .left_ch = p.left,
+                        .right_ch = p.right,
+                        .ms_info = &cpe_ms_info[cpe_idx],
+                    };
                     cpe_idx += 1;
                 },
                 else => {},
             }
         }
+        const n_pairs = cpe_idx;
 
         // Joint quantization across all channels.
         var ch_ptrs: [max_channels]*frame.ChannelStream = undefined;
         var q_inputs: [max_channels]quantizer.ChannelQuantInput = undefined;
+        var global_ch: [max_channels]u8 = undefined;
         var include_ics: [max_channels]bool = @splat(true);
         var fixed_overhead: u32 = 3 + 7; // ID_END (3) + worst-case byte alignment (7)
 
@@ -806,7 +1048,7 @@ pub const Encoder = struct {
                 },
                 .cpe => |p| {
                     const cpe_short = seqs[p.left] == .eight_short;
-                    const cpe_max_sfb: usize = if (cpe_short) policy.short_max_sfb else policy.long_max_sfb;
+                    const cpe_max_sfb: usize = active_max_sfb[p.left];
                     const n_groups = self.workspace.ch_streams[p.left].windowGroups().count;
                     const ms_bits = cpe_ms_info[cpe_idx].bitCost(n_groups * cpe_max_sfb);
                     // common_window = 1: ID_CPE(3) + tag(4) + common_window(1) + ics_info + ms_mask
@@ -821,17 +1063,28 @@ pub const Encoder = struct {
         for (0..ch) |c| {
             const is_short = seqs[c] == .eight_short;
             ch_ptrs[c] = &self.workspace.ch_streams[c];
+            global_ch[c] = @intCast(c);
             q_inputs[c] = .{
                 .spectrum = &self.workspace.mdct_spec[c],
                 .thresholds = &self.workspace.thresholds[c],
                 .swb_offsets = if (is_short) short_tbl.offsets else long_tbl.offsets,
-                .max_sfb = if (self.is_lfe[c]) self.lfe_max_sfb else if (is_short) policy.short_max_sfb else policy.long_max_sfb,
+                .max_sfb = active_max_sfb[c],
                 .sample_rate = self.cfg.sample_rate,
                 .per_ch_bps = policy.effective_per_ch_bps,
             };
         }
 
-        _ = quantizer.quantizeChannelsJoint(
+        const pns_ctx: ?quantizer.pns.QuantPnsContext = if (!self.cfg.fast and policy.effective_per_ch_bps <= quantizer.pns.pns_max_bitrate_per_ch_bps)
+            .{
+                .state = &self.pns_state,
+                .infos = self.workspace.pns_info[0..ch],
+                .global_ch = global_ch[0..ch],
+                .pairs = pns_pairs[0..n_pairs],
+            }
+        else
+            null;
+
+        _ = quantizer.quantizeChannelsJointWithHints(
             ch_ptrs[0..ch],
             q_inputs[0..ch],
             self.workspace.quant_scratch[0..ch],
@@ -842,6 +1095,13 @@ pub const Encoder = struct {
             budget.high_bits,
             budget.max_bits,
             self.cfg.fast,
+            pns_ctx,
+            .{
+                .warm_lambda = budget.warm_lambda,
+                .side_bits_hint = budget.side_bits_hint,
+                .pairs = pns_pairs[0..n_pairs],
+            },
+            out_feedback,
         );
 
         // Trim trailing all-zero bands per element (common-window CPE must share `max_sfb` & group stride)
@@ -869,7 +1129,9 @@ pub const Encoder = struct {
                     const num_swb = if (is_short) short_tbl.num_sfb else long_tbl.num_sfb;
                     const old_max = left.max_sfb;
                     sections.trimTrailingZeroBandsPair(left, right);
-                    if (left.max_sfb != old_max) {
+                    if (left.max_sfb == 0) {
+                        cpe_ms_info[cpe_idx] = .{};
+                    } else if (left.max_sfb != old_max) {
                         stereo.compactMidSideInfo(&cpe_ms_info[cpe_idx], old_max, left.max_sfb, left.windowGroups().count);
                     }
                     tns.sanitizeAfterTrim(&left.tns, num_swb, left.max_sfb, self.cfg.sample_rate, is_short);
@@ -974,6 +1236,7 @@ pub const Encoder = struct {
         long_offsets: []const u16,
         short_offsets: []const u16,
         policy: rate_control.BandwidthPolicy,
+        active_sfb: u8,
     ) f32 {
         const mdst: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[c];
         if (seq == .eight_short) {
@@ -988,14 +1251,15 @@ pub const Encoder = struct {
             );
             const grp = psy.block_switch.groupShortWindows(
                 &self.psy_model.short_band_energy[c],
-                policy.short_max_sfb,
+                active_sfb,
+                policy.effective_per_ch_bps,
             );
             self.workspace.ch_streams[c].scale_factor_grouping = grp.mask;
             return self.psy_model.finalizeShortChannel(
                 c,
                 grp,
                 short_offsets,
-                policy.short_max_sfb,
+                active_sfb,
                 &self.workspace.thresholds[c],
             );
         } else {
@@ -1016,11 +1280,10 @@ pub const Encoder = struct {
         seq: mdct.WindowSequence,
         long_offsets: []const u16,
         short_offsets: []const u16,
-        policy: rate_control.BandwidthPolicy,
+        max_sfb_u8: u8,
     ) void {
         const is_short = seq == .eight_short;
         const offsets = if (is_short) short_offsets else long_offsets;
-        const max_sfb_u8 = if (is_short) policy.short_max_sfb else policy.long_max_sfb;
         const max_sfb: usize = max_sfb_u8;
         if (max_sfb == 0) return;
 
@@ -1029,24 +1292,76 @@ pub const Encoder = struct {
         var pre_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
         computeGroupedBandEnergies(&self.workspace.mdct_spec[c], offsets, max_sfb, wg, &pre_energy);
 
-        const tns_res = self.tns_state.applyTns(
+        const tns_res = self.tns_state.applyTnsWithMode(
             &self.workspace.mdct_spec[c],
             seq,
             offsets,
             max_sfb_u8,
             self.cfg.sample_rate,
+            self.cfg.fast,
             &self.workspace.ch_streams[c].tns,
         );
         if (!tns_res.active) return;
 
+        self.adjustThresholdsAfterTns(c, offsets, max_sfb, wg, &pre_energy);
+    }
+
+    fn applyTnsPairAndAdjustThresholds(
+        self: *Encoder,
+        left_ch: usize,
+        right_ch: usize,
+        seq: mdct.WindowSequence,
+        long_offsets: []const u16,
+        short_offsets: []const u16,
+        max_sfb_u8: u8,
+    ) void {
+        const is_short = seq == .eight_short;
+        const offsets = if (is_short) short_offsets else long_offsets;
+        const max_sfb: usize = max_sfb_u8;
+        if (max_sfb == 0) return;
+
+        const wg = self.workspace.ch_streams[left_ch].windowGroups();
+        var pre_l: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        var pre_r: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        computeGroupedBandEnergies(&self.workspace.mdct_spec[left_ch], offsets, max_sfb, wg, &pre_l);
+        computeGroupedBandEnergies(&self.workspace.mdct_spec[right_ch], offsets, max_sfb, wg, &pre_r);
+
+        const res = self.tns_state.applyTnsPair(
+            &self.workspace.mdct_spec[left_ch],
+            &self.workspace.mdct_spec[right_ch],
+            seq,
+            offsets,
+            max_sfb_u8,
+            self.cfg.sample_rate,
+            self.cfg.fast,
+            &self.workspace.ch_streams[left_ch].tns,
+            &self.workspace.ch_streams[right_ch].tns,
+        );
+        if (res.left.active) {
+            self.adjustThresholdsAfterTns(left_ch, offsets, max_sfb, wg, &pre_l);
+        }
+        if (res.right.active) {
+            self.adjustThresholdsAfterTns(right_ch, offsets, max_sfb, wg, &pre_r);
+        }
+    }
+
+    fn adjustThresholdsAfterTns(
+        self: *Encoder,
+        c: usize,
+        offsets: []const u16,
+        max_sfb: usize,
+        wg: frame.WindowGroups,
+        pre_energy: *const [frame.max_grouped_sfb]f32,
+    ) void {
         var post_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
         computeGroupedBandEnergies(&self.workspace.mdct_spec[c], offsets, max_sfb, wg, &post_energy);
 
-        // Scale masking thresholds by the local TNS FIR attenuation ratio so decoder
-        // IIR synthesis reconstructs quantization noise at the original psychoacoustic level.
+        // Scale masking thresholds by the local TNS FIR attenuation ratio (synthesis-gain
+        // distortion weighting) so decoder IIR synthesis reconstructs quantization noise at
+        // the original psychoacoustic level (up to 12 dB protection on strong transients).
         for (0..wg.count * max_sfb) |idx| {
-            if (pre_energy[idx] > 1.0 and post_energy[idx] < pre_energy[idx]) {
-                const ratio = std.math.clamp(post_energy[idx] / pre_energy[idx], 0.12, 1.0);
+            if (pre_energy[idx] > 1.0 and post_energy[idx] > 0.0) {
+                const ratio = std.math.clamp(post_energy[idx] / pre_energy[idx], 0.0625, 1.5);
                 self.workspace.thresholds[c][idx] *= ratio;
             }
         }

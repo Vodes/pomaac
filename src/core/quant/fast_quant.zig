@@ -6,6 +6,7 @@ const quant_tables = @import("../tables/quant.zig");
 const huffman = @import("../tables/huffman.zig");
 const frame = @import("../bitstream/frame.zig");
 const sections = @import("sections.zig");
+const pns = @import("pns.zig");
 const quantizer = @import("quantizer.zig");
 
 const max_grouped_sfb = quantizer.max_grouped_sfb;
@@ -335,12 +336,15 @@ pub fn quantizeChannelAtOffset(
     return total_bits;
 }
 
+const min_delta_sf: i32 = -128;
+
 const JointEvalCtx = struct {
     channels: []*frame.ChannelStream,
     inputs: []const ChannelQuantInput,
     scratches: []const ChannelQuantScratch,
     include_ics_info: []const bool,
     fixed_overhead_bits: u32,
+    pairs: []const pns.PairLink,
     last_delta: ?i32 = null,
     last_bits: u32 = 0,
 
@@ -370,7 +374,7 @@ const JointEvalCtx = struct {
             }
         }.isAbove;
 
-        var lo: i32 = if (search_up) 0 else -64;
+        var lo: i32 = if (search_up) 0 else min_delta_sf;
         var hi: i32 = if (search_up) 255 else 0;
         var lo_bits: u32 = bits0;
 
@@ -436,13 +440,13 @@ const JointEvalCtx = struct {
                     step *= 2;
                 }
             } else {
-                if (est == -64) {
-                    return .{ .lo = -64, .hi = -64, .lo_bits = b_est, .reached_min = true };
+                if (est == min_delta_sf) {
+                    return .{ .lo = min_delta_sf, .hi = min_delta_sf, .lo_bits = b_est, .reached_min = true };
                 }
                 hi = est;
                 var step: i32 = 4;
                 while (true) {
-                    const cand = @max(@as(i32, -64), hi - step);
+                    const cand = @max(min_delta_sf, hi - step);
                     const b_cand = self.eval(cand);
                     if (pred(b_cand, limit)) {
                         lo = cand;
@@ -450,8 +454,8 @@ const JointEvalCtx = struct {
                         break;
                     }
                     hi = cand;
-                    if (cand == -64) {
-                        return .{ .lo = -64, .hi = -64, .lo_bits = b_cand, .reached_min = true };
+                    if (cand == min_delta_sf) {
+                        return .{ .lo = min_delta_sf, .hi = min_delta_sf, .lo_bits = b_cand, .reached_min = true };
                     }
                     step *= 2;
                 }
@@ -497,6 +501,7 @@ const JointEvalCtx = struct {
             self.include_ics_info,
             self.fixed_overhead_bits,
             max_bits,
+            self.pairs,
         );
     }
 };
@@ -511,6 +516,7 @@ pub fn quantizeChannelsJointFast(
     low_bits: ?u32,
     high_bits: ?u32,
     max_bits: u32,
+    pairs: []const pns.PairLink,
 ) u32 {
     var any_active = false;
     for (channels, inputs, scratches) |ch, inp, *sc| {
@@ -533,6 +539,7 @@ pub fn quantizeChannelsJointFast(
         .scratches = scratches,
         .include_ics_info = include_ics_info,
         .fixed_overhead_bits = fixed_overhead_bits,
+        .pairs = pairs,
     };
 
     if (low_bits == null or high_bits == null) {
@@ -572,12 +579,12 @@ pub fn quantizeChannelsJointFast(
     }
 
     const est_raw: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(lower - bits0)) / slope));
-    const est: i32 = -std.math.clamp(est_raw, 1, 64);
+    const est: i32 = -std.math.clamp(est_raw, 1, -min_delta_sf);
     const res = ctx.bracketAndBisect(false, est, bits0, lower);
     if (res.reached_min) {
-        const b_min = ctx.eval(-64);
+        const b_min = ctx.eval(min_delta_sf);
         if (b_min <= upper) return b_min;
-        return ctx.capToMaxBits(-64, upper);
+        return ctx.capToMaxBits(min_delta_sf, upper);
     }
     const bits_lo = ctx.eval(res.lo);
     if (bits_lo <= upper) {

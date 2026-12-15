@@ -13,8 +13,8 @@ pub const Error = error{
 /// Writes a 7-byte MPEG-4 ADTS header (`protection_absent = 1`) for a raw AAC
 /// access unit of length `raw_frame_len` bytes.
 pub fn writeHeader(cfg: config.ResolvedConfig, raw_frame_len: usize, out: *[header_size]u8) Error!void {
+    if (raw_frame_len > max_frame_length - header_size) return error.FrameTooLarge;
     const frame_length = raw_frame_len + header_size;
-    if (frame_length > max_frame_length) return error.FrameTooLarge;
 
     const aot_minus_1: u8 = @backingInt(cfg.profile) - 1; // AAC-LC (2) -> profile=1
     const sr_idx: u8 = cfg.sample_rate_index;
@@ -41,4 +41,9 @@ test "ADTS header encodes syncword, profile, rate, channels, and length" {
         (@as(u13, hdr[4]) << 3) |
         (@as(u13, hdr[5] >> 5));
     try std.testing.expectEqual(@as(u13, 107), parsed_len);
+
+    // Boundary and overflow checks.
+    try writeHeader(cfg, max_frame_length - header_size, &hdr);
+    try std.testing.expectError(error.FrameTooLarge, writeHeader(cfg, max_frame_length - header_size + 1, &hdr));
+    try std.testing.expectError(error.FrameTooLarge, writeHeader(cfg, std.math.maxInt(usize), &hdr));
 }
