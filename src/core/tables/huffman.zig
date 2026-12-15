@@ -314,6 +314,29 @@ pub const spectral_tables = [11]HuffmanTable{
     .{ .codes = &codes_11, .lengths = &lengths_11 },
 };
 
+/// Bit length of the all-zero tuple codeword for each spectral codebook `0..11`.
+pub const zero_codeword_len: [12]u8 = blk: {
+    var tbl: [12]u8 = @splat(0);
+    for (1..12) |cb| {
+        const meta = codebook_meta[cb];
+        var sym: usize = 0;
+        if (!meta.unsigned_values) {
+            for (0..meta.dimension) |_| {
+                sym = sym * meta.alphabet + meta.largest_abs_value;
+            }
+        }
+        tbl[cb] = spectral_tables[cb - 1].lengths[sym];
+    }
+    break :blk tbl;
+};
+
+/// Exact bit cost of encoding `line_count` all-zero coefficients with `codebook` (`0..11`).
+pub inline fn zeroBandBits(codebook: u4, line_count: usize) u32 {
+    if (codebook == 0) return 0;
+    const tuples: u32 = @intCast(if (codebook <= 4) line_count >> 2 else line_count >> 1);
+    return tuples * zero_codeword_len[codebook];
+}
+
 pub fn scalefactorDeltaBits(delta: i32) u32 {
     std.debug.assert(delta >= -60 and delta <= 60);
     return scalefactor_lengths[@intCast(delta + 60)];
@@ -331,69 +354,507 @@ inline fn escapePrefix(magnitude: u32) u5 {
 }
 
 /// Bit count for a codebook-11 escape sequence encoding `magnitude >= 16`.
-pub fn escapeBits(magnitude: u32) u32 {
+pub inline fn escapeBits(magnitude: u32) u32 {
     const prefix: u32 = escapePrefix(magnitude);
     // `prefix` ones + 1 zero separator + `(prefix + 4)` remainder bits.
     return 2 * prefix + 5;
 }
 
-pub fn writeEscape(bw: *bit_writer.BitWriter, magnitude: u32) bit_writer.Error!void {
+pub inline fn writeEscape(bw: *bit_writer.BitWriter, magnitude: u32) bit_writer.Error!void {
     const prefix = escapePrefix(magnitude);
-    if (prefix > 0) {
-        const ones_mask: u32 = (@as(u32, 1) << prefix) - 1;
-        try bw.writeBits(ones_mask, prefix);
+    const width: u5 = prefix + 4;
+    const base: u32 = @as(u32, 1) << width;
+    const ones: u32 = (@as(u32, 1) << prefix) - 1;
+    // Pack `prefix` ones + 1 zero bit + `width` remainder bits (total <= 21 bits).
+    const packed_esc: u32 = (ones << (width + 1)) | (magnitude - base);
+    const total_bits: u6 = @as(u6, prefix) * 2 + 5;
+    try bw.writeBits(packed_esc, total_bits);
+}
+
+fn spectralBandBitsSingle(comptime cb: u4, values: []const i16) u32 {
+    switch (cb) {
+        1, 2 => {
+            const lens = if (cb == 1) &lengths_1 else &lengths_2;
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 4) {
+                const d0: usize = @intCast(@as(i32, values[at]) + 1);
+                const d1: usize = @intCast(@as(i32, values[at + 1]) + 1);
+                const d2: usize = @intCast(@as(i32, values[at + 2]) + 1);
+                const d3: usize = @intCast(@as(i32, values[at + 3]) + 1);
+                bits += lens[((d0 * 3 + d1) * 3 + d2) * 3 + d3];
+            }
+            return bits;
+        },
+        3, 4 => {
+            const lens = if (cb == 3) &lengths_3 else &lengths_4;
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 4) {
+                const a0: usize = @abs(values[at]);
+                const a1: usize = @abs(values[at + 1]);
+                const a2: usize = @abs(values[at + 2]);
+                const a3: usize = @abs(values[at + 3]);
+                bits += lens[((a0 * 3 + a1) * 3 + a2) * 3 + a3] +
+                    @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
+                    @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+            }
+            return bits;
+        },
+        5, 6 => {
+            const lens = if (cb == 5) &lengths_5 else &lengths_6;
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 2) {
+                const d0: usize = @intCast(@as(i32, values[at]) + 4);
+                const d1: usize = @intCast(@as(i32, values[at + 1]) + 4);
+                bits += lens[d0 * 9 + d1];
+            }
+            return bits;
+        },
+        7, 8 => {
+            const lens = if (cb == 7) &lengths_7 else &lengths_8;
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 2) {
+                const a0: usize = @abs(values[at]);
+                const a1: usize = @abs(values[at + 1]);
+                bits += lens[(a0 << 3) | a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            }
+            return bits;
+        },
+        9, 10 => {
+            const lens = if (cb == 9) &lengths_9 else &lengths_10;
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 2) {
+                const a0: usize = @abs(values[at]);
+                const a1: usize = @abs(values[at + 1]);
+                bits += lens[a0 * 13 + a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            }
+            return bits;
+        },
+        11 => {
+            var bits: u32 = 0;
+            var at: usize = 0;
+            while (at < values.len) : (at += 2) {
+                const a0: u32 = @abs(values[at]);
+                const a1: u32 = @abs(values[at + 1]);
+                const s0: usize = @min(a0, 16);
+                const s1: usize = @min(a1, 16);
+                bits += lengths_11[s0 * 17 + s1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+                if (a0 >= 16) bits += escapeBits(a0);
+                if (a1 >= 16) bits += escapeBits(a1);
+            }
+            return bits;
+        },
+        else => unreachable,
     }
-    try bw.writeBits(0, 1);
-    const width: u6 = @as(u6, prefix) + 4;
-    const base: u32 = @as(u32, 1) << @intCast(width);
-    try bw.writeBits(magnitude - base, width);
 }
 
 /// Returns the exact bit cost of encoding `values` with spectral `codebook` (0..11).
 /// Returns `null` if any coefficient exceeds the codebook's representable range.
 pub fn spectralBandBits(codebook: u4, values: []const i16) ?u32 {
-    if (codebook == 0) {
-        for (values) |v| {
-            if (v != 0) return null;
-        }
-        return 0;
-    }
     if (codebook > 11) return null;
 
-    const meta = codebook_meta[codebook];
-    const table = spectral_tables[codebook - 1];
-    const dim: usize = meta.dimension;
-    std.debug.assert(values.len % dim == 0);
+    var max_abs: u32 = 0;
+    for (values) |v| {
+        const mag: u32 = @abs(v);
+        if (mag > max_abs) max_abs = mag;
+    }
 
-    var bits: u32 = 0;
-    var at: usize = 0;
-    while (at < values.len) : (at += dim) {
-        var symbol: usize = 0;
-        var sign_bits: u32 = 0;
-        var esc_bits: u32 = 0;
+    if (codebook == 0) return if (max_abs == 0) 0 else null;
+    if (codebook == 11) {
+        if (max_abs > max_quantized_magnitude) return null;
+    } else if (max_abs > codebook_meta[codebook].largest_abs_value) {
+        return null;
+    }
 
-        for (0..dim) |i| {
-            const v: i32 = values[at + i];
-            const mag: u32 = @abs(v);
-            if (!meta.unsigned_values) {
-                if (mag > meta.largest_abs_value) return null;
-                const digit: usize = @intCast(v + @as(i32, meta.largest_abs_value));
-                symbol = symbol * meta.alphabet + digit;
-            } else {
-                if (v != 0) sign_bits += 1;
-                if (meta.has_escape and mag >= 16) {
-                    if (mag > max_quantized_magnitude) return null;
-                    symbol = symbol * meta.alphabet + 16;
-                    esc_bits += escapeBits(mag);
-                } else {
-                    if (mag > meta.largest_abs_value) return null;
-                    symbol = symbol * meta.alphabet + @as(usize, mag);
-                }
+    std.debug.assert(values.len % codebook_meta[codebook].dimension == 0);
+    if (max_abs == 0) return zeroBandBits(codebook, values.len);
+
+    return switch (codebook) {
+        1 => spectralBandBitsSingle(1, values),
+        2 => spectralBandBitsSingle(2, values),
+        3 => spectralBandBitsSingle(3, values),
+        4 => spectralBandBitsSingle(4, values),
+        5 => spectralBandBitsSingle(5, values),
+        6 => spectralBandBitsSingle(6, values),
+        7 => spectralBandBitsSingle(7, values),
+        8 => spectralBandBitsSingle(8, values),
+        9 => spectralBandBitsSingle(9, values),
+        10 => spectralBandBitsSingle(10, values),
+        11 => spectralBandBitsSingle(11, values),
+        else => unreachable,
+    };
+}
+
+/// Accumulates exact spectral bit costs into `out_costs[min_cb .. max_cb]` for `values`
+/// (with known `max_abs > 0` and `values.len % 4 == 0`), fusing shared tuple/sign calculations
+/// across paired codebooks.
+///
+/// When `fast == true`, accumulates only the nearest 3 legal codebooks (`min_cb .. min(11, min_cb + 2)`);
+/// when `fast == false`, accumulates all legal codebooks (`min_cb .. 11`).
+pub fn accumulateSpectralBandBits(
+    comptime fast: bool,
+    values: []const i16,
+    max_abs: u32,
+    out_costs: *[12]u32,
+) void {
+    std.debug.assert(max_abs > 0 and max_abs <= max_quantized_magnitude);
+    std.debug.assert(values.len % 4 == 0);
+
+    if (max_abs <= 1) {
+        var c1: u32 = 0;
+        var c2: u32 = 0;
+        var c3: u32 = 0;
+        var c4: u32 = 0;
+        var signs: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 4) {
+            const v0: i32 = values[at];
+            const v1: i32 = values[at + 1];
+            const v2: i32 = values[at + 2];
+            const v3: i32 = values[at + 3];
+            const d0: usize = @intCast(v0 + 1);
+            const d1: usize = @intCast(v1 + 1);
+            const d2: usize = @intCast(v2 + 1);
+            const d3: usize = @intCast(v3 + 1);
+            const sym_s = ((d0 * 3 + d1) * 3 + d2) * 3 + d3;
+            c1 += lengths_1[sym_s];
+            c2 += lengths_2[sym_s];
+
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            const a2: usize = @abs(v2);
+            const a3: usize = @abs(v3);
+            const sym_u = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
+            c3 += lengths_3[sym_u];
+            if (!fast) c4 += lengths_4[sym_u];
+            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
+                @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+        }
+        out_costs[1] += c1;
+        out_costs[2] += c2;
+        out_costs[3] += c3 + signs;
+        if (fast) return;
+        out_costs[4] += c4 + signs;
+
+        var c5: u32 = 0;
+        var c6: u32 = 0;
+        var c7: u32 = 0;
+        var c8: u32 = 0;
+        var c9: u32 = 0;
+        var c10: u32 = 0;
+        var c11: u32 = 0;
+        at = 0;
+        while (at < values.len) : (at += 2) {
+            const v0: i32 = values[at];
+            const v1: i32 = values[at + 1];
+            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
+            c5 += lengths_5[sym56];
+            c6 += lengths_6[sym56];
+
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            const sym78 = (a0 << 3) | a1;
+            c7 += lengths_7[sym78];
+            c8 += lengths_8[sym78];
+            const sym910 = a0 * 13 + a1;
+            c9 += lengths_9[sym910];
+            c10 += lengths_10[sym910];
+            c11 += lengths_11[a0 * 17 + a1];
+        }
+        out_costs[5] += c5;
+        out_costs[6] += c6;
+        out_costs[7] += c7 + signs;
+        out_costs[8] += c8 + signs;
+        out_costs[9] += c9 + signs;
+        out_costs[10] += c10 + signs;
+        out_costs[11] += c11 + signs;
+        return;
+    }
+
+    if (max_abs <= 2) {
+        var c3: u32 = 0;
+        var c4: u32 = 0;
+        var signs: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 4) {
+            const a0: usize = @abs(values[at]);
+            const a1: usize = @abs(values[at + 1]);
+            const a2: usize = @abs(values[at + 2]);
+            const a3: usize = @abs(values[at + 3]);
+            const sym_u = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
+            c3 += lengths_3[sym_u];
+            c4 += lengths_4[sym_u];
+            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
+                @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+        }
+        out_costs[3] += c3 + signs;
+        out_costs[4] += c4 + signs;
+
+        if (fast) {
+            out_costs[5] += spectralBandBitsSingle(5, values);
+            return;
+        }
+
+        var c5: u32 = 0;
+        var c6: u32 = 0;
+        var c7: u32 = 0;
+        var c8: u32 = 0;
+        var c9: u32 = 0;
+        var c10: u32 = 0;
+        var c11: u32 = 0;
+        at = 0;
+        while (at < values.len) : (at += 2) {
+            const v0: i32 = values[at];
+            const v1: i32 = values[at + 1];
+            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
+            c5 += lengths_5[sym56];
+            c6 += lengths_6[sym56];
+
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            const sym78 = (a0 << 3) | a1;
+            c7 += lengths_7[sym78];
+            c8 += lengths_8[sym78];
+            const sym910 = a0 * 13 + a1;
+            c9 += lengths_9[sym910];
+            c10 += lengths_10[sym910];
+            c11 += lengths_11[a0 * 17 + a1];
+        }
+        out_costs[5] += c5;
+        out_costs[6] += c6;
+        out_costs[7] += c7 + signs;
+        out_costs[8] += c8 + signs;
+        out_costs[9] += c9 + signs;
+        out_costs[10] += c10 + signs;
+        out_costs[11] += c11 + signs;
+        return;
+    }
+
+    if (max_abs <= 4) {
+        var c5: u32 = 0;
+        var c6: u32 = 0;
+        var c7: u32 = 0;
+        var c8: u32 = 0;
+        var c9: u32 = 0;
+        var c10: u32 = 0;
+        var c11: u32 = 0;
+        var signs: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 2) {
+            const v0: i32 = values[at];
+            const v1: i32 = values[at + 1];
+            const sym56: usize = @as(usize, @intCast(v0 + 4)) * 9 + @as(usize, @intCast(v1 + 4));
+            c5 += lengths_5[sym56];
+            c6 += lengths_6[sym56];
+
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            const sym78 = (a0 << 3) | a1;
+            c7 += lengths_7[sym78];
+            if (!fast) {
+                c8 += lengths_8[sym78];
+                const sym910 = a0 * 13 + a1;
+                c9 += lengths_9[sym910];
+                c10 += lengths_10[sym910];
+                c11 += lengths_11[a0 * 17 + a1];
             }
         }
-        bits += table.lengths[symbol] + sign_bits + esc_bits;
+        out_costs[5] += c5;
+        out_costs[6] += c6;
+        out_costs[7] += c7 + signs;
+        if (!fast) {
+            out_costs[8] += c8 + signs;
+            out_costs[9] += c9 + signs;
+            out_costs[10] += c10 + signs;
+            out_costs[11] += c11 + signs;
+        }
+        return;
     }
-    return bits;
+
+    if (max_abs <= 7) {
+        var c7: u32 = 0;
+        var c8: u32 = 0;
+        var c9: u32 = 0;
+        var c10: u32 = 0;
+        var c11: u32 = 0;
+        var signs: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 2) {
+            const a0: usize = @abs(values[at]);
+            const a1: usize = @abs(values[at + 1]);
+            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            const sym78 = (a0 << 3) | a1;
+            c7 += lengths_7[sym78];
+            c8 += lengths_8[sym78];
+            const sym910 = a0 * 13 + a1;
+            c9 += lengths_9[sym910];
+            if (!fast) {
+                c10 += lengths_10[sym910];
+                c11 += lengths_11[a0 * 17 + a1];
+            }
+        }
+        out_costs[7] += c7 + signs;
+        out_costs[8] += c8 + signs;
+        out_costs[9] += c9 + signs;
+        if (!fast) {
+            out_costs[10] += c10 + signs;
+            out_costs[11] += c11 + signs;
+        }
+        return;
+    }
+
+    if (max_abs <= 12) {
+        var c9: u32 = 0;
+        var c10: u32 = 0;
+        var c11: u32 = 0;
+        var signs: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 2) {
+            const a0: usize = @abs(values[at]);
+            const a1: usize = @abs(values[at + 1]);
+            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+            const sym910 = a0 * 13 + a1;
+            c9 += lengths_9[sym910];
+            c10 += lengths_10[sym910];
+            c11 += lengths_11[a0 * 17 + a1];
+        }
+        out_costs[9] += c9 + signs;
+        out_costs[10] += c10 + signs;
+        out_costs[11] += c11 + signs;
+        return;
+    }
+
+    if (max_abs <= 15) {
+        var c11: u32 = 0;
+        var at: usize = 0;
+        while (at < values.len) : (at += 2) {
+            const a0: usize = @abs(values[at]);
+            const a1: usize = @abs(values[at + 1]);
+            c11 += lengths_11[a0 * 17 + a1] + @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
+        }
+        out_costs[11] += c11;
+        return;
+    }
+
+    out_costs[11] += spectralBandBitsSingle(11, values);
+}
+
+/// Returns the minimum spectral bit cost across `min_cb` (when `fast_cb == true`)
+/// or across `min_cb .. min(11, min_cb + 2)` (when `fast_cb == false`) in a fused pass.
+pub fn bestSpectralBandBitsNear(
+    comptime fast_cb: bool,
+    values: []const i16,
+    max_abs: u32,
+) u32 {
+    if (max_abs == 0) return 0;
+    const min_cb = minCodebookForMaxAbs(max_abs);
+    if (fast_cb) {
+        return switch (min_cb) {
+            1 => spectralBandBitsSingle(1, values),
+            3 => spectralBandBitsSingle(3, values),
+            5 => spectralBandBitsSingle(5, values),
+            7 => spectralBandBitsSingle(7, values),
+            9 => spectralBandBitsSingle(9, values),
+            11 => spectralBandBitsSingle(11, values),
+            else => unreachable,
+        };
+    }
+
+    var costs: [12]u32 = @splat(0);
+    accumulateSpectralBandBits(true, values, max_abs, &costs);
+    const max_try: u4 = @min(@as(u4, 11), min_cb + 2);
+    var best: u32 = costs[min_cb];
+    var cb: u4 = min_cb + 1;
+    while (cb <= max_try) : (cb += 1) {
+        if (costs[cb] < best) best = costs[cb];
+        if (cb == 11) break;
+    }
+    return best;
+}
+
+fn writeSigned4(bw: *bit_writer.BitWriter, codes: []const u32, lens: []const u8, values: []const i16) bit_writer.Error!void {
+    var at: usize = 0;
+    while (at < values.len) : (at += 4) {
+        const d0: usize = @intCast(@as(i32, values[at]) + 1);
+        const d1: usize = @intCast(@as(i32, values[at + 1]) + 1);
+        const d2: usize = @intCast(@as(i32, values[at + 2]) + 1);
+        const d3: usize = @intCast(@as(i32, values[at + 3]) + 1);
+        const sym = ((d0 * 3 + d1) * 3 + d2) * 3 + d3;
+        try bw.writeBits(codes[sym], @intCast(lens[sym]));
+    }
+}
+
+fn writeUnsigned4(bw: *bit_writer.BitWriter, codes: []const u32, lens: []const u8, values: []const i16) bit_writer.Error!void {
+    var at: usize = 0;
+    while (at < values.len) : (at += 4) {
+        const v0 = values[at];
+        const v1 = values[at + 1];
+        const v2 = values[at + 2];
+        const v3 = values[at + 3];
+        const sym = ((@as(usize, @abs(v0)) * 3 + @as(usize, @abs(v1))) * 3 + @as(usize, @abs(v2))) * 3 + @as(usize, @abs(v3));
+        var word: u32 = codes[sym];
+        var nbits: u6 = @intCast(lens[sym]);
+        if (v0 != 0) {
+            word = (word << 1) | @intFromBool(v0 < 0);
+            nbits += 1;
+        }
+        if (v1 != 0) {
+            word = (word << 1) | @intFromBool(v1 < 0);
+            nbits += 1;
+        }
+        if (v2 != 0) {
+            word = (word << 1) | @intFromBool(v2 < 0);
+            nbits += 1;
+        }
+        if (v3 != 0) {
+            word = (word << 1) | @intFromBool(v3 < 0);
+            nbits += 1;
+        }
+        try bw.writeBits(word, nbits);
+    }
+}
+
+fn writeSigned2(bw: *bit_writer.BitWriter, codes: []const u32, lens: []const u8, values: []const i16) bit_writer.Error!void {
+    var at: usize = 0;
+    while (at < values.len) : (at += 2) {
+        const d0: usize = @intCast(@as(i32, values[at]) + 4);
+        const d1: usize = @intCast(@as(i32, values[at + 1]) + 4);
+        const sym = d0 * 9 + d1;
+        try bw.writeBits(codes[sym], @intCast(lens[sym]));
+    }
+}
+
+fn writeUnsigned2(
+    comptime alphabet: usize,
+    bw: *bit_writer.BitWriter,
+    codes: []const u32,
+    lens: []const u8,
+    values: []const i16,
+) bit_writer.Error!void {
+    var at: usize = 0;
+    while (at < values.len) : (at += 2) {
+        const v0 = values[at];
+        const v1 = values[at + 1];
+        const a0: usize = @abs(v0);
+        const a1: usize = @abs(v1);
+        const sym = if (alphabet == 8) (a0 << 3) | a1 else a0 * alphabet + a1;
+        var word: u32 = codes[sym];
+        var nbits: u6 = @intCast(lens[sym]);
+        if (v0 != 0) {
+            word = (word << 1) | @intFromBool(v0 < 0);
+            nbits += 1;
+        }
+        if (v1 != 0) {
+            word = (word << 1) | @intFromBool(v1 < 0);
+            nbits += 1;
+        }
+        try bw.writeBits(word, nbits);
+    }
 }
 
 /// Emits the Huffman codewords, sign bits, and escape codes for `values` using `codebook` (1..11).
@@ -404,54 +865,45 @@ pub fn writeSpectralBand(
 ) bit_writer.Error!void {
     if (codebook == 0 or codebook == 14 or codebook == 15) return;
     std.debug.assert(codebook >= 1 and codebook <= 11);
+    std.debug.assert(values.len % codebook_meta[codebook].dimension == 0);
 
-    const meta = codebook_meta[codebook];
-    const table = spectral_tables[codebook - 1];
-    const dim: usize = meta.dimension;
-    std.debug.assert(values.len % dim == 0);
-
-    var at: usize = 0;
-    while (at < values.len) : (at += dim) {
-        var symbol: usize = 0;
-        var raw_vals: [4]i32 = .{ 0, 0, 0, 0 };
-        var abs_vals: [4]u32 = .{ 0, 0, 0, 0 };
-        var escaped: [4]bool = .{ false, false, false, false };
-
-        for (0..dim) |i| {
-            const v: i32 = values[at + i];
-            const mag: u32 = @abs(v);
-            raw_vals[i] = v;
-            abs_vals[i] = mag;
-            if (!meta.unsigned_values) {
-                std.debug.assert(mag <= meta.largest_abs_value);
-                const digit: usize = @intCast(v + @as(i32, meta.largest_abs_value));
-                symbol = symbol * meta.alphabet + digit;
-            } else if (meta.has_escape and mag >= 16) {
-                std.debug.assert(mag <= max_quantized_magnitude);
-                escaped[i] = true;
-                symbol = symbol * meta.alphabet + 16;
-            } else {
-                std.debug.assert(mag <= meta.largest_abs_value);
-                symbol = symbol * meta.alphabet + @as(usize, mag);
-            }
-        }
-
-        try bw.writeBits(table.codes[symbol], @intCast(table.lengths[symbol]));
-
-        if (meta.unsigned_values) {
-            for (0..dim) |i| {
-                if (raw_vals[i] != 0) {
-                    try bw.writeBits(if (raw_vals[i] < 0) 1 else 0, 1);
+    switch (codebook) {
+        1 => try writeSigned4(bw, &codes_1, &lengths_1, values),
+        2 => try writeSigned4(bw, &codes_2, &lengths_2, values),
+        3 => try writeUnsigned4(bw, &codes_3, &lengths_3, values),
+        4 => try writeUnsigned4(bw, &codes_4, &lengths_4, values),
+        5 => try writeSigned2(bw, &codes_5, &lengths_5, values),
+        6 => try writeSigned2(bw, &codes_6, &lengths_6, values),
+        7 => try writeUnsigned2(8, bw, &codes_7, &lengths_7, values),
+        8 => try writeUnsigned2(8, bw, &codes_8, &lengths_8, values),
+        9 => try writeUnsigned2(13, bw, &codes_9, &lengths_9, values),
+        10 => try writeUnsigned2(13, bw, &codes_10, &lengths_10, values),
+        11 => {
+            var at: usize = 0;
+            while (at < values.len) : (at += 2) {
+                const v0 = values[at];
+                const v1 = values[at + 1];
+                const a0: u32 = @abs(v0);
+                const a1: u32 = @abs(v1);
+                const s0: usize = @min(a0, 16);
+                const s1: usize = @min(a1, 16);
+                const sym = s0 * 17 + s1;
+                var word: u32 = codes_11[sym];
+                var nbits: u6 = @intCast(lengths_11[sym]);
+                if (v0 != 0) {
+                    word = (word << 1) | @intFromBool(v0 < 0);
+                    nbits += 1;
                 }
-            }
-        }
-        if (meta.has_escape) {
-            for (0..dim) |i| {
-                if (escaped[i]) {
-                    try writeEscape(bw, abs_vals[i]);
+                if (v1 != 0) {
+                    word = (word << 1) | @intFromBool(v1 < 0);
+                    nbits += 1;
                 }
+                try bw.writeBits(word, nbits);
+                if (a0 >= 16) try writeEscape(bw, a0);
+                if (a1 >= 16) try writeEscape(bw, a1);
             }
-        }
+        },
+        else => unreachable,
     }
 }
 
@@ -519,4 +971,68 @@ test "spectralBandBits matches exact BitWriter emitted bit count across all code
     try std.testing.expect(spectralBandBits(3, &big) == null);
     try std.testing.expect(spectralBandBits(5, &big) == null);
     try std.testing.expect(spectralBandBits(7, &big) != null);
+}
+
+test "fused accumulateSpectralBandBits, bestSpectralBandBitsNear, and zeroBandBits match spectralBandBits" {
+    // 1. All-zero band across all codebooks 0..11.
+    const zeros: [16]i16 = @splat(0);
+    for (0..12) |cb_i| {
+        const cb: u4 = @intCast(cb_i);
+        try std.testing.expectEqual(spectralBandBits(cb, &zeros).?, zeroBandBits(cb, zeros.len));
+    }
+
+    // 2. Every magnitude regime: LAV 1, 2, 4, 7, 12, 15 (no escape), and >15 (escape).
+    const regimes = [_][8]i16{
+        .{ 0, 1, -1, 0, -1, 1, 0, 1 },
+        .{ 2, -2, 0, 1, -1, 2, 0, -2 },
+        .{ 4, -3, 0, 2, -4, 1, -2, 3 },
+        .{ 7, -6, 0, 5, -7, 3, -1, 4 },
+        .{ 12, -11, 0, 8, -12, 5, -3, 9 },
+        .{ 15, -14, 0, 13, -15, 7, -2, 15 },
+        .{ 0, 16, -17, 35, -32, 255, -1024, 8191 },
+    };
+
+    for (regimes) |vals| {
+        var max_abs: u32 = 0;
+        for (vals) |v| max_abs = @max(max_abs, @abs(v));
+        const min_cb = minCodebookForMaxAbs(max_abs);
+
+        // Full 11-CB accumulation
+        var full_costs: [12]u32 = @splat(0);
+        accumulateSpectralBandBits(false, &vals, max_abs, &full_costs);
+        var cb: u4 = min_cb;
+        while (cb <= 11) : (cb += 1) {
+            try std.testing.expectEqual(spectralBandBits(cb, &vals).?, full_costs[cb]);
+            if (cb == 11) break;
+        }
+
+        // Fast 3-CB accumulation
+        var fast_costs: [12]u32 = @splat(0);
+        accumulateSpectralBandBits(true, &vals, max_abs, &fast_costs);
+        const max_fast: u4 = @min(@as(u4, 11), min_cb + 2);
+        var expected_best: u32 = std.math.maxInt(u32);
+        cb = min_cb;
+        while (cb <= max_fast) : (cb += 1) {
+            const exact = spectralBandBits(cb, &vals).?;
+            try std.testing.expectEqual(exact, fast_costs[cb]);
+            if (exact < expected_best) expected_best = exact;
+            if (cb == 11) break;
+        }
+
+        try std.testing.expectEqual(spectralBandBits(min_cb, &vals).?, bestSpectralBandBitsNear(true, &vals, max_abs));
+        try std.testing.expectEqual(expected_best, bestSpectralBandBitsNear(false, &vals, max_abs));
+    }
+
+    // 3. Packed writeEscape exact bit patterns for boundary magnitudes 16, 35, 8191.
+    {
+        var buf: [8]u8 = undefined;
+        var bw = bit_writer.BitWriter.init(&buf);
+        try writeEscape(&bw, 16); // 0_0000 (5 bits)
+        try writeEscape(&bw, 35); // 1_0_00011 (7 bits)
+        try writeEscape(&bw, 8191); // 11111111_0_111111111111 (21 bits) -> total 33 bits
+        try std.testing.expectEqual(@as(usize, 5 + 7 + 21), bw.totalBitsWritten());
+        const out = try bw.finish();
+        // Bits: 00000_100 | 0011_1111 | 1111_0_111 | 1111_1111 | 1_0000000
+        try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x3F, 0xF7, 0xFF, 0x80 }, out);
+    }
 }

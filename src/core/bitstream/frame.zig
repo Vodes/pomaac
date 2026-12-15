@@ -348,6 +348,33 @@ pub fn countScalefactorDataBits(ch: *const ChannelStream, num_groups: usize) u32
     return bits;
 }
 
+/// Computes the exact bit count of one `individual_channel_stream` reusing
+/// precomputed `section_bits` and `spectral_bits` (e.g. from `optimizeChannelSections`).
+pub fn countChannelStreamBitsWithSections(
+    ch: *const ChannelStream,
+    include_ics_info: bool,
+    section_bits: u32,
+    spectral_bits: u32,
+) u32 {
+    const is_short = ch.isShort();
+    const wg = ch.windowGroups();
+
+    var bits: u32 = 8; // global_gain
+    if (include_ics_info) {
+        bits += countIcsInfoBits(is_short);
+    }
+
+    bits += section_bits;
+    bits += countScalefactorDataBits(ch, wg.count);
+
+    bits += 1; // pulse_data_present = 0
+    bits += countTnsBits(&ch.tns, is_short);
+    bits += 1; // gain_control_data_present = 0
+    bits += spectral_bits;
+
+    return bits;
+}
+
 /// Computes the exact bit count of one `individual_channel_stream`.
 pub fn countChannelStreamBits(
     ch: *const ChannelStream,

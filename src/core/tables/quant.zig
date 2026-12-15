@@ -77,16 +77,27 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
 /// Quantizes a single coefficient given its precomputed `|X|^(3/4)`, original sign, and `sf`.
 pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
     if (!std.math.isFinite(abs_pow34) or abs_pow34 <= 0.0) return 0;
-    const scaled = abs_pow34 * inv_gain_pow34_table[sf];
+    return quantizeLineWithInvGain(abs_pow34, negative, inv_gain_pow34_table[sf]);
+}
+
+/// Fast quantization helper for callers that already sanitized `abs_pow34 >= 0`
+/// (finite) and preloaded `inv_gain = inv_gain_pow34_table[sf]`.
+pub inline fn quantizeLineWithInvGain(abs_pow34: f32, negative: bool, inv_gain: f32) i16 {
+    std.debug.assert(std.math.isFinite(abs_pow34) and abs_pow34 >= 0.0);
+    const scaled = abs_pow34 * inv_gain;
     const mag_i: i32 = @intFromFloat(@min(scaled + quant_magic, @as(f32, @floatFromInt(max_quant_val))));
     return @intCast(if (negative) -mag_i else mag_i);
 }
 
 /// Dequantizes a single quantized integer line at scalefactor `sf`.
 pub inline fn dequantizeLine(q: i16, sf: u8) f32 {
-    if (q == 0) return 0.0;
+    return dequantizeLineWithGain(q, gain_table[sf]);
+}
+
+/// Fast dequantization helper for callers that preloaded `gain = gain_table[sf]`.
+pub inline fn dequantizeLineWithGain(q: i16, gain: f32) f32 {
     const mag: usize = @intCast(@abs(q));
-    const val = pow43_table[mag] * gain_table[sf];
+    const val = pow43_table[mag] * gain;
     return if (q < 0) -val else val;
 }
 

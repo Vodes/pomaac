@@ -16,17 +16,39 @@ pub const SectionResult = struct {
     }
 };
 
-/// Computes the section header bit cost for a run of `run_len` bands.
-fn sectionHeaderBits(run_len: usize, is_short: bool) u32 {
-    const len_bits: u32 = if (is_short) 3 else 5;
-    const esc: usize = if (is_short) 7 else 31;
-    var bits: u32 = 4 + len_bits;
-    var rem = run_len;
-    while (rem >= esc) {
-        bits += len_bits;
-        rem -= esc;
+const long_section_header_bits: [frame.max_sfb_long + 1]u8 = blk: {
+    var tbl: [frame.max_sfb_long + 1]u8 = undefined;
+    tbl[0] = 0;
+    for (1..tbl.len) |run_len| {
+        var bits: u8 = 4 + 5;
+        var rem = run_len;
+        while (rem >= 31) {
+            bits += 5;
+            rem -= 31;
+        }
+        tbl[run_len] = bits;
     }
-    return bits;
+    break :blk tbl;
+};
+
+const short_section_header_bits: [frame.max_sfb_long + 1]u8 = blk: {
+    var tbl: [frame.max_sfb_long + 1]u8 = undefined;
+    tbl[0] = 0;
+    for (1..tbl.len) |run_len| {
+        var bits: u8 = 4 + 3;
+        var rem = run_len;
+        while (rem >= 7) {
+            bits += 3;
+            rem -= 7;
+        }
+        tbl[run_len] = bits;
+    }
+    break :blk tbl;
+};
+
+/// Computes the section header bit cost for a run of `run_len` bands.
+inline fn sectionHeaderBits(run_len: usize, is_short: bool) u32 {
+    return if (is_short) short_section_header_bits[run_len] else long_section_header_bits[run_len];
 }
 
 /// Optimizes spectral Huffman codebooks (`0..11`) across all bands and window
@@ -88,22 +110,35 @@ pub fn optimizeChannelSections(
                 }
             }
 
-            band_cost[b][0] = if (max_abs == 0) 0 else inf_bits;
-
-            const min_cb = huffman.minCodebookForMaxAbs(max_abs);
-            const max_cb: u4 = if (fast) @min(@as(u4, 11), min_cb + 2) else 11;
-            for (1..12) |cb_idx| {
-                const cb: u4 = @intCast(cb_idx);
-                if (cb < min_cb or cb > max_cb) {
-                    band_cost[b][cb_idx] = inf_bits;
-                    continue;
+            if (max_abs == 0) {
+                band_cost[b][0] = 0;
+                const max_cb: usize = if (fast) 2 else 11;
+                const line_count = (end - start) * g_len;
+                for (1..12) |cb_idx| {
+                    band_cost[b][cb_idx] = if (cb_idx <= max_cb)
+                        huffman.zeroBandBits(@intCast(cb_idx), line_count)
+                    else
+                        inf_bits;
                 }
-                var bits: u32 = 0;
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    bits += huffman.spectralBandBits(cb, ch.quantized[base + start .. base + end]).?;
+            } else {
+                band_cost[b][0] = inf_bits;
+                const min_cb = huffman.minCodebookForMaxAbs(max_abs);
+                const max_cb: u4 = if (fast) @min(@as(u4, 11), min_cb + 2) else 11;
+                for (1..12) |cb_idx| {
+                    const cb: u4 = @intCast(cb_idx);
+                    band_cost[b][cb_idx] = if (cb >= min_cb and cb <= max_cb) 0 else inf_bits;
                 }
-                band_cost[b][cb_idx] = bits;
+                if (fast) {
+                    for (0..g_len) |w| {
+                        const base = (win_base + w) * 128;
+                        huffman.accumulateSpectralBandBits(true, ch.quantized[base + start .. base + end], max_abs, &band_cost[b]);
+                    }
+                } else {
+                    for (0..g_len) |w| {
+                        const base = (win_base + w) * 128;
+                        huffman.accumulateSpectralBandBits(false, ch.quantized[base + start .. base + end], max_abs, &band_cost[b]);
+                    }
+                }
             }
         }
 

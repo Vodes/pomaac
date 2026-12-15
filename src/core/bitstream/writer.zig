@@ -27,15 +27,12 @@ pub const BitWriter = struct {
         const mask: u64 = if (count == 32) 0xFFFF_FFFF else (@as(u64, 1) << count) - 1;
         const masked: u64 = @as(u64, value) & mask;
 
-        if (@as(u7, self.bit_count) + @as(u7, count) > 64) {
-            try self.flushBytes();
-        }
-
+        // Invariant: `self.bit_count < 32`, so `self.bit_count + count <= 63`.
         self.bit_buf = (self.bit_buf << count) | masked;
         self.bit_count += count;
 
         if (self.bit_count >= 32) {
-            try self.flushBytes();
+            try self.flushWord();
         }
     }
 
@@ -53,6 +50,18 @@ pub const BitWriter = struct {
         return self.buf[0..self.byte_pos];
     }
 
+    inline fn flushWord(self: *BitWriter) Error!void {
+        if (self.byte_pos + 4 <= self.buf.len) {
+            self.bit_count -= 32;
+            const word: u32 = @truncate(self.bit_buf >> self.bit_count);
+            std.mem.writeInt(u32, self.buf[self.byte_pos..][0..4], word, .big);
+            self.byte_pos += 4;
+            self.bit_buf &= (@as(u64, 1) << self.bit_count) - 1;
+            return;
+        }
+        return self.flushBytes();
+    }
+
     fn flushBytes(self: *BitWriter) Error!void {
         while (self.bit_count >= 8) {
             if (self.byte_pos >= self.buf.len) return error.BufferTooSmall;
@@ -60,11 +69,7 @@ pub const BitWriter = struct {
             self.buf[self.byte_pos] = @truncate(self.bit_buf >> self.bit_count);
             self.byte_pos += 1;
         }
-        if (self.bit_count == 0) {
-            self.bit_buf = 0;
-        } else {
-            self.bit_buf &= (@as(u64, 1) << self.bit_count) - 1;
-        }
+        self.bit_buf &= (@as(u64, 1) << self.bit_count) - 1;
     }
 };
 
@@ -77,4 +82,32 @@ test "BitWriter packs MSB-first bits accurately" {
     try bw.writeBits(0b11, 2);
     const out = try bw.finish();
     try std.testing.expectEqualSlices(u8, &.{ 0b101_11001, 0xAB, 0b1100_0000 }, out);
+}
+
+test "BitWriter 32-bit word flush matches byte-level packing and detects overflow" {
+    // 1. Multi-word unaligned bit writes crossing 32-bit flush boundaries
+    var buf: [16]u8 = undefined;
+    var bw = BitWriter.init(&buf);
+    try bw.writeBits(0x123, 12);
+    try bw.writeBits(0x45678, 20); // hits 32 bits -> flushWord
+    try bw.writeBits(0x9A, 8);
+    try bw.writeBits(0xBCDEF01, 28); // hits 36 bits -> flushWord, 4 bits remain
+    try bw.writeBits(0x2, 4);
+    const out = try bw.finish();
+    try std.testing.expectEqualSlices(
+        u8,
+        &.{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x12 },
+        out,
+    );
+
+    // 2. Exact 4-byte buffer with 32-bit write succeeds
+    var exact_buf: [4]u8 = undefined;
+    var bw_exact = BitWriter.init(&exact_buf);
+    try bw_exact.writeBits(0xDEAD_BEEF, 32);
+    try std.testing.expectEqualSlices(u8, &.{ 0xDE, 0xAD, 0xBE, 0xEF }, try bw_exact.finish());
+
+    // 3. Undersized 3-byte buffer returns BufferTooSmall on 32-bit write
+    var small_buf: [3]u8 = undefined;
+    var bw_small = BitWriter.init(&small_buf);
+    try std.testing.expectError(error.BufferTooSmall, bw_small.writeBits(0xDEAD_BEEF, 32));
 }
