@@ -267,10 +267,19 @@ fn readSampleF32(
     };
 }
 
+fn appleVbrQualityToPomaac(apple_q: u32) f32 {
+    const q_f: f32 = @floatFromInt(@min(apple_q, 127));
+    return if (q_f <= 91.0)
+        q_f / 13.0
+    else
+        7.0 + (q_f - 91.0) / 12.0;
+}
+
 const ConverterObject = struct {
     src_asbd: t.AudioStreamBasicDescription,
     dst_asbd: t.AudioStreamBasicDescription,
     cfg: libpomaac.Config,
+    apple_vbr_quality: u32 = 91,
     codec_quality: u32 = 64,
     encoder: ?libpomaac.Encoder = null,
     flushed: bool = false,
@@ -778,7 +787,7 @@ pub export fn AudioConverterNew(
         .profile = .aac_lc,
         .bitrate_mode = .abr,
         .bitrate_bps = defaultBitrateForChannels(channels),
-        .vbr_quality = 91,
+        .vbr_quality = appleVbrQualityToPomaac(91),
         .fast = true,
         .output_format = .raw,
     };
@@ -853,7 +862,8 @@ pub export fn AudioConverterSetProperty(
             if (inPropertyDataSize < @sizeOf(u32)) return t.kAudio_ParamError;
             const val = readValue(u32, data);
             if (val > 127) return t.kAudio_ParamError;
-            obj.cfg.vbr_quality = @intCast(val);
+            obj.apple_vbr_quality = val;
+            obj.cfg.vbr_quality = appleVbrQualityToPomaac(val);
             obj.invalidateEncoder();
             return t.noErr;
         },
@@ -975,7 +985,7 @@ pub export fn AudioConverterGetProperty(
         },
         t.kAudioConverterPropertySoundQualityForVBR => {
             if (size_ptr.* < @sizeOf(u32)) return t.kAudio_ParamError;
-            const val: u32 = if (obj.cfg.bitrate_mode == .tvbr) obj.cfg.vbr_quality else 0xFFFF_FFFF;
+            const val: u32 = if (obj.cfg.bitrate_mode == .tvbr) obj.apple_vbr_quality else 0xFFFF_FFFF;
             writeValue(u32, dst, val);
             size_ptr.* = @sizeOf(u32);
             return t.noErr;
@@ -1366,6 +1376,13 @@ test "AudioConverter auto sample rate, Set/Get properties, and channel layouts" 
 
     try std.testing.expectEqual(t.noErr, AudioConverterGetProperty(conv, t.kAudioConverterPropertySoundQualityForVBR, &u32_sz, &u32_val));
     try std.testing.expectEqual(@as(t.UInt32, 91), u32_val);
+    try std.testing.expectEqual(@as(f32, 7.0), appleVbrQualityToPomaac(91));
+    try std.testing.expectEqual(@as(f32, 10.0), appleVbrQualityToPomaac(127));
+    for (0..128) |q_u| {
+        const mapped = appleVbrQualityToPomaac(@intCast(q_u));
+        const roundtrip = libpomaac.quant.rate_control.tvbrQualityToNormalized(mapped) * 127.0;
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(q_u)), roundtrip, 1e-4);
+    }
     try std.testing.expectEqual(t.noErr, AudioConverterGetProperty(conv, t.kAudioConverterCodecQuality, &u32_sz, &u32_val));
     try std.testing.expectEqual(@as(t.UInt32, 96), u32_val);
 

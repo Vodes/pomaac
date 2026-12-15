@@ -148,7 +148,7 @@ pub const Config = struct {
     profile: Profile = .aac_lc,
     bitrate_mode: BitrateMode = .tvbr,
     bitrate_bps: u32 = 128_000,
-    vbr_quality: u8 = 91,
+    vbr_quality: f32 = 7.0,
     fast: bool = false,
     output_format: OutputFormat = .raw,
 
@@ -176,7 +176,9 @@ pub const Config = struct {
         }
 
         if (self.bitrate_mode == .tvbr) {
-            if (self.vbr_quality > 127) return error.InvalidVbrQuality;
+            if (!std.math.isFinite(self.vbr_quality) or self.vbr_quality < 0.0 or self.vbr_quality > 10.0) {
+                return error.InvalidVbrQuality;
+            }
         } else {
             if (self.bitrate_bps < 8_000 or self.bitrate_bps > 1_536_000) {
                 return error.InvalidBitrate;
@@ -206,7 +208,7 @@ pub const ResolvedConfig = struct {
     profile: Profile,
     bitrate_mode: BitrateMode,
     bitrate_bps: u32,
-    vbr_quality: u8,
+    vbr_quality: f32,
     fast: bool,
     output_format: OutputFormat,
 
@@ -266,7 +268,13 @@ test "config validates all 9 canonical AAC-LC rates and rejects unsupported prof
     try std.testing.expectError(error.UnsupportedSampleRate, (Config{ .sample_rate = 96000 }).validate());
     try std.testing.expectError(error.UnsupportedProfile, (Config{ .profile = .he_aac_v1 }).validate());
     try std.testing.expectError(error.ChannelLayoutMismatch, (Config{ .channels = 2, .channel_layout = .ch_5_1 }).validate());
-    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = 128 }).validate());
+    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = -0.1 }).validate());
+    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = 10.1 }).validate());
+    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = std.math.nan(f32) }).validate());
+    try std.testing.expectError(error.InvalidVbrQuality, (Config{ .bitrate_mode = .tvbr, .vbr_quality = std.math.inf(f32) }).validate());
+    try std.testing.expectEqual(@as(f32, 0.0), (try (Config{ .bitrate_mode = .tvbr, .vbr_quality = 0.0 }).validate()).vbr_quality);
+    try std.testing.expectEqual(@as(f32, 7.0), (try (Config{ .bitrate_mode = .tvbr }).validate()).vbr_quality);
+    try std.testing.expectEqual(@as(f32, 10.0), (try (Config{ .bitrate_mode = .tvbr, .vbr_quality = 10.0 }).validate()).vbr_quality);
 }
 
 test "config validates all MPEG channel configs and rejects non-MPEG layouts" {

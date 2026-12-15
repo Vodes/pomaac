@@ -68,7 +68,7 @@ pub const Mp4Muxer = struct {
 
         var track_param: c.lsmash_track_parameters_t = std.mem.zeroes(c.lsmash_track_parameters_t);
         c.lsmash_initialize_track_parameters(&track_param);
-        track_param.mode = c.ISOM_TRACK_IN_MOVIE | c.ISOM_TRACK_IN_PREVIEW;
+        track_param.mode = c.ISOM_TRACK_ENABLED | c.ISOM_TRACK_IN_MOVIE | c.ISOM_TRACK_IN_PREVIEW;
         if (c.lsmash_set_track_parameters(root, track_id, &track_param) < 0) {
             return error.SetupFailed;
         }
@@ -76,7 +76,7 @@ pub const Mp4Muxer = struct {
         var media_param: c.lsmash_media_parameters_t = std.mem.zeroes(c.lsmash_media_parameters_t);
         c.lsmash_initialize_media_parameters(&media_param);
         media_param.timescale = stream_info.sample_rate;
-        media_param.media_handler_name = @constCast("pomaac AAC audio");
+        media_param.media_handler_name = @constCast("");
         media_param.ISO_language = c.ISOM_LANGUAGE_CODE_UNDEFINED;
         media_param.roll_grouping = 1;
         if (c.lsmash_set_media_parameters(root, track_id, &media_param) < 0) {
@@ -320,7 +320,7 @@ test "L-SMASH muxes a valid M4A container with ASC, gapless edit list, iTunSMPB,
         var tags: meta.TagSet = .{};
         defer tags.deinit(alloc);
         try tags.setField(alloc, "title", "pomaac smoke test");
-        try tags.setField(alloc, "encoder", "pomaac 0.1.0");
+        try tags.setField(alloc, "encoder", "pomaac 0.1.0, AAC-LC, --vbr 7.0");
         tags.track_number = 3;
         tags.track_total = 12;
         tags.disc_number = 1;
@@ -335,8 +335,10 @@ test "L-SMASH muxes a valid M4A container with ASC, gapless edit list, iTunSMPB,
     try std.testing.expect(bytes.len >= 12);
     try std.testing.expectEqualStrings("ftyp", bytes[4..8]);
     try std.testing.expectEqualStrings("M4A ", bytes[8..12]);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "pomaac AAC audio") == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "elst") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "iTunSMPB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "pomaac 0.1.0, AAC-LC, --vbr 7.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "trkn") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, &.{ 0x00, 0x00, 0x00, 0x03, 0x00, 0x0c, 0x00, 0x00 }) != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "disk") != null);

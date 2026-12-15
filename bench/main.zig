@@ -195,17 +195,17 @@ pub fn main(init: std.process.Init) !void {
 
     // 3. End-to-end 48 kHz stereo AAC-LC encoder throughput (1000 frames ≈ 21.3 s audio)
     try out.print("\n", .{});
-    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 91", .{
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 7.0", .{
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 91,
+        .vbr_quality = 7.0,
     }, 1000);
-    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 91 (fast)", .{
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo TVBR 7.0 (fast)", .{
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 91,
+        .vbr_quality = 7.0,
         .fast = true,
     }, 1000);
     try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k stereo CBR 128", .{

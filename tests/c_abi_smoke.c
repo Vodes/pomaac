@@ -18,6 +18,7 @@ int main(void) {
 
     pomaac_config cfg;
     CHECK(pomaac_config_init_default(&cfg) == POMAAC_OK);
+    CHECK(cfg.vbr_quality == 7.0f);
     cfg.sample_rate = 48000;
     cfg.channels = 2;
     cfg.output_format = POMAAC_OUTPUT_RAW;

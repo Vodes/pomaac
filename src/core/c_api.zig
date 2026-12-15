@@ -26,10 +26,10 @@ pub const CConfig = extern struct {
     profile: u8,
     bitrate_mode: u8,
     bitrate_bps: u32,
-    vbr_quality: u8,
+    vbr_quality: f32,
     fast: u8,
     output_format: u8,
-    reserved: u8,
+    reserved: [2]u8,
 };
 
 pub const CStreamInfo = extern struct {
@@ -92,7 +92,7 @@ pub export fn pomaac_config_init_default(cfg: ?*CConfig) Status {
         .vbr_quality = def.vbr_quality,
         .fast = @intFromBool(def.fast),
         .output_format = @backingInt(def.output_format),
-        .reserved = 0,
+        .reserved = .{ 0, 0 },
     };
     return .ok;
 }
@@ -106,7 +106,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHa
     const out_ptr = out orelse return .err_invalid_arg;
     out_ptr.* = null;
 
-    if (c_cfg.struct_size != @sizeOf(CConfig) or c_cfg.reserved != 0) {
+    if (c_cfg.struct_size != @sizeOf(CConfig) or c_cfg.reserved[0] != 0 or c_cfg.reserved[1] != 0) {
         return .err_invalid_arg;
     }
 
@@ -420,5 +420,26 @@ test "pomaac_encoder_create validates fast boolean field (0/1 accepted, >=2 reje
         var bad_handle: ?*CEncoderHandle = null;
         try std.testing.expectEqual(Status.err_invalid_arg, pomaac_encoder_create(&cfg, &bad_handle));
         try std.testing.expect(bad_handle == null);
+    }
+}
+
+test "pomaac_encoder_create validates float vbr_quality bounds (0.0..10.0)" {
+    var cfg: CConfig = undefined;
+    try std.testing.expectEqual(Status.ok, pomaac_config_init_default(&cfg));
+    try std.testing.expectEqual(@as(f32, 7.0), cfg.vbr_quality);
+
+    for ([_]f32{ 0.0, 5.5, 7.0, 10.0 }) |ok_q| {
+        cfg.vbr_quality = ok_q;
+        var handle: ?*CEncoderHandle = null;
+        try std.testing.expectEqual(Status.ok, pomaac_encoder_create(&cfg, &handle));
+        try std.testing.expectEqual(ok_q, fromHandle(handle).?.cfg.vbr_quality);
+        pomaac_encoder_destroy(handle);
+    }
+
+    for ([_]f32{ -0.01, 10.01, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad_q| {
+        cfg.vbr_quality = bad_q;
+        var handle: ?*CEncoderHandle = null;
+        try std.testing.expectEqual(Status.err_unsupported_config, pomaac_encoder_create(&cfg, &handle));
+        try std.testing.expect(handle == null);
     }
 }

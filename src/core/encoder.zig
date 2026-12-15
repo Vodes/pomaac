@@ -1113,7 +1113,7 @@ test "streaming Encoder handles transient short-block switches with zero hot-pat
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 91,
+        .vbr_quality = 7.0,
         .output_format = .raw,
     });
     defer enc.deinit();
@@ -1177,7 +1177,7 @@ test "streaming Encoder sanitizes NaN, Inf, and extreme PCM without panicking" {
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 64,
+        .vbr_quality = 5.0,
         .output_format = .raw,
     });
     defer enc.deinit();
@@ -1256,7 +1256,7 @@ test "streaming Encoder enforces ISO LFE 12-line and ONLY_LONG limits on 5.1" {
         .channels = 6,
         .channel_layout = .ch_5_1,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 91,
+        .vbr_quality = 7.0,
         .output_format = .raw,
     });
     defer enc.deinit();

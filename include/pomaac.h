@@ -81,10 +81,10 @@ typedef struct pomaac_config {
     uint8_t profile;            /* pomaac_profile */
     uint8_t bitrate_mode;       /* pomaac_bitrate_mode */
     uint32_t bitrate_bps;       /* Target bitrate in bits/sec (CBR/ABR/CVBR) */
-    uint8_t vbr_quality;        /* 0..127 for TVBR */
+    float vbr_quality;          /* 0.0..10.0 for TVBR (default: 7.0) */
     uint8_t fast;               /* 0 = max quality (default), 1 = faster encoding */
     uint8_t output_format;      /* pomaac_output_format */
-    uint8_t reserved;           /* Must be 0 */
+    uint8_t reserved[2];        /* Must be 0 */
 } pomaac_config;
 
 typedef struct pomaac_stream_info {

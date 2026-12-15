@@ -6,7 +6,7 @@ A high-quality AAC encoder primarily written in **Zig** (`0.17.1`), exposing:
 - **`pomaac`** — Self-contained, statically linked native CLI (`pomaac input.flac -o output.m4a`, `--inspect`), WAV/RF64/Wave64 (`dr_wav`), FLAC (`libFLAC`), high-quality resampling (`r8brain-free-src`), and gapless M4A/MP4 muxing (`L-SMASH`).
 - **Slim `qaac` compatibility DLLs** (Windows) — Separate `CoreFoundation.dll` and `CoreAudioToolbox.dll` targets exposing only the minimal surface needed by `qaac`, delegating encoding directly to `libpomaac`.
 
-> **Current status**: Foundational architecture, build graph, pinned dependencies, C ABI, CLI skeleton, `qaac` compatibility layer, DSP microbenchmarks, and perceptual evaluation harness are complete and verified. Full AAC-LC psychoacoustic/MDCT/quantization/Huffman DSP encoding is the next implementation phase (current packets are valid silent ISO/IEC 14496-3 AAC-LC access units).
+> **Current status**: Full AAC-LC psychoacoustic/MDCT/TNS/M/S+IS/quantization/Huffman encoding (`TVBR`, `CBR`, `ABR`, `CVBR`), C99 ABI (`libpomaac`), native `pomaac` CLI (with batch encoding, live progress UI, and `--inspect`), Windows `qaac` compatibility DLLs, DSP microbenchmarks, and perceptual evaluation harness are implemented and verified.
 
 ## Quick Start
 
@@ -28,12 +28,15 @@ zig build fmt-check
 
 ## CLI Examples
 
+> **TVBR quality scale**: `--vbr` takes a continuous `0.0..10.0` value (default **`7.0`**). For users familiar with Apple CoreAudio / `qaac -V` (`0..127`), **`7.0`** is equivalent to **`91`** and **`10.0`** is equivalent to **`127`** (piecewise-linear with `5.0` = `65` and `0.0` = `0`).
+
 ```powershell
 zig-out/bin/pomaac --version
 zig-out/bin/pomaac --inspect input.flac
-zig-out/bin/pomaac input.wav -o output.m4a --vbr 91
-zig-out/bin/pomaac input.wav -o output_fast.m4a --vbr 91 --fast
-zig-out/bin/pomaac input.flac -o output.aac --cbr 192 --format adts
+zig-out/bin/pomaac input.wav
+zig-out/bin/pomaac input.wav -o output.m4a --vbr 7.0
+zig-out/bin/pomaac input.wav -o output_fast.m4a --vbr 7.0 --fast
+zig-out/bin/pomaac *.flac -d out/ --cbr 192 --format adts
 ```
 
 ## Documentation

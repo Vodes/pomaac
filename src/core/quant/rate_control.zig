@@ -23,10 +23,23 @@ pub const BandwidthPolicy = struct {
     prefer_kbd: bool,
 };
 
-/// Maps TVBR quality `0..127` to a nominal per-channel bitrate (bps) scaled by sample rate.
-pub fn tvbrNominalPerChannelBps(sample_rate: u32, quality: u8) u32 {
-    const q_f: f32 = @floatFromInt(std.math.clamp(quality, 0, 127));
-    const q_class_f = q_f / 9.0714283;
+/// Maps TVBR quality `0.0..10.0` to normalized `[0.0, 1.0]` with exact anchors:
+///   - `0.0`  -> `0 / 127`   (+11.0 dB, ~32-48 kbps stereo)
+///   - `5.0`  -> `65 / 127`  (+0.25 dB, ~130-140 kbps stereo)
+///   - `7.0`  -> `91 / 127`  (-4.05 dB, ~190-200 kbps stereo, transparent default)
+///   - `10.0` -> `127 / 127` (-10.0 dB, ~260-320 kbps stereo, archival max)
+pub fn tvbrQualityToNormalized(quality: f32) f32 {
+    const q = if (std.math.isFinite(quality)) std.math.clamp(quality, 0.0, 10.0) else 7.0;
+    const equiv_127: f32 = if (q <= 7.0)
+        q * 13.0
+    else
+        91.0 + (q - 7.0) * 12.0;
+    return equiv_127 / 127.0;
+}
+
+/// Maps TVBR quality `0.0..10.0` to a nominal per-channel bitrate (bps) scaled by sample rate.
+pub fn tvbrNominalPerChannelBps(sample_rate: u32, quality: f32) u32 {
+    const q_class_f = tvbrQualityToNormalized(quality) * 14.0;
     const lo_idx: usize = @min(@as(usize, @intFromFloat(@floor(q_class_f))), 14);
     const hi_idx: usize = @min(lo_idx + 1, 14);
     const frac = q_class_f - @floor(q_class_f);
@@ -160,12 +173,12 @@ pub const RateController = struct {
         const max_res: f64 = @max(0.0, @as(f64, @floatFromInt(hard_max)) - avg_bits);
 
         const offset_db: f32 = switch (cfg.bitrate_mode) {
-            // Map TVBR quality `0..127` to a perceptual masking offset in dB:
-            // q=0   -> +11.0 dB (coarser, ~32-48 kbps stereo)
-            // q=64  -> +0.4 dB  (~130-140 kbps stereo)
-            // q=91  -> -4.05 dB (~190 kbps stereo, transparent default)
-            // q=127 -> -10.0 dB (~260-320 kbps stereo, archival transparency)
-            .tvbr => 11.0 - 21.0 * (@as(f32, @floatFromInt(cfg.vbr_quality)) / 127.0),
+            // Map TVBR quality `0.0..10.0` to a perceptual masking offset in dB:
+            // q=0.0  -> +11.0 dB (coarser, ~32-48 kbps stereo)
+            // q=5.0  -> +0.25 dB (~130-140 kbps stereo)
+            // q=7.0  -> -4.05 dB (~190-200 kbps stereo, transparent default)
+            // q=10.0 -> -10.0 dB (~260-320 kbps stereo, archival max)
+            .tvbr => 11.0 - 21.0 * tvbrQualityToNormalized(cfg.vbr_quality),
             // Anchor `threshold_scale` near each bitrate's natural operating point so easy
             // frames bank bits into the reservoir and transients borrow freely (64k/ch -> +1.3 dB).
             .cbr, .abr, .cvbr => blk: {
@@ -345,11 +358,27 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .sample_rate = 44100,
         .channels = 2,
         .bitrate_mode = .tvbr,
-        .vbr_quality = 91,
+        .vbr_quality = 7.0,
     }).validate();
     const pol_tvbr = bandwidthPolicyForConfig(cfg_tvbr);
     try std.testing.expectEqual(@as(u8, 48), pol_tvbr.long_max_sfb);
     try std.testing.expectEqual(@as(u8, 14), pol_tvbr.short_max_sfb);
+}
+
+test "tvbrQualityToNormalized anchors 0.0, 5.0, 7.0, 10.0 cleanly and increases monotonically" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), tvbrQualityToNormalized(0.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 65.0 / 127.0), tvbrQualityToNormalized(5.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 91.0 / 127.0), tvbrQualityToNormalized(7.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tvbrQualityToNormalized(10.0), 1e-6);
+
+    var prev_bps: u32 = 0;
+    for (0..21) |step| {
+        const q: f32 = @as(f32, @floatFromInt(step)) * 0.5;
+        const bps = tvbrNominalPerChannelBps(48000, q);
+        try std.testing.expect(bps >= prev_bps);
+        prev_bps = bps;
+    }
+    try std.testing.expectEqual(@as(u32, 160_000), tvbrNominalPerChannelBps(48000, 10.0));
 }
 
 test "RateController excludes LFE from effective channels and ISO max_frame_bits on 5.1" {
