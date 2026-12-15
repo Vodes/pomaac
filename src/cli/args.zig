@@ -104,7 +104,7 @@ pub const params = clap.parseParamsComptime(
     \\-q, --quiet               Suppress progress and summary output (errors only).
     \\    --no-progress         Disable live progress bar updates.
     \\    --color <color>       Color output: auto, always, never (default: auto).
-    \\<str>...                  Input audio file(s) (.wav, .flac).
+    \\<str>...                  Input audio file(s) (.wav, .flac, or '-' for stdin).
     \\
 );
 
@@ -115,6 +115,10 @@ const parsers = .{
     .format = clap.parsers.enumeration(ContainerFormat),
     .color = clap.parsers.enumeration(ColorMode),
 };
+
+pub fn isStdinPath(path: []const u8) bool {
+    return std.mem.eql(u8, path, "-");
+}
 
 pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*clap.Diagnostic) !ParsedCommand {
     if (argv.len <= 1) return .{ .action = .help };
@@ -139,6 +143,12 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
     const raw_inputs = res.positionals[0];
     if (raw_inputs.len == 0) return error.MissingInput;
 
+    var stdin_count: usize = 0;
+    for (raw_inputs) |p| {
+        if (isStdinPath(p)) stdin_count += 1;
+    }
+    if (stdin_count > 1) return error.MultipleStdinInputs;
+
     const inputs = try allocator.dupe([]const u8, raw_inputs);
     errdefer allocator.free(inputs);
 
@@ -148,6 +158,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
 
     if (res.args.output) |o| {
         if (o.len == 0) return error.InvalidOutputPath;
+        if (isStdinPath(o)) return error.StdoutNotSupported;
     }
     if (res.args.@"output-dir") |d| {
         if (d.len == 0) return error.InvalidOutputDir;
@@ -157,6 +168,9 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
     }
     if (res.args.output != null and inputs.len > 1) {
         return error.MultipleInputsWithOutputFile;
+    }
+    if (stdin_count > 0 and res.args.output == null) {
+        return error.StdinRequiresOutput;
     }
     if (res.args.rate) |r| {
         if (!libpomaac.config.isSupportedLcSampleRate(r)) return error.InvalidSampleRate;
@@ -247,7 +261,17 @@ pub fn resolveOutputPath(
     output_dir_opt: ?[]const u8,
     format_override: ContainerFormat,
 ) !ResolvedOutput {
+    if (isStdinPath(input_path)) {
+        const explicit = output_opt orelse return error.StdinRequiresOutput;
+        if (isStdinPath(explicit)) return error.StdoutNotSupported;
+        return .{
+            .path = try allocator.dupe(u8, explicit),
+            .format = inferFormatFromPath(explicit, format_override),
+        };
+    }
+
     if (output_opt) |explicit| {
+        if (isStdinPath(explicit)) return error.StdoutNotSupported;
         if (try pathsEqual(allocator, cwd, input_path, explicit)) return error.OutputEqualsInput;
         return .{
             .path = try allocator.dupe(u8, explicit),
@@ -383,6 +407,22 @@ test "zig-clap parser handles float TVBR, batch inputs, inspect, display flags, 
         try std.testing.expect(!e.settings.gapless);
         try std.testing.expect(cmd.display.quiet);
     }
+    {
+        // Stdin pipe input (`-`) with explicit -o before or after `-`
+        const cmd1 = try parse(alloc, &.{ "pomaac", "-", "-o", "out.m4a" }, null);
+        defer cmd1.deinit(alloc);
+        try std.testing.expectEqualStrings("-", cmd1.action.encode.inputs[0]);
+        try std.testing.expectEqualStrings("out.m4a", cmd1.action.encode.output_path.?);
+
+        const cmd2 = try parse(alloc, &.{ "pomaac", "--vbr", "7.0", "-o", "out.aac", "-" }, null);
+        defer cmd2.deinit(alloc);
+        try std.testing.expectEqualStrings("-", cmd2.action.encode.inputs[0]);
+        try std.testing.expectEqualStrings("out.aac", cmd2.action.encode.output_path.?);
+
+        const cmd3 = try parse(alloc, &.{ "pomaac", "--inspect", "-" }, null);
+        defer cmd3.deinit(alloc);
+        try std.testing.expectEqualStrings("-", cmd3.action.inspect[0]);
+    }
 }
 
 test "zig-clap parser rejects invalid TVBR, bitrate, sample rate, empty paths, and conflicting flags" {
@@ -431,6 +471,26 @@ test "zig-clap parser rejects invalid TVBR, bitrate, sample rate, empty paths, a
         error.MultipleInputsWithOutputFile,
         parse(alloc, &.{ "pomaac", "a.wav", "b.wav", "-o", "out.m4a" }, null),
     );
+    try std.testing.expectError(
+        error.StdinRequiresOutput,
+        parse(alloc, &.{ "pomaac", "-" }, null),
+    );
+    try std.testing.expectError(
+        error.StdinRequiresOutput,
+        parse(alloc, &.{ "pomaac", "-", "-d", "out" }, null),
+    );
+    try std.testing.expectError(
+        error.MultipleStdinInputs,
+        parse(alloc, &.{ "pomaac", "-", "-", "-o", "out.m4a" }, null),
+    );
+    try std.testing.expectError(
+        error.MultipleStdinInputs,
+        parse(alloc, &.{ "pomaac", "--inspect", "-", "-" }, null),
+    );
+    try std.testing.expectError(
+        error.StdoutNotSupported,
+        parse(alloc, &.{ "pomaac", "in.wav", "-o", "-" }, null),
+    );
 }
 
 test "resolveOutputPath defaults to input directory, honors -d/-o/--format, and rejects equivalent input==output" {
@@ -465,6 +525,21 @@ test "resolveOutputPath defaults to input directory, honors -d/-o/--format, and 
         try std.testing.expectEqual(ContainerFormat.adts, r.format);
         try std.testing.expectEqualStrings("custom.aac", r.path);
     }
+    // Explicit -o with stdin `-` infers container without clobber error
+    {
+        const r = try resolveOutputPath(alloc, fake_cwd, "-", "piped.aac", null, .auto);
+        defer alloc.free(r.path);
+        try std.testing.expectEqual(ContainerFormat.adts, r.format);
+        try std.testing.expectEqualStrings("piped.aac", r.path);
+    }
+    try std.testing.expectError(
+        error.StdinRequiresOutput,
+        resolveOutputPath(alloc, fake_cwd, "-", null, null, .auto),
+    );
+    try std.testing.expectError(
+        error.StdoutNotSupported,
+        resolveOutputPath(alloc, fake_cwd, "-", "-", null, .auto),
+    );
     // Rejects clobbering input file across duplicate slashes, dot segments, and relative/absolute forms
     try std.testing.expectError(
         error.OutputEqualsInput,

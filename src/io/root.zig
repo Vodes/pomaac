@@ -6,6 +6,7 @@ const meta = @import("meta");
 pub const wav = @import("wav.zig");
 pub const flac = @import("flac.zig");
 pub const raw = @import("raw.zig");
+pub const stream = @import("stream.zig");
 
 pub const SourceInfo = struct {
     sample_rate: u32,
@@ -22,13 +23,14 @@ pub const DetectedFormat = enum {
 };
 
 /// Detects audio container format from leading magic bytes (`"fLaC"` for FLAC,
-/// `"RIFF"`/`"RF64"`/`"riff"` for WAV/RF64/W64 via `dr_wav`).
+/// `"RIFF"`/`"RF64"`/`"RIFX"`/`"riff"` for WAV/RF64/W64 via `dr_wav`).
 pub fn detectFormatFromMagic(header: []const u8) DetectedFormat {
     if (header.len < 4) return .unknown;
     const magic = header[0..4];
     if (std.mem.eql(u8, magic, "fLaC")) return .flac;
     if (std.mem.eql(u8, magic, "RIFF") or
         std.mem.eql(u8, magic, "RF64") or
+        std.mem.eql(u8, magic, "RIFX") or
         std.mem.eql(u8, magic, "riff"))
     {
         return .wav;
@@ -52,6 +54,9 @@ pub const AudioSource = union(enum) {
 
     pub fn openPath(allocator: std.mem.Allocator, io: std.Io, path_z: [:0]const u8, tags: *meta.TagSet) !AudioSource {
         const path: []const u8 = path_z;
+        if (std.mem.eql(u8, path, "-")) {
+            return openStdin(allocator, io, tags);
+        }
         const is_flac = switch (sniffFileFormat(io, path)) {
             .flac => true,
             .wav => false,
@@ -61,6 +66,25 @@ pub const AudioSource = union(enum) {
             return .{ .flac_file = try flac.FlacReader.openFile(allocator, path_z, tags) };
         }
         return .{ .wav_file = try wav.WavReader.openFile(allocator, path_z) };
+    }
+
+    pub fn openStdin(allocator: std.mem.Allocator, io: std.Io, tags: *meta.TagSet) !AudioSource {
+        const input = try allocator.create(stream.BufferedInputStream);
+        errdefer allocator.destroy(input);
+        input.* = stream.BufferedInputStream.initStdin(io);
+        return openStream(allocator, input, tags);
+    }
+
+    /// Opens a forward-only FLAC or WAV/RF64/W64 stream by sniffing its leading magic bytes.
+    /// Transfers ownership of `input` (allocated with `allocator`) on success;
+    /// on error the caller remains responsible for freeing `input`.
+    pub fn openStream(allocator: std.mem.Allocator, input: *stream.BufferedInputStream, tags: *meta.TagSet) !AudioSource {
+        const magic = try input.peek(4);
+        return switch (detectFormatFromMagic(magic)) {
+            .flac => .{ .flac_file = try flac.FlacReader.openStream(allocator, input, tags) },
+            .wav => .{ .wav_file = try wav.WavReader.openStream(allocator, input) },
+            .unknown => error.UnsupportedFormat,
+        };
     }
 
     pub fn deinit(self: *AudioSource) void {
@@ -97,7 +121,11 @@ pub const AudioSource = union(enum) {
 
     pub fn readFramesF32(self: *AudioSource, out_interleaved: []f32) !usize {
         return switch (self.*) {
-            .wav_file => |*r| r.readFramesF32(out_interleaved),
+            .wav_file => |*r| blk: {
+                const n = r.readFramesF32(out_interleaved);
+                if (r.hadReadError()) return error.ReadFailed;
+                break :blk n;
+            },
             .flac_file => |*r| try r.readFramesF32(out_interleaved),
         };
     }
@@ -107,6 +135,7 @@ test "detectFormatFromMagic identifies FLAC and WAV/RF64/W64 headers" {
     try std.testing.expectEqual(DetectedFormat.flac, detectFormatFromMagic("fLaC\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("RIFF\x24\x00\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("RF64\xff\xff\xff\xff"));
+    try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("RIFX\x00\x00\x00\x24"));
     try std.testing.expectEqual(DetectedFormat.wav, detectFormatFromMagic("riff\x2e\x91\xcf\x11"));
     try std.testing.expectEqual(DetectedFormat.unknown, detectFormatFromMagic("FORM\x00\x00\x00\x00"));
     try std.testing.expectEqual(DetectedFormat.unknown, detectFormatFromMagic("RI"));
@@ -156,6 +185,42 @@ test "AudioSource.openPath prefers magic bytes over misleading file extension" {
     try std.testing.expectEqual(@as(u32, 48000), src.info().sample_rate);
     try std.testing.expectEqual(@as(u16, 2), src.info().channels);
     try std.testing.expectEqualStrings("WAV/RF64/W64", src.info().format_name);
+
+    // Also verify AudioSource.openStream sniffs magic bytes and rejects unknown headers without leaking.
+    {
+        const s = try alloc.create(stream.BufferedInputStream);
+        s.* = stream.BufferedInputStream.initMemory(&wav_buf, 2);
+
+        var stream_src = AudioSource.openStream(alloc, s, &tags) catch |err| {
+            alloc.destroy(s);
+            return err;
+        };
+        defer stream_src.deinit();
+        try std.testing.expectEqual(@as(u32, 48000), stream_src.info().sample_rate);
+        try std.testing.expectEqualStrings("WAV/RF64/W64", stream_src.info().format_name);
+    }
+    {
+        var flac_tags: meta.TagSet = .{};
+        defer flac_tags.deinit(alloc);
+        const s = try alloc.create(stream.BufferedInputStream);
+        s.* = stream.BufferedInputStream.initMemory(&flac.test_streamed_flac_bytes, 1);
+
+        var flac_src = AudioSource.openStream(alloc, s, &flac_tags) catch |err| {
+            alloc.destroy(s);
+            return err;
+        };
+        defer flac_src.deinit();
+        try std.testing.expectEqual(@as(u32, 48000), flac_src.info().sample_rate);
+        try std.testing.expectEqual(@as(?u64, null), flac_src.info().total_frames);
+        try std.testing.expectEqualStrings("FLAC", flac_src.info().format_name);
+        try std.testing.expectEqualStrings("PipeTest", flac_tags.title.?);
+    }
+    {
+        const bad = try alloc.create(stream.BufferedInputStream);
+        defer alloc.destroy(bad);
+        bad.* = stream.BufferedInputStream.initMemory("OggS\x00\x02\x00\x00", 2);
+        try std.testing.expectError(error.UnsupportedFormat, AudioSource.openStream(alloc, bad, &tags));
+    }
 }
 
 test {
@@ -163,4 +228,5 @@ test {
     _ = wav;
     _ = flac;
     _ = raw;
+    _ = stream;
 }

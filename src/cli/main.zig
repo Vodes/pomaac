@@ -52,15 +52,16 @@ pub fn main(init: std.process.Init) !u8 {
                 var tags: meta.TagSet = .{};
                 defer tags.deinit(gpa);
 
+                const display_name = if (args.isStdinPath(path)) "stdin" else path;
                 var src = audio_io.AudioSource.openPath(gpa, io_ctx, path_z, &tags) catch |err| {
-                    try term_ui.printErrorFmt(stderr, null, "failed to open '{s}' ({s})", .{ path, @errorName(err) });
+                    try term_ui.printErrorFmt(stderr, null, "failed to open '{s}' ({s})", .{ display_name, @errorName(err) });
                     any_failed = true;
                     continue;
                 };
                 defer src.deinit();
 
                 if (printed_any) try stdout.writeByte('\n');
-                try term_ui.printInspect(stdout, path, src.info(), &tags);
+                try term_ui.printInspect(stdout, display_name, src.info(), &tags);
                 printed_any = true;
             }
             if (any_failed) return 1;
@@ -73,7 +74,7 @@ pub fn main(init: std.process.Init) !u8 {
                 };
             }
 
-            const cwd: ?[]u8 = Io.Dir.cwd().realPathFileAlloc(io_ctx, ".", gpa) catch null;
+            const cwd: ?[:0]u8 = Io.Dir.cwd().realPathFileAlloc(io_ctx, ".", gpa) catch null;
             defer if (cwd) |c| gpa.free(c);
 
             var tracker = ui.ProgressTracker.init(&term_ui, stderr);
@@ -134,7 +135,8 @@ pub fn main(init: std.process.Init) !u8 {
                 };
 
                 const summary = pipeline.runEncode(gpa, io_ctx, job, &tracker) catch |err| {
-                    try term_ui.printErrorFmt(stderr, null, "failed to encode '{s}' ({s})", .{ in_path, @errorName(err) });
+                    const display_name = if (args.isStdinPath(in_path)) "stdin" else in_path;
+                    try term_ui.printErrorFmt(stderr, null, "failed to encode '{s}' ({s})", .{ display_name, @errorName(err) });
                     totals.failed += 1;
                     continue;
                 };
@@ -180,6 +182,9 @@ fn ensureOutputDir(io_ctx: Io, dir: []const u8) !void {
 fn describeParseError(err: anyerror) struct { []const u8, ?[]const u8 } {
     return switch (err) {
         error.MissingInput => .{ "missing input file", "run `pomaac --help` for usage" },
+        error.MultipleStdinInputs => .{ "stdin ('-') can only be specified once", "pass '-' as a single input" },
+        error.StdinRequiresOutput => .{ "reading from stdin ('-') requires -o/--output <path>", "example: ffmpeg -i in.mkv -f flac - | pomaac - -o out.m4a" },
+        error.StdoutNotSupported => .{ "writing output to stdout ('-') is not supported", "pass a file path with -o/--output <path>" },
         error.ConflictingRateControl => .{ "multiple rate-control flags specified", "pass only one of --vbr, --cbr, --abr, or --cvbr" },
         error.ConflictingOutputOptions => .{ "cannot use both -o/--output and -d/--output-dir", "use -o for a single output path or -d for a target directory" },
         error.MultipleInputsWithOutputFile => .{ "-o/--output cannot be used with multiple input files", "use -d/--output-dir or omit -o to write next to each input" },

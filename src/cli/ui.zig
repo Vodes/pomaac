@@ -147,7 +147,11 @@ pub const TermUi = struct {
     }
 
     pub fn liveProgressEnabled(self: *const TermUi) bool {
-        return !self.display.quiet and !self.display.no_progress and self.stderr_is_tty;
+        return !self.display.quiet and !self.display.no_progress;
+    }
+
+    pub fn stderrUnicode(self: *const TermUi) bool {
+        return self.use_unicode and self.stderr_is_tty;
     }
 
     pub fn printVersion(self: *const TermUi, writer: *Io.Writer) !void {
@@ -205,10 +209,11 @@ pub const TermUi = struct {
         try styled(
             t,
             &.{.dim},
-            "  pomaac track.flac                        # TVBR 7.0 -> track.m4a\n" ++
-                "  pomaac track.wav -o out.m4a --vbr 8.5    # Custom TVBR quality\n" ++
-                "  pomaac *.flac -d out/ --cbr 128 --fast   # Fast batch CBR encode\n" ++
-                "  pomaac --inspect track.flac              # Show stream & metadata\n",
+            "  pomaac track.flac                          # TVBR 7.0 -> track.m4a\n" ++
+                "  pomaac track.wav -o out.m4a --vbr 8.5      # Custom TVBR quality\n" ++
+                "  pomaac *.flac -d out/ --cbr 128 --fast     # Fast batch CBR encode\n" ++
+                "  ffmpeg -i in.mkv -f flac - | pomaac - -o out.m4a  # Pipe via stdin\n" ++
+                "  pomaac --inspect track.flac                # Show stream & metadata\n",
             .{},
         );
         try writer.flush();
@@ -301,8 +306,8 @@ pub const TermUi = struct {
     pub fn printBatchSummary(self: *const TermUi, writer: *Io.Writer, totals: BatchTotals) !void {
         if (self.display.quiet) return;
         const t = self.stderrTerminal(writer);
-        const dot = if (self.use_unicode) "·" else "|";
-        const sep = if (self.use_unicode) "─" else "-";
+        const dot = if (self.stderrUnicode()) "·" else "|";
+        const sep = if (self.stderrUnicode()) "─" else "-";
 
         var dur_buf: [32]u8 = undefined;
         var wall_buf: [32]u8 = undefined;
@@ -362,14 +367,18 @@ pub const ProgressTracker = struct {
         if (self.ui.display.quiet) return;
 
         const t = self.ui.stderrTerminal(self.writer);
-        const arrow = if (self.ui.use_unicode) "→" else "->";
-        const dot = if (self.ui.use_unicode) "·" else "|";
+        const arrow = if (self.ui.stderrUnicode()) "→" else "->";
+        const dot = if (self.ui.stderrUnicode()) "·" else "|";
 
         // Line 1: [1/N] input -> output
         if (hdr.track_total > 1) {
             try styled(t, &.{ .bold, .blue }, "[{d}/{d}] ", .{ hdr.track_index + 1, hdr.track_total });
         }
-        try styled(t, &.{.bold}, "{s}", .{std.fs.path.basename(hdr.input_path)});
+        const input_label = if (args.isStdinPath(hdr.input_path))
+            "stdin"
+        else
+            std.fs.path.basename(hdr.input_path);
+        try styled(t, &.{.bold}, "{s}", .{input_label});
         try styled(t, &.{.dim}, "  {s}  ", .{arrow});
         try styled(t, &.{.cyan}, "{s}\n", .{hdr.output_path});
 
@@ -430,7 +439,9 @@ pub const ProgressTracker = struct {
         const spd_str = std.fmt.bufPrint(&spd_buf, "  {d:>5.1}x", .{speed_x}) catch "";
         const kbps_str = std.fmt.bufPrint(&kbps_buf, "  {d:>5.1} kbps", .{kbps}) catch "";
 
-        try self.writer.writeByte('\r');
+        if (self.ui.stderr_is_tty) {
+            try self.writer.writeByte('\r');
+        }
         var visible_cols: usize = 0;
 
         if (self.total_frames) |tf| {
@@ -462,7 +473,7 @@ pub const ProgressTracker = struct {
             try self.writer.writeAll("  ");
             visible_cols += 2;
             if (layout.bar_width > 0) {
-                const bar = renderBar(&bar_buf, frac, layout.bar_width, self.ui.use_unicode);
+                const bar = renderBar(&bar_buf, frac, layout.bar_width, self.ui.stderrUnicode());
                 try styled(t, &.{.cyan}, "{s}", .{bar});
                 visible_cols += layout.bar_width;
             }
@@ -497,7 +508,7 @@ pub const ProgressTracker = struct {
         } else {
             const spin_utf8 = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
             const spin_ascii = [_][]const u8{ "|", "/", "-", "\\" };
-            const spin = if (self.ui.use_unicode)
+            const spin = if (self.ui.stderrUnicode())
                 spin_utf8[self.spinner_idx % spin_utf8.len]
             else
                 spin_ascii[self.spinner_idx % spin_ascii.len];
@@ -521,11 +532,15 @@ pub const ProgressTracker = struct {
             }
         }
 
-        if (self.ui.stderr_mode == .escape_codes) {
-            try self.writer.writeAll("\x1b[K");
-        } else if (self.last_live_cols > visible_cols) {
-            const pad = @min(self.last_live_cols - visible_cols, max_cols -| visible_cols);
-            for (0..pad) |_| try self.writer.writeByte(' ');
+        if (self.ui.stderr_is_tty) {
+            if (self.ui.stderr_mode == .escape_codes) {
+                try self.writer.writeAll("\x1b[K");
+            } else if (self.last_live_cols > visible_cols) {
+                const pad = @min(self.last_live_cols - visible_cols, max_cols -| visible_cols);
+                for (0..pad) |_| try self.writer.writeByte(' ');
+            }
+        } else {
+            try self.writer.writeByte('\r');
         }
         try self.writer.flush();
         self.last_live_cols = visible_cols;
@@ -543,8 +558,8 @@ pub const ProgressTracker = struct {
         }
 
         const t = self.ui.stderrTerminal(self.writer);
-        const check = if (self.ui.use_unicode) "✓" else "OK";
-        const dot = if (self.ui.use_unicode) "·" else "|";
+        const check = if (self.ui.stderrUnicode()) "✓" else "OK";
+        const dot = if (self.ui.stderrUnicode()) "·" else "|";
 
         const audio_sec = summary.audioSec();
         const elapsed_sec = @as(f64, @floatFromInt(@max(summary.elapsed_ns, 1))) / 1.0e9;
@@ -587,7 +602,7 @@ pub const ProgressTracker = struct {
                 @as(f64, @floatFromInt(effective_bytes - summary.audio_bytes)) * 100.0 / @as(f64, @floatFromInt(effective_bytes))
             else
                 0.0;
-            const dash = if (self.ui.use_unicode) "–" else "-";
+            const dash = if (self.ui.stderrUnicode()) "–" else "-";
 
             try setColorSafe(t, .dim);
             try self.writer.print(
@@ -614,6 +629,11 @@ pub const ProgressTracker = struct {
 
     fn clearLiveLine(self: *ProgressTracker) !void {
         if (!self.live_line_active) return;
+        if (!self.ui.stderr_is_tty) {
+            self.live_line_active = false;
+            self.last_live_cols = 0;
+            return;
+        }
         if (self.ui.stderr_mode == .escape_codes) {
             try self.writer.writeAll("\r\x1b[K");
         } else {
@@ -928,4 +948,119 @@ test "ui formatters handle normal values, extreme durations, narrow layouts, and
     try std.testing.expectEqualStrings("░░░░", renderBar(&buf, 0.0, 4, true));
     try std.testing.expectEqualStrings("██░░", renderBar(&buf, 0.5, 4, true));
     try std.testing.expectEqualStrings("████", renderBar(&buf, 1.0, 4, true));
+}
+
+test "ProgressTracker emits clean CR-terminated progress when stderr is not a TTY" {
+    const io = std.testing.io;
+    const term_ui: TermUi = .{
+        .io = io,
+        .display = .{},
+        .stdout_mode = .no_color,
+        .stderr_mode = .no_color,
+        .stderr_is_tty = false,
+        // Even when `use_unicode` is true (POSIX or Windows with TTY stdout), non-TTY stderr must stay pure ASCII.
+        .use_unicode = true,
+        .use_osc_progress = false,
+        .cols = 80,
+    };
+    try std.testing.expect(term_ui.liveProgressEnabled());
+    try std.testing.expect(!term_ui.stderrUnicode());
+
+    const quiet_ui: TermUi = .{
+        .io = io,
+        .display = .{ .quiet = true },
+        .stdout_mode = .no_color,
+        .stderr_mode = .no_color,
+        .stderr_is_tty = false,
+        .use_unicode = false,
+        .use_osc_progress = false,
+        .cols = 80,
+    };
+    try std.testing.expect(!quiet_ui.liveProgressEnabled());
+
+    const no_prog_ui: TermUi = .{
+        .io = io,
+        .display = .{ .no_progress = true },
+        .stdout_mode = .no_color,
+        .stderr_mode = .no_color,
+        .stderr_is_tty = false,
+        .use_unicode = false,
+        .use_osc_progress = false,
+        .cols = 80,
+    };
+    try std.testing.expect(!no_prog_ui.liveProgressEnabled());
+
+    // Unknown-duration piped progress (e.g. stdin FLAC/WAV)
+    {
+        var out_buf: [1024]u8 = undefined;
+        var w: Io.Writer = .fixed(&out_buf);
+        var tracker = ProgressTracker.init(&term_ui, &w);
+        try tracker.beginTrack(.{
+            .track_index = 0,
+            .track_total = 1,
+            .input_path = "-",
+            .output_path = "out.aac",
+            .src = .{
+                .sample_rate = 48000,
+                .channels = 2,
+                .bits_per_sample = 16,
+                .total_frames = null,
+                .format_name = "FLAC",
+            },
+            .enc_sample_rate = 48000,
+            .container = .adts,
+            .settings = .{},
+        });
+        try tracker.update(48000 * 12, 12 * 24_000);
+        try tracker.finishTrack(.{
+            .input_frames = 48000 * 12,
+            .src_input_frames = 48000 * 12,
+            .packets = 563,
+            .sample_rate = 48000,
+            .channels = 2,
+            .src_bits_per_sample = 16,
+            .audio_bytes = 12 * 24_000,
+            .output_file_bytes = 12 * 24_000,
+            .min_packet_bytes = 400,
+            .max_packet_bytes = 600,
+            .elapsed_ns = 100 * std.time.ns_per_ms,
+            .encoder_delay_samples = 2112,
+            .padding_samples = 448,
+        });
+
+        const text = w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, text, "stdin  ->  out.aac\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "  | 00:12.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "kbps\r  OK Done in ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\x1b") == null);
+    }
+
+    // Known-duration non-TTY progress (regular file under muxtools)
+    {
+        var out_buf: [1024]u8 = undefined;
+        var w: Io.Writer = .fixed(&out_buf);
+        var tracker = ProgressTracker.init(&term_ui, &w);
+        try tracker.beginTrack(.{
+            .track_index = 0,
+            .track_total = 1,
+            .input_path = "song.wav",
+            .output_path = "song.m4a",
+            .src = .{
+                .sample_rate = 48000,
+                .channels = 2,
+                .bits_per_sample = 16,
+                .total_frames = 48000 * 20,
+                .format_name = "WAV/RF64/W64",
+            },
+            .enc_sample_rate = 48000,
+            .container = .m4a,
+            .settings = .{},
+        });
+        try tracker.update(48000 * 10, 10 * 24_000);
+
+        const text = w.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, text, " 50.0%") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "00:10.0/00:20.0") != null);
+        try std.testing.expect(std.mem.endsWith(u8, text, "\r"));
+    }
 }

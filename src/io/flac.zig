@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c_flac");
 const meta = @import("meta");
+const stream_mod = @import("stream.zig");
 
 pub const Error = error{
     InitFailed,
@@ -111,6 +112,7 @@ const DecodeContext = struct {
     allocator: std.mem.Allocator,
     info: Info = .{},
     tags: *meta.TagSet,
+    stream: ?*stream_mod.BufferedInputStream = null,
     pcm_queue: std.ArrayList(f32) = .empty,
     read_pos: usize = 0,
     had_error: bool = false,
@@ -121,7 +123,23 @@ pub const FlacReader = struct {
     decoder: *c.FLAC__StreamDecoder,
     ctx: *DecodeContext,
 
+    const Source = union(enum) {
+        file: [:0]const u8,
+        stream: *stream_mod.BufferedInputStream,
+    };
+
     pub fn openFile(allocator: std.mem.Allocator, path_z: [:0]const u8, tags: *meta.TagSet) Error!FlacReader {
+        return openInternal(allocator, .{ .file = path_z }, tags);
+    }
+
+    /// Opens a forward-only FLAC stream (e.g. stdin pipe).
+    /// Transfers ownership of `input` (allocated with `allocator`) on success;
+    /// on error the caller remains responsible for freeing `input`.
+    pub fn openStream(allocator: std.mem.Allocator, input: *stream_mod.BufferedInputStream, tags: *meta.TagSet) Error!FlacReader {
+        return openInternal(allocator, .{ .stream = input }, tags);
+    }
+
+    fn openInternal(allocator: std.mem.Allocator, source: Source, tags: *meta.TagSet) Error!FlacReader {
         // Allocate `ctx` before `decoder` so LIFO `errdefer` tears down the decoder
         // before freeing the `client_data` context it references.
         const ctx = allocator.create(DecodeContext) catch return error.OutOfMemory;
@@ -129,6 +147,10 @@ pub const FlacReader = struct {
         ctx.* = .{
             .allocator = allocator,
             .tags = tags,
+            .stream = switch (source) {
+                .file => null,
+                .stream => |s| s,
+            },
         };
         errdefer ctx.pcm_queue.deinit(allocator);
 
@@ -138,14 +160,28 @@ pub const FlacReader = struct {
         _ = c.FLAC__stream_decoder_set_metadata_respond(decoder, c.FLAC__METADATA_TYPE_VORBIS_COMMENT);
         _ = c.FLAC__stream_decoder_set_metadata_respond(decoder, c.FLAC__METADATA_TYPE_PICTURE);
 
-        const status = c.FLAC__stream_decoder_init_file(
-            decoder,
-            path_z.ptr,
-            writeCallback,
-            metadataCallback,
-            errorCallback,
-            ctx,
-        );
+        const status = switch (source) {
+            .file => |path_z| c.FLAC__stream_decoder_init_file(
+                decoder,
+                path_z.ptr,
+                writeCallback,
+                metadataCallback,
+                errorCallback,
+                ctx,
+            ),
+            .stream => c.FLAC__stream_decoder_init_stream(
+                decoder,
+                readCallback,
+                null,
+                null,
+                null,
+                null,
+                writeCallback,
+                metadataCallback,
+                errorCallback,
+                ctx,
+            ),
+        };
         if (status != c.FLAC__STREAM_DECODER_INIT_STATUS_OK) {
             return error.OpenFailed;
         }
@@ -169,6 +205,7 @@ pub const FlacReader = struct {
     pub fn deinit(self: *FlacReader) void {
         _ = c.FLAC__stream_decoder_finish(self.decoder);
         c.FLAC__stream_decoder_delete(self.decoder);
+        if (self.ctx.stream) |s| self.allocator.destroy(s);
         self.ctx.pcm_queue.deinit(self.allocator);
         self.allocator.destroy(self.ctx);
         self.* = undefined;
@@ -220,6 +257,27 @@ pub const FlacReader = struct {
     fn abortWrite(ctx: *DecodeContext) c.FLAC__StreamDecoderWriteStatus {
         ctx.had_error = true;
         return c.FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
+    }
+
+    fn readCallback(
+        _: ?*const c.FLAC__StreamDecoder,
+        buffer: [*c]c.FLAC__byte,
+        bytes: [*c]usize,
+        client_data: ?*anyopaque,
+    ) callconv(.c) c.FLAC__StreamDecoderReadStatus {
+        const ctx: *DecodeContext = @ptrCast(@alignCast(client_data orelse return c.FLAC__STREAM_DECODER_READ_STATUS_ABORT));
+        const input = ctx.stream orelse return c.FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+        if (buffer == null or bytes == null or bytes.* == 0) {
+            return c.FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+        }
+        const n = input.readSome(buffer[0..bytes.*]) catch {
+            ctx.had_error = true;
+            bytes.* = 0;
+            return c.FLAC__STREAM_DECODER_READ_STATUS_ABORT;
+        };
+        bytes.* = n;
+        if (n == 0) return c.FLAC__STREAM_DECODER_READ_STATUS_END_OF_STREAM;
+        return c.FLAC__STREAM_DECODER_READ_STATUS_CONTINUE;
     }
 
     fn writeCallback(
@@ -437,4 +495,51 @@ test "writeCallback safely ignores zero-length FLAC blocks with null buffer poin
     try std.testing.expectEqual(@as(c.FLAC__StreamDecoderWriteStatus, c.FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE), status);
     try std.testing.expectEqual(@as(usize, 0), ctx.pcm_queue.items.len);
     try std.testing.expect(!ctx.had_error);
+}
+
+/// Minimal valid 48 kHz stereo 24-bit streamed FLAC (`total_samples == 0`, 19 frames, `title=PipeTest`).
+pub const test_streamed_flac_bytes = [_]u8{
+    0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x00, 0x13, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x8f, 0x0b, 0xb8, 0x03, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84, 0x00, 0x00, 0x20, 0x06, 0x00,
+    0x00, 0x00, 0x66, 0x66, 0x6d, 0x70, 0x65, 0x67, 0x01, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00,
+    0x74, 0x69, 0x74, 0x6c, 0x65, 0x3d, 0x50, 0x69, 0x70, 0x65, 0x54, 0x65, 0x73, 0x74, 0xff, 0xf8,
+    0x6a, 0x1c, 0x00, 0x12, 0x50, 0x01, 0x00, 0x00, 0x05, 0x01, 0x00, 0x00, 0x07, 0x29, 0x9c,
+};
+
+test "FlacReader.openStream decodes 1-byte chunked FLAC stream with metadata and rejects truncated headers cleanly" {
+    const alloc = std.testing.allocator;
+    var tags: meta.TagSet = .{};
+    defer tags.deinit(alloc);
+
+    const s = try alloc.create(stream_mod.BufferedInputStream);
+    s.* = stream_mod.BufferedInputStream.initMemory(&test_streamed_flac_bytes, 1);
+
+    var r = FlacReader.openStream(alloc, s, &tags) catch |err| {
+        alloc.destroy(s);
+        return err;
+    };
+    defer r.deinit();
+
+    const inf = r.info();
+    try std.testing.expectEqual(@as(u32, 48000), inf.sample_rate);
+    try std.testing.expectEqual(@as(u16, 2), inf.channels);
+    try std.testing.expectEqual(@as(u16, 24), inf.bits_per_sample);
+    try std.testing.expectEqual(@as(u64, 0), inf.total_samples);
+    try std.testing.expectEqualStrings("PipeTest", tags.title.?);
+
+    var out: [32 * 2]f32 = undefined;
+    const frames = try r.readFramesF32(&out);
+    try std.testing.expectEqual(@as(usize, 19), frames);
+    try std.testing.expectEqual(@as(usize, 0), try r.readFramesF32(&out));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), out[1], 1e-4);
+
+    // Truncated FLAC metadata stream must return error.DecodeFailed without leaking.
+    const bad = try alloc.create(stream_mod.BufferedInputStream);
+    defer alloc.destroy(bad);
+    bad.* = stream_mod.BufferedInputStream.initMemory(test_streamed_flac_bytes[0..20], 1);
+    var bad_tags: meta.TagSet = .{};
+    defer bad_tags.deinit(alloc);
+    try std.testing.expectError(error.DecodeFailed, FlacReader.openStream(alloc, bad, &bad_tags));
 }
