@@ -186,7 +186,7 @@ pub const TermUi = struct {
         try printFlagRow(t, "-d, --output-dir <dir>", "Write encoded file(s) into directory");
         try printFlagRow(t, "    --rate <hz>", "Resample to target AAC sample rate (8000..48000)");
         try printFlagRow(t, "    --format <fmt>", "Container format: auto, m4a, adts, raw (default: auto)");
-        try printFlagRow(t, "    --no-delay", "Compensate encoder delay for 0-delay sync (video muxing)");
+        try printFlagRow(t, "    --no-delay", "Minimize encoder delay to 1 frame (1024 samples) for low-delay sync");
         try printFlagRow(t, "    --no-gapless", "Omit gapless delay/padding metadata");
         try printFlagRow(t, "    --no-tags", "Do not copy tags, chapters, or artwork");
         try writer.writeByte('\n');

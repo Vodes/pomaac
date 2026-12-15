@@ -369,39 +369,79 @@ const sf_len_rev_f32: [121]f32 = blk: {
     break :blk tbl;
 };
 
+const sf_len_s6_rev_f32: [6][21]f32 = blk: {
+    var rev: [6][21]f32 = @splat(@splat(0.0));
+    for (0..6) |r| {
+        const max_j: usize = if (r == 0) 20 else 19;
+        var j: usize = 0;
+        while (j <= max_j) : (j += 1) {
+            rev[r][20 - j] = @floatFromInt(huffman.scalefactor_lengths[j * 6 + r]);
+        }
+    }
+    break :blk rev;
+};
+
 fn nmrEvalSlots(
     slots: []NmrSlot,
     scratches: []const ChannelQuantScratch,
     step: i32,
     lam: f32,
 ) u32 {
+    const lam8: simd.F32x8 = @splat(lam);
     var lamsf: [121]f32 = undefined;
     var lamsf_rev: [121]f32 = undefined;
-    const lam8: simd.F32x8 = @splat(lam);
-    var idx_l: usize = 0;
-    while (idx_l + 8 <= 121) : (idx_l += 8) {
-        const v: simd.F32x8 = sf_len_f32[idx_l..][0..8].*;
-        const vr: simd.F32x8 = sf_len_rev_f32[idx_l..][0..8].*;
-        lamsf[idx_l..][0..8].* = v * lam8;
-        lamsf_rev[idx_l..][0..8].* = vr * lam8;
+    var lamsf_s6_rev: [6][21]f32 = undefined;
+
+    if (step == 6) {
+        // Scale only the 6x21 comptime residue-reversed table (avoids building full 121-entry tables).
+        inline for (0..6) |r| {
+            const v0: simd.F32x8 = sf_len_s6_rev_f32[r][0..8].*;
+            const v1: simd.F32x8 = sf_len_s6_rev_f32[r][8..16].*;
+            const v2: simd.F32x4 = sf_len_s6_rev_f32[r][16..20].*;
+            lamsf_s6_rev[r][0..8].* = v0 * lam8;
+            lamsf_s6_rev[r][8..16].* = v1 * lam8;
+            lamsf_s6_rev[r][16..20].* = v2 * @as(simd.F32x4, @splat(lam));
+            lamsf_s6_rev[r][20] = sf_len_s6_rev_f32[r][20] * lam;
+        }
+    } else if (step == 1) {
+        // `nmrTrellisStep(..., step = 1)` reads only `lamsf_rev`.
+        var idx_l: usize = 0;
+        while (idx_l + 8 <= 121) : (idx_l += 8) {
+            const vr: simd.F32x8 = sf_len_rev_f32[idx_l..][0..8].*;
+            lamsf_rev[idx_l..][0..8].* = vr * lam8;
+        }
+        lamsf_rev[120] = sf_len_rev_f32[120] * lam;
+    } else {
+        var idx_l: usize = 0;
+        while (idx_l + 8 <= 121) : (idx_l += 8) {
+            const v: simd.F32x8 = sf_len_f32[idx_l..][0..8].*;
+            lamsf[idx_l..][0..8].* = v * lam8;
+        }
+        lamsf[120] = sf_len_f32[120] * lam;
     }
-    lamsf[120] = sf_len_f32[120] * lam;
-    lamsf_rev[120] = sf_len_rev_f32[120] * lam;
-    const lamsf_s6_rev: [6][21]f32 = if (step == 6) simd.buildLamsfStep6Rev(&lamsf) else undefined;
 
     var total_bits: u32 = 0;
-    var dp: [nmr_max_cand]f32 = undefined;
-    var dpp: [nmr_max_cand]f32 = undefined;
+    var dp_buf: [2][nmr_max_cand]f32 = undefined;
     var node: [nmr_max_cand]f32 = undefined;
     var bp: [max_grouped_sfb][nmr_max_cand]u8 = undefined;
 
     for (slots, scratches) |*slot, *sc| {
         if (slot.n_act == 0) continue;
 
+        var cur_buf: usize = 0;
         const b0 = slot.act[0];
         const nc0: usize = slot.bnc[b0];
-        for (0..nc0) |o| {
-            dp[o] = sc.cand_nd[b0][o] + lam * @as(f32, @floatFromInt(sc.cand_nb[b0][o]));
+        {
+            var o0: usize = 0;
+            while (o0 + 8 <= nc0) : (o0 += 8) {
+                const nd_v: simd.F32x8 = sc.cand_nd[b0][o0..][0..8].*;
+                const nb_u16: @Vector(8, u16) = sc.cand_nb[b0][o0..][0..8].*;
+                const nb_f: simd.F32x8 = @floatFromInt(nb_u16);
+                dp_buf[0][o0..][0..8].* = @mulAdd(simd.F32x8, lam8, nb_f, nd_v);
+            }
+            while (o0 < nc0) : (o0 += 1) {
+                dp_buf[0][o0] = @mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b0][o0]), sc.cand_nd[b0][o0]);
+            }
         }
 
         for (1..slot.n_act) |k| {
@@ -409,7 +449,8 @@ fn nmrEvalSlots(
             const pb = slot.act[k - 1];
             const nc: usize = slot.bnc[b];
             const pnc: usize = slot.bnc[pb];
-            @memcpy(dpp[0..pnc], dp[0..pnc]);
+            const prev_buf = cur_buf;
+            cur_buf ^= 1;
             var o_idx: usize = 0;
             while (o_idx + 8 <= nc) : (o_idx += 8) {
                 const nd_v: simd.F32x8 = sc.cand_nd[b][o_idx..][0..8].*;
@@ -423,9 +464,9 @@ fn nmrEvalSlots(
             const base: i32 = @as(i32, slot.blo[b]) - @as(i32, slot.blo[pb]);
             if (step == 6) {
                 simd.nmrTrellisStep6(
-                    dp[0..nc],
+                    dp_buf[cur_buf][0..nc],
                     bp[k][0..nc],
-                    dpp[0..pnc],
+                    dp_buf[prev_buf][0..pnc],
                     node[0..nc],
                     &lamsf_s6_rev,
                     nc,
@@ -434,9 +475,9 @@ fn nmrEvalSlots(
                 );
             } else {
                 simd.nmrTrellisStep(
-                    dp[0..nc],
+                    dp_buf[cur_buf][0..nc],
                     bp[k][0..nc],
-                    dpp[0..pnc],
+                    dp_buf[prev_buf][0..pnc],
                     node[0..nc],
                     &lamsf,
                     &lamsf_rev,
@@ -448,13 +489,14 @@ fn nmrEvalSlots(
             }
         }
 
+        const dp_final = &dp_buf[cur_buf];
         const blast = slot.act[slot.n_act - 1];
         const nclast: usize = slot.bnc[blast];
         var best_o: usize = 0;
         var best_c: f32 = std.math.floatMax(f32);
         for (0..nclast) |o| {
-            if (dp[o] < best_c) {
-                best_c = dp[o];
+            if (dp_final[o] < best_c) {
+                best_c = dp_final[o];
                 best_o = o;
             }
         }
@@ -487,6 +529,11 @@ fn nmrNdStat(slots: []const NmrSlot, scratches: []const ChannelQuantScratch) ?f3
     var sum_all: f32 = 0.0;
     var n_all: usize = 0;
 
+    var ratio_batch: [8]f32 = undefined;
+    var main_mask: [8]bool = undefined;
+    var batch_len: usize = 0;
+    const floor8: simd.F32x8 = @splat(-4.0);
+
     for (slots, scratches) |*slot, *sc| {
         for (0..slot.n_act) |k| {
             const b = slot.act[k];
@@ -495,11 +542,35 @@ fn nmrNdStat(slots: []const NmrSlot, scratches: []const ChannelQuantScratch) ?f3
             const thr_eff = sc.band_thr_eff[bi];
             if (!(thr_real > 0.0 and thr_eff > 0.0)) continue;
             const dist = sc.cand_nd[b][slot.chosen[b]] * thr_eff;
-            const nd_val = @max(@log2(@max(dist / thr_real, 1e-6)), -4.0);
-            sum_all += nd_val;
+            ratio_batch[batch_len] = @max(dist / thr_real, 1e-6);
+            main_mask[batch_len] = !slot.hftx[b];
+            batch_len += 1;
+
+            if (batch_len == 8) {
+                const nd_v = @max(simd.fastLog2Vector(8, ratio_batch), floor8);
+                sum_all += @reduce(.Add, nd_v);
+                n_all += 8;
+                const nd_arr: [8]f32 = nd_v;
+                inline for (0..8) |j| {
+                    if (main_mask[j]) {
+                        sum_main += nd_arr[j];
+                        n_main += 1;
+                    }
+                }
+                batch_len = 0;
+            }
+        }
+    }
+    if (batch_len > 0) {
+        for (batch_len..8) |j| {
+            ratio_batch[j] = 1.0;
+        }
+        const nd_arr: [8]f32 = @max(simd.fastLog2Vector(8, ratio_batch), floor8);
+        for (0..batch_len) |j| {
+            sum_all += nd_arr[j];
             n_all += 1;
-            if (!slot.hftx[b]) {
-                sum_main += nd_val;
+            if (main_mask[j]) {
+                sum_main += nd_arr[j];
                 n_main += 1;
             }
         }
@@ -596,14 +667,16 @@ fn refineCommittedBandRdo(
     max_abs_in: i16,
     inv_thr_eff: f32,
     lam: f32,
-) struct { max_abs: i16, modified: bool } {
+) struct { max_abs: i16, modified: bool, delta_dist: f32, delta_recon_e: f32 } {
     var max_abs = max_abs_in;
     var modified = false;
-    if (max_abs <= 0) return .{ .max_abs = 0, .modified = false };
+    var total_delta_dist: f32 = 0.0;
+    var total_delta_recon_e: f32 = 0.0;
+    if (max_abs <= 0) return .{ .max_abs = 0, .modified = false, .delta_dist = 0.0, .delta_recon_e = 0.0 };
 
     const try_peak_clip = isCodebookBoundaryPeak(max_abs);
     const try_deadzone = max_abs <= 4;
-    if (!try_peak_clip and !try_deadzone) return .{ .max_abs = max_abs, .modified = false };
+    if (!try_peak_clip and !try_deadzone) return .{ .max_abs = max_abs, .modified = false, .delta_dist = 0.0, .delta_recon_e = 0.0 };
 
     const gain = quant_tables.gain_table[sf];
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
@@ -637,6 +710,7 @@ fn refineCommittedBandRdo(
             var q_try: [256]i16 = undefined;
             @memcpy(q_try[0..count], q_buf[0..count]);
             var delta_dist: f32 = 0.0;
+            var delta_re: f32 = 0.0;
             for (peak_pos[0..peak_cnt]) |pos| {
                 const q_old = q_buf[pos];
                 const q_new: i16 = if (q_old > 0) q_old - 1 else q_old + 1;
@@ -649,6 +723,7 @@ fn refineCommittedBandRdo(
                 const d_old = abs_x - r_old;
                 const d_new = abs_x - r_new;
                 delta_dist += d_new * d_new - d_old * d_old;
+                delta_re += r_new * r_new - r_old * r_old;
             }
             const new_max: u32 = @intCast(max_abs - 1);
             const new_bits = huffman.bestSpectralBandBitsNear(true, q_try[0..count], new_max);
@@ -658,6 +733,8 @@ fn refineCommittedBandRdo(
                     @memcpy(q_buf[0..count], q_try[0..count]);
                     max_abs -= 1;
                     modified = true;
+                    total_delta_dist += delta_dist;
+                    total_delta_recon_e += delta_re;
                     for (0..g_len) |w| {
                         const base = (win_base + w) * 128;
                         @memcpy(quantized[base + start .. base + end], q_buf[w * width .. (w + 1) * width]);
@@ -707,6 +784,8 @@ fn refineCommittedBandRdo(
                 const saved: f32 = @floatFromInt(old_bits - new_bits);
                 if (delta_dist * inv_thr_eff < lam * saved) {
                     modified = true;
+                    total_delta_dist += delta_dist;
+                    total_delta_recon_e -= @as(f32, @floatFromInt(n_pruned)) * (gain * gain);
                     for (0..g_len) |w| {
                         const base = (win_base + w) * 128;
                         @memcpy(quantized[base + start .. base + end], q_try[w * width .. (w + 1) * width]);
@@ -716,7 +795,45 @@ fn refineCommittedBandRdo(
         }
     }
 
-    return .{ .max_abs = max_abs, .modified = modified };
+    return .{
+        .max_abs = max_abs,
+        .modified = modified,
+        .delta_dist = total_delta_dist,
+        .delta_recon_e = total_delta_recon_e,
+    };
+}
+
+inline fn commitSmallBandVec(
+    comptime N: usize,
+    comptime max_level: u8,
+    abs_p34: @Vector(N, f32),
+    abs_spec: @Vector(N, f32),
+    neg: @Vector(N, i16),
+    inv_gain: f32,
+    gain: f32,
+) struct { q: @Vector(N, i16), dist_sq: @Vector(N, f32), recon_sq: @Vector(N, f32) } {
+    const F = @Vector(N, f32);
+    const I16 = @Vector(N, i16);
+    const scaled = abs_p34 * @as(F, @splat(inv_gain));
+    const is_one = (scaled + @as(F, @splat(quant_tables.mse_magic_zero))) >= @as(F, @splat(1.0));
+    var mag: I16 = @select(i16, is_one, @as(I16, @splat(1)), @as(I16, @splat(0)));
+    var recon: F = @select(f32, is_one, @as(F, @splat(gain)), @as(F, @splat(0.0)));
+    if (max_level >= 2) {
+        const is_two = (scaled + @as(F, @splat(quant_tables.mse_magic_one))) >= @as(F, @splat(2.0));
+        mag = @select(i16, is_two, @as(I16, @splat(2)), mag);
+        recon = @select(f32, is_two, @as(F, @splat(quant_tables.pow43_table[2] * gain)), recon);
+    }
+    if (max_level >= 4) {
+        const is_three = (scaled + @as(F, @splat(quant_tables.mse_magic_two))) >= @as(F, @splat(3.0));
+        const is_four = (scaled + @as(F, @splat(quant_tables.mse_magic_34))) >= @as(F, @splat(4.0));
+        mag = @select(i16, is_three, @as(I16, @splat(3)), mag);
+        mag = @select(i16, is_four, @as(I16, @splat(4)), mag);
+        recon = @select(f32, is_three, @as(F, @splat(quant_tables.pow43_table[3] * gain)), recon);
+        recon = @select(f32, is_four, @as(F, @splat(quant_tables.pow43_table[4] * gain)), recon);
+    }
+    const q = (mag ^ neg) -% neg;
+    const d = abs_spec - recon;
+    return .{ .q = q, .dist_sq = d * d, .recon_sq = recon * recon };
 }
 
 fn nmrCommitChannel(
@@ -768,46 +885,111 @@ fn nmrCommitChannel(
             const end: usize = input.swb_offsets[b + 1];
             const inv_thr_eff = 1.0 / @max(scratch.band_thr_eff[idx], 1e-12);
 
-            // Fused SIMD quantization + distortion + recon-energy pass.
+            // Fused SIMD quantization + distortion + recon-energy pass with gather-free
+            // specialization for `max_abs <= 4` (mirrors `evalBandRateDistortionWithPeak`).
             const inv_gain = quant_tables.inv_gain_pow34_table[sf_u8];
             const gain = quant_tables.gain_table[sf_u8];
-            const gain8: simd.F32x8 = @splat(gain);
-            const gain4: simd.F32x4 = @splat(gain);
-            var max_mag8: @Vector(8, i16) = @splat(0);
-            var max_mag4: @Vector(4, i16) = @splat(0);
+            const scaled_peak = scratch.band_peak_pow34[idx] * inv_gain;
+            if (scaled_peak + quant_tables.mse_magic_zero < 1.0) {
+                ch.codebooks[idx] = 0;
+                continue;
+            }
+
             var dist_v8: simd.F32x8 = @splat(0.0);
             var dist_v4: simd.F32x4 = @splat(0.0);
             var re_v8: simd.F32x8 = @splat(0.0);
             var re_v4: simd.F32x4 = @splat(0.0);
-            for (0..g_len) |w| {
-                const base = (win_base + w) * 128;
-                var k: usize = start;
-                while (k + 8 <= end) : (k += 8) {
-                    const res = quantizer.quantizeVec(8, true, scratch.abs_pow34[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain);
-                    ch.quantized[base + k ..][0..8].* = res.q;
-                    max_mag8 = @max(max_mag8, res.mag);
-                    const mag_arr: [8]i16 = res.mag;
-                    var p43_arr: [8]f32 = undefined;
-                    inline for (0..8) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
-                    const recon = @as(simd.F32x8, p43_arr) * gain8;
-                    const d = scratch.abs_spec[base + k ..][0..8].* - recon;
-                    dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
-                    re_v8 = @mulAdd(simd.F32x8, recon, recon, re_v8);
+            var max_abs_q: i16 = 0;
+
+            if (scaled_peak + quant_tables.mse_magic_one < 2.0) {
+                max_abs_q = 1;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const st = commitSmallBandVec(8, 1, scratch.abs_pow34[base + k ..][0..8].*, scratch.abs_spec[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..8].* = st.q;
+                        dist_v8 += st.dist_sq;
+                        re_v8 += st.recon_sq;
+                    }
+                    if (k + 4 <= end) {
+                        const st = commitSmallBandVec(4, 1, scratch.abs_pow34[base + k ..][0..4].*, scratch.abs_spec[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..4].* = st.q;
+                        dist_v4 += st.dist_sq;
+                        re_v4 += st.recon_sq;
+                    }
                 }
-                if (k + 4 <= end) {
-                    const res = quantizer.quantizeVec(4, true, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
-                    ch.quantized[base + k ..][0..4].* = res.q;
-                    max_mag4 = @max(max_mag4, res.mag);
-                    const mag_arr: [4]i16 = res.mag;
-                    var p43_arr: [4]f32 = undefined;
-                    inline for (0..4) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
-                    const recon = @as(simd.F32x4, p43_arr) * gain4;
-                    const d = scratch.abs_spec[base + k ..][0..4].* - recon;
-                    dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
-                    re_v4 = @mulAdd(simd.F32x4, recon, recon, re_v4);
+            } else if (scaled_peak + quant_tables.mse_magic_two < 3.0) {
+                max_abs_q = 2;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const st = commitSmallBandVec(8, 2, scratch.abs_pow34[base + k ..][0..8].*, scratch.abs_spec[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..8].* = st.q;
+                        dist_v8 += st.dist_sq;
+                        re_v8 += st.recon_sq;
+                    }
+                    if (k + 4 <= end) {
+                        const st = commitSmallBandVec(4, 2, scratch.abs_pow34[base + k ..][0..4].*, scratch.abs_spec[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..4].* = st.q;
+                        dist_v4 += st.dist_sq;
+                        re_v4 += st.recon_sq;
+                    }
                 }
+            } else if (scaled_peak + quant_tables.mse_magic_34 < 5.0) {
+                max_abs_q = if (scaled_peak + quant_tables.mse_magic_34 < 4.0) 3 else 4;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const st = commitSmallBandVec(8, 4, scratch.abs_pow34[base + k ..][0..8].*, scratch.abs_spec[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..8].* = st.q;
+                        dist_v8 += st.dist_sq;
+                        re_v8 += st.recon_sq;
+                    }
+                    if (k + 4 <= end) {
+                        const st = commitSmallBandVec(4, 4, scratch.abs_pow34[base + k ..][0..4].*, scratch.abs_spec[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain, gain);
+                        ch.quantized[base + k ..][0..4].* = st.q;
+                        dist_v4 += st.dist_sq;
+                        re_v4 += st.recon_sq;
+                    }
+                }
+            } else {
+                const gain8: simd.F32x8 = @splat(gain);
+                const gain4: simd.F32x4 = @splat(gain);
+                var max_mag8: @Vector(8, i16) = @splat(0);
+                var max_mag4: @Vector(4, i16) = @splat(0);
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const res = quantizer.quantizeVec(8, true, scratch.abs_pow34[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain);
+                        ch.quantized[base + k ..][0..8].* = res.q;
+                        max_mag8 = @max(max_mag8, res.mag);
+                        const mag_arr: [8]i16 = res.mag;
+                        var p43_arr: [8]f32 = undefined;
+                        inline for (0..8) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
+                        const recon = @as(simd.F32x8, p43_arr) * gain8;
+                        const d = scratch.abs_spec[base + k ..][0..8].* - recon;
+                        dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
+                        re_v8 = @mulAdd(simd.F32x8, recon, recon, re_v8);
+                    }
+                    if (k + 4 <= end) {
+                        const res = quantizer.quantizeVec(4, true, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
+                        ch.quantized[base + k ..][0..4].* = res.q;
+                        max_mag4 = @max(max_mag4, res.mag);
+                        const mag_arr: [4]i16 = res.mag;
+                        var p43_arr: [4]f32 = undefined;
+                        inline for (0..4) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
+                        const recon = @as(simd.F32x4, p43_arr) * gain4;
+                        const d = scratch.abs_spec[base + k ..][0..4].* - recon;
+                        dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
+                        re_v4 = @mulAdd(simd.F32x4, recon, recon, re_v4);
+                    }
+                }
+                max_abs_q = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
             }
-            var max_abs_q = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
             var band_dist: f32 = @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
             var band_re: f32 = @reduce(.Add, re_v8) + @reduce(.Add, re_v4);
 
@@ -826,9 +1008,8 @@ fn nmrCommitChannel(
                 );
                 if (rdo.modified) {
                     max_abs_q = rdo.max_abs;
-                    const st = quantizer.bandDistortionAndReconEnergy(scratch, &ch.quantized, win_base, g_len, start, end, sf_u8);
-                    band_dist = st.dist;
-                    band_re = st.recon_energy;
+                    band_dist = @max(@as(f32, 0.0), band_dist + rdo.delta_dist);
+                    band_re = @max(@as(f32, 0.0), band_re + rdo.delta_recon_e);
                 }
             }
 

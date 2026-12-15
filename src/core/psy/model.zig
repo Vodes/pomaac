@@ -169,12 +169,14 @@ pub const PsyModel = struct {
     spread_short_end: [max_sfb_short]u8 = @splat(0),
 
     /// Per-channel previous-frame long-block state for temporal pre-echo protection,
-    /// inter-frame MCLT magnitude correlation, and 8-frame band stationarity (stored as `sqrt(E)`).
+    /// inter-frame MCLT magnitude correlation, and 8-frame band stationarity (stored as `sqrt(E)`
+    /// transposed to `[ch][sfb][8]` for single-instruction `F32x8` stationarity loads).
     prev_long_energy: [max_channels][max_sfb_long]f32 = @splat(@splat(0.0)),
+    last_long_mdct_energy: [max_channels][max_sfb_long]f32 = @splat(@splat(0.0)),
     prev_long_thr: [max_channels][max_sfb_long]f32 = @splat(@splat(1e12)),
     prev_was_long: [max_channels]bool = @splat(false),
     prev_long_mag: [max_channels][1024]f32 = @splat(@splat(0.0)),
-    energy_hist_sqrt: [max_channels][stationarity_frames][max_sfb_long]f32 = @splat(@splat(@splat(0.0))),
+    energy_hist_sqrt: [max_channels][max_sfb_long][stationarity_frames]f32 = @splat(@splat(@splat(0.0))),
     energy_hist_pos: [max_channels]u8 = @splat(0),
     energy_hist_len: [max_channels]u8 = @splat(0),
     prev_band_tonality: [max_channels][max_sfb_long]f32 = @splat(@splat(0.0)),
@@ -334,11 +336,12 @@ pub const PsyModel = struct {
 
     pub fn reset(self: *PsyModel) void {
         for (&self.prev_long_energy) |*row| @memset(row, 0.0);
+        for (&self.last_long_mdct_energy) |*row| @memset(row, 0.0);
         for (&self.prev_long_thr) |*row| @memcpy(row, &self.ath_long);
         @memset(&self.prev_was_long, false);
         for (&self.prev_long_mag) |*row| @memset(row, 0.0);
         for (&self.energy_hist_sqrt) |*ch_h| {
-            for (ch_h) |*f_h| @memset(f_h, 0.0);
+            for (ch_h) |*b_h| @memset(b_h, 0.0);
         }
         @memset(&self.energy_hist_pos, 0);
         @memset(&self.energy_hist_len, 0);
@@ -492,7 +495,7 @@ pub const PsyModel = struct {
 
             complex_energy[b] = sum_p;
             mdct_energy[b] = sum_m;
-            band_db[b] = @log2(@max(sum_p, 1.0)) * log10_scale;
+            self.last_long_mdct_energy[ch][b] = sum_m;
 
             // Narrow 4-line low-frequency bands have wider main-lobe leakage, so adjust SFM cutoff.
             const sfm_ceil: f32 = if (end - start <= 4) 0.72 else if (end - start <= 8) 0.65 else 0.58;
@@ -500,16 +503,14 @@ pub const PsyModel = struct {
 
             if (is_full_mode) {
                 // 8-frame band stationarity: `(sum sqrt(E))^4 / (N * sum E)^2`.
-                self.energy_hist_sqrt[ch][hist_pos][b] = @sqrt(sum_p);
+                // Unused history slots (`hist_len..8`) are zero-initialized so one `F32x8`
+                // load computes the exact `l1`/`l2` sums for any `hist_len in 2..8`.
+                self.energy_hist_sqrt[ch][b][hist_pos] = @sqrt(sum_p);
                 var stationarity: f32 = 0.0;
                 if (hist_len >= 2 and sum_p > self.ath_long[b]) {
-                    var l1: f32 = 0.0;
-                    var l2: f32 = 0.0;
-                    for (0..hist_len) |h| {
-                        const s = self.energy_hist_sqrt[ch][h][b];
-                        l1 += s;
-                        l2 += s * s;
-                    }
+                    const hv: simd.F32x8 = self.energy_hist_sqrt[ch][b];
+                    const l1: f32 = @reduce(.Add, hv);
+                    const l2: f32 = @reduce(.Add, hv * hv);
                     const nf: f32 = @floatFromInt(hist_len);
                     if (l2 > 1.0) {
                         const ratio = @min(0.99, l1 / @sqrt(nf * l2 + 1e-12));
@@ -530,6 +531,25 @@ pub const PsyModel = struct {
             }
 
             tonal_energy[b] = sum_p * t_est;
+        }
+
+        // Batch-vectorized `band_db` log2 conversion (`10 * log10(max(E, 1))`) for heuristics.
+        if (is_full_mode) {
+            const ones8: simd.F32x8 = @splat(1.0);
+            const scale8: simd.F32x8 = @splat(log10_scale);
+            var b_idx: usize = 0;
+            while (b_idx + 8 <= n_sfb) : (b_idx += 8) {
+                const ev: simd.F32x8 = complex_energy[b_idx..][0..8].*;
+                band_db[b_idx..][0..8].* = simd.fastLog2Vector(8, @max(ev, ones8)) * scale8;
+            }
+            if (b_idx + 4 <= n_sfb) {
+                const ev: simd.F32x4 = complex_energy[b_idx..][0..4].*;
+                band_db[b_idx..][0..4].* = simd.fastLog2Vector(4, @max(ev, @as(simd.F32x4, @splat(1.0)))) * @as(simd.F32x4, @splat(log10_scale));
+                b_idx += 4;
+            }
+            while (b_idx < n_sfb) : (b_idx += 1) {
+                band_db[b_idx] = @log2(@max(complex_energy[b_idx], 1.0)) * log10_scale;
+            }
         }
 
         if (is_full_mode) {
@@ -566,12 +586,13 @@ pub const PsyModel = struct {
             0.0;
         const low_rate_starved = self.effective_per_ch_bps < 40_000;
 
-        // 2. Convolve complex band energies with sparse Bark spreading matrix and apply
-        //    tonality-interpolated masking + leakage/prominence/micro-transient protection +
-        //    bounded pre-echo guard + signal-relative floor + ATH floor.
-        var pe: f32 = 0.0;
+        // 2. Convolve complex band energies with sparse Bark spreading matrix, then batch-
+        //    evaluate masking exponentials & PE logs with portable SIMD `fastExp2Vector`/`fastLog2Vector`.
         const complex_to_mdct_db: f32 = 3.0103; // MDCT carries half of complex (MDCT^2 + MDST^2) power
         const db_to_log2_pow: f32 = -0.33219280948873623; // -log2(10) / 10
+
+        var spread_e_arr: [max_sfb_long]f32 = @splat(0.0);
+        var exp_arg_arr: [max_sfb_long]f32 = @splat(0.0);
 
         for (0..n_sfb) |dst| {
             const row = &self.spread_long[dst];
@@ -618,7 +639,35 @@ pub const PsyModel = struct {
             const offset_db = eff_tonal * self.long_tmn_db[dst] +
                 (1.0 - eff_tonal) * self.long_nmt_db[dst] +
                 complex_to_mdct_db + extra_db;
-            var thr = spread_e * @exp2(offset_db * db_to_log2_pow);
+            spread_e_arr[dst] = spread_e;
+            exp_arg_arr[dst] = offset_db * db_to_log2_pow;
+        }
+
+        // Batch-vectorized `spread_e * 2^(offset_db * db_to_log2_pow)`.
+        var raw_thr_arr: [max_sfb_long]f32 = @splat(0.0);
+        {
+            var b_idx: usize = 0;
+            while (b_idx + 8 <= n_sfb) : (b_idx += 8) {
+                const se: simd.F32x8 = spread_e_arr[b_idx..][0..8].*;
+                const ea: simd.F32x8 = exp_arg_arr[b_idx..][0..8].*;
+                raw_thr_arr[b_idx..][0..8].* = se * simd.fastExp2Vector(8, ea);
+            }
+            if (b_idx + 4 <= n_sfb) {
+                const se: simd.F32x4 = spread_e_arr[b_idx..][0..4].*;
+                const ea: simd.F32x4 = exp_arg_arr[b_idx..][0..4].*;
+                raw_thr_arr[b_idx..][0..4].* = se * simd.fastExp2Vector(4, ea);
+                b_idx += 4;
+            }
+            while (b_idx < n_sfb) : (b_idx += 1) {
+                raw_thr_arr[b_idx] = spread_e_arr[b_idx] * @exp2(exp_arg_arr[b_idx]);
+            }
+        }
+
+        var pe_ratio_arr: [max_sfb_long]f32 = @splat(1.0);
+        var pe_weight_arr: [max_sfb_long]f32 = @splat(0.0);
+
+        for (0..n_sfb) |dst| {
+            var thr = raw_thr_arr[dst];
 
             // Long-block pre-echo control: on sudden energy increases (> +4 dB), limit
             // threshold growth to at most +3 dB above the previous frame's threshold,
@@ -644,15 +693,45 @@ pub const PsyModel = struct {
             self.prev_long_energy[ch][dst] = complex_energy[dst];
             self.prev_long_thr[ch][dst] = thr;
 
-            // Perceptual entropy contribution (in bits-like log2 units).
+            // Prepare perceptual entropy ratio (`log2(1.0) == 0.0` for masked bands).
             if (std.math.isFinite(e_m) and e_m > thr) {
-                const width_f: f32 = @floatFromInt(end - start);
-                pe += 0.5 * width_f * @log2(e_m / thr);
+                const width_f: f32 = @floatFromInt(swb_offsets[dst + 1] - swb_offsets[dst]);
+                pe_ratio_arr[dst] = e_m / thr;
+                pe_weight_arr[dst] = 0.5 * width_f;
             }
         }
+
+        // Batch-vectorized perceptual entropy reduction.
+        var pe: f32 = 0.0;
+        {
+            var pe_v8: simd.F32x8 = @splat(0.0);
+            var b_idx: usize = 0;
+            while (b_idx + 8 <= n_sfb) : (b_idx += 8) {
+                const rv: simd.F32x8 = pe_ratio_arr[b_idx..][0..8].*;
+                const wv: simd.F32x8 = pe_weight_arr[b_idx..][0..8].*;
+                pe_v8 = @mulAdd(simd.F32x8, wv, simd.fastLog2Vector(8, rv), pe_v8);
+            }
+            pe = @reduce(.Add, pe_v8);
+            if (b_idx + 4 <= n_sfb) {
+                const rv: simd.F32x4 = pe_ratio_arr[b_idx..][0..4].*;
+                const wv: simd.F32x4 = pe_weight_arr[b_idx..][0..4].*;
+                pe += @reduce(.Add, wv * simd.fastLog2Vector(4, rv));
+                b_idx += 4;
+            }
+            while (b_idx < n_sfb) : (b_idx += 1) {
+                if (pe_weight_arr[b_idx] > 0.0) {
+                    pe += pe_weight_arr[b_idx] * @log2(pe_ratio_arr[b_idx]);
+                }
+            }
+        }
+
         for (n_sfb..self.num_long_sfb) |dst| {
             self.prev_long_energy[ch][dst] = 0.0;
+            self.last_long_mdct_energy[ch][dst] = 0.0;
             self.prev_long_thr[ch][dst] = self.ath_long[dst];
+            if (is_full_mode) {
+                self.energy_hist_sqrt[ch][dst][hist_pos] = 0.0;
+            }
         }
         self.prev_was_long[ch] = true;
         return pe;
@@ -687,9 +766,18 @@ pub const PsyModel = struct {
                 const ls: usize = self.short_long_bin_start[b];
                 const le: usize = self.short_long_bin_end[b];
                 if (le <= ls) continue;
-                var e_long: f32 = 0.0;
-                var peak_long: f32 = 0.0;
-                for (ls..le) |k| {
+                var sum_v8: simd.F32x8 = @splat(0.0);
+                var peak_v8: simd.F32x8 = @splat(0.0);
+                var k: usize = ls;
+                while (k + 8 <= le) : (k += 8) {
+                    const x = simd.sanitizeFiniteVector(8, long_m[k..][0..8].*);
+                    const p = simd.sanitizeFiniteVector(8, x * x);
+                    sum_v8 += p;
+                    peak_v8 = @max(peak_v8, p);
+                }
+                var e_long: f32 = @reduce(.Add, sum_v8);
+                var peak_long: f32 = @reduce(.Max, peak_v8);
+                while (k < le) : (k += 1) {
                     const x = long_m[k];
                     const sq = if (std.math.isFinite(x)) x * x else 0.0;
                     const p = if (std.math.isFinite(sq)) sq else 0.0;
@@ -754,14 +842,20 @@ pub const PsyModel = struct {
                 const row = &self.spread_short[dst];
                 const src_start: usize = self.spread_short_start[dst];
                 const src_end: usize = @min(@as(usize, self.spread_short_end[dst]), n_sfb);
-                var acc4: simd.F32x4 = @splat(0.0);
+                var acc8: simd.F32x8 = @splat(0.0);
                 var src: usize = src_start;
-                while (src + 4 <= src_end) : (src += 4) {
+                while (src + 8 <= src_end) : (src += 8) {
+                    const wv: simd.F32x8 = row[src..][0..8].*;
+                    const ev: simd.F32x8 = complex_e[w][src..][0..8].*;
+                    acc8 = @mulAdd(simd.F32x8, wv, ev, acc8);
+                }
+                var spread_e: f32 = @reduce(.Add, acc8);
+                if (src + 4 <= src_end) {
                     const wv: simd.F32x4 = row[src..][0..4].*;
                     const ev: simd.F32x4 = complex_e[w][src..][0..4].*;
-                    acc4 = @mulAdd(simd.F32x4, wv, ev, acc4);
+                    spread_e += @reduce(.Add, wv * ev);
+                    src += 4;
                 }
-                var spread_e: f32 = @reduce(.Add, acc4);
                 while (src < src_end) : (src += 1) {
                     spread_e += row[src] * complex_e[w][src];
                 }
@@ -815,6 +909,7 @@ pub const PsyModel = struct {
         self.prev_was_long[ch] = false;
         self.energy_hist_pos[ch] = 0;
         self.energy_hist_len[ch] = 0;
+        for (&self.energy_hist_sqrt[ch]) |*band_hist| @memset(band_hist, 0.0);
         @memset(&self.prev_band_tonality[ch], 0.0);
         self.last_max_leak_boost_db[ch] = 0.0;
     }
@@ -962,6 +1057,49 @@ test "PsyModel short pre-echo clamp tightens sudden attack window and respects p
     for (20..psy_m.num_long_sfb) |b| {
         try std.testing.expectEqual(psy_m.ath_long[b], psy_m.prev_long_thr[0][b]);
     }
+}
+
+test "PsyModel clears energy_hist_sqrt after short blocks and above active max_sfb" {
+    var psy_m = PsyModel.init(48000, 64_000);
+    const long_tbl = sfb_tables.longTableForRate(48000);
+    const short_tbl = sfb_tables.shortTableForRate(48000);
+
+    var long_mdct: [1024]f32 = @splat(0.0);
+    var long_mdst: [1024]f32 = @splat(0.0);
+    var long_thr: [frame.max_grouped_sfb]f32 = @splat(0.0);
+    for (0..1024) |k| {
+        long_mdct[k] = 10000.0;
+        long_mdst[k] = 10000.0;
+    }
+
+    // Fill all 8 history slots across all long bands.
+    for (0..stationarity_frames) |_| {
+        _ = psy_m.analyzeLong(0, &long_mdct, &long_mdst, long_tbl.offsets, long_tbl.num_sfb, &long_thr);
+    }
+    try std.testing.expectEqual(@as(u8, stationarity_frames), psy_m.energy_hist_len[0]);
+    try std.testing.expect(psy_m.energy_hist_sqrt[0][5][7] > 0.0);
+
+    // A short block must zero the entire per-channel stationarity history so the 8-wide
+    // SIMD load in subsequent long frames never reads pre-transient slots [hist_len..8].
+    var short_mdct: [1024]f32 = @splat(0.0);
+    var short_mdst: [1024]f32 = @splat(0.0);
+    psy_m.prepareShortChannel(0, &short_mdct, &short_mdst, null, short_tbl.offsets, short_tbl.num_sfb);
+    try std.testing.expectEqual(@as(u8, 0), psy_m.energy_hist_len[0]);
+    try std.testing.expectEqual(@as(u8, 0), psy_m.energy_hist_pos[0]);
+    for (0..psy_m.num_long_sfb) |b| {
+        for (0..stationarity_frames) |h| {
+            try std.testing.expectEqual(@as(f32, 0.0), psy_m.energy_hist_sqrt[0][b][h]);
+        }
+    }
+
+    // Shrinking max_sfb must zero the current history slot in tail bands above n_sfb.
+    _ = psy_m.analyzeLong(0, &long_mdct, &long_mdst, long_tbl.offsets, long_tbl.num_sfb, &long_thr);
+    const tail_band = long_tbl.num_sfb - 1;
+    try std.testing.expect(psy_m.energy_hist_sqrt[0][tail_band][0] > 0.0);
+    const next_pos: usize = psy_m.energy_hist_pos[0];
+    psy_m.energy_hist_sqrt[0][tail_band][next_pos] = 999.0;
+    _ = psy_m.analyzeLong(0, &long_mdct, &long_mdst, long_tbl.offsets, 20, &long_thr);
+    try std.testing.expectEqual(@as(f32, 0.0), psy_m.energy_hist_sqrt[0][tail_band][next_pos]);
 }
 
 test {

@@ -1274,6 +1274,32 @@ pub const Encoder = struct {
         }
     }
 
+    fn fillPreTnsGroupedBandEnergies(
+        self: *const Encoder,
+        c: usize,
+        is_short: bool,
+        max_sfb: usize,
+        wg: frame.WindowGroups,
+        out_energy: *[frame.max_grouped_sfb]f32,
+    ) void {
+        if (!is_short) {
+            @memcpy(out_energy[0..max_sfb], self.psy_model.last_long_mdct_energy[c][0..max_sfb]);
+            return;
+        }
+        var win_base: usize = 0;
+        for (wg.slice(), 0..) |g_len_u8, g| {
+            const g_len: usize = g_len_u8;
+            for (0..max_sfb) |b| {
+                var sum: f32 = 0.0;
+                for (0..g_len) |w| {
+                    sum += self.psy_model.short_band_energy[c][win_base + w][b];
+                }
+                out_energy[g * max_sfb + b] = sum;
+            }
+            win_base += g_len;
+        }
+    }
+
     fn applyTnsAndAdjustThresholds(
         self: *Encoder,
         c: usize,
@@ -1287,11 +1313,6 @@ pub const Encoder = struct {
         const max_sfb: usize = max_sfb_u8;
         if (max_sfb == 0) return;
 
-        const wg = self.workspace.ch_streams[c].windowGroups();
-
-        var pre_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
-        computeGroupedBandEnergies(&self.workspace.mdct_spec[c], offsets, max_sfb, wg, &pre_energy);
-
         const tns_res = self.tns_state.applyTnsWithMode(
             &self.workspace.mdct_spec[c],
             seq,
@@ -1303,6 +1324,9 @@ pub const Encoder = struct {
         );
         if (!tns_res.active) return;
 
+        const wg = self.workspace.ch_streams[c].windowGroups();
+        var pre_energy: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        self.fillPreTnsGroupedBandEnergies(c, is_short, max_sfb, wg, &pre_energy);
         self.adjustThresholdsAfterTns(c, offsets, max_sfb, wg, &pre_energy);
     }
 
@@ -1320,12 +1344,6 @@ pub const Encoder = struct {
         const max_sfb: usize = max_sfb_u8;
         if (max_sfb == 0) return;
 
-        const wg = self.workspace.ch_streams[left_ch].windowGroups();
-        var pre_l: [frame.max_grouped_sfb]f32 = @splat(0.0);
-        var pre_r: [frame.max_grouped_sfb]f32 = @splat(0.0);
-        computeGroupedBandEnergies(&self.workspace.mdct_spec[left_ch], offsets, max_sfb, wg, &pre_l);
-        computeGroupedBandEnergies(&self.workspace.mdct_spec[right_ch], offsets, max_sfb, wg, &pre_r);
-
         const res = self.tns_state.applyTnsPair(
             &self.workspace.mdct_spec[left_ch],
             &self.workspace.mdct_spec[right_ch],
@@ -1337,10 +1355,17 @@ pub const Encoder = struct {
             &self.workspace.ch_streams[left_ch].tns,
             &self.workspace.ch_streams[right_ch].tns,
         );
+        if (!res.left.active and !res.right.active) return;
+
+        const wg = self.workspace.ch_streams[left_ch].windowGroups();
         if (res.left.active) {
+            var pre_l: [frame.max_grouped_sfb]f32 = @splat(0.0);
+            self.fillPreTnsGroupedBandEnergies(left_ch, is_short, max_sfb, wg, &pre_l);
             self.adjustThresholdsAfterTns(left_ch, offsets, max_sfb, wg, &pre_l);
         }
         if (res.right.active) {
+            var pre_r: [frame.max_grouped_sfb]f32 = @splat(0.0);
+            self.fillPreTnsGroupedBandEnergies(right_ch, is_short, max_sfb, wg, &pre_r);
             self.adjustThresholdsAfterTns(right_ch, offsets, max_sfb, wg, &pre_r);
         }
     }

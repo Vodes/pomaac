@@ -44,16 +44,30 @@ static int64_t process_interleaved_impl(
     const uint8_t ch_count = r->channels;
 
     for (uint8_t ch = 0; ch < ch_count; ++ch) {
+        double *__restrict dst = r->in_scratch;
         if (in_pcm != nullptr) {
-            for (size_t i = 0; i < in_frames; ++i) {
-                r->in_scratch[i] = static_cast<double>(in_pcm[i * ch_count + ch]);
+            if (ch_count == 1) {
+                const float *__restrict src = in_pcm;
+                for (size_t i = 0; i < in_frames; ++i) {
+                    dst[i] = static_cast<double>(src[i]);
+                }
+            } else if (ch_count == 2) {
+                const float *__restrict src = in_pcm + ch;
+                for (size_t i = 0; i < in_frames; ++i) {
+                    dst[i] = static_cast<double>(src[i * 2]);
+                }
+            } else {
+                const float *__restrict src = in_pcm + ch;
+                for (size_t i = 0; i < in_frames; ++i) {
+                    dst[i] = static_cast<double>(src[i * ch_count]);
+                }
             }
         } else {
-            std::fill_n(r->in_scratch, in_frames, 0.0);
+            std::fill_n(dst, in_frames, 0.0);
         }
         double *op = nullptr;
         const int produced = r->resamplers[ch]->process(
-            r->in_scratch,
+            dst,
             static_cast<int>(in_frames),
             op
         );
@@ -69,9 +83,26 @@ static int64_t process_interleaved_impl(
         return -1;
     }
 
-    for (int i = 0; i < out_frames; ++i) {
-        for (uint8_t ch = 0; ch < ch_count; ++ch) {
-            out_pcm[static_cast<size_t>(i) * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
+    const size_t n_out = static_cast<size_t>(out_frames);
+    if (ch_count == 1) {
+        const double *__restrict p0 = r->out_ptrs[0];
+        float *__restrict dst = out_pcm;
+        for (size_t i = 0; i < n_out; ++i) {
+            dst[i] = static_cast<float>(p0[i]);
+        }
+    } else if (ch_count == 2) {
+        const double *__restrict p0 = r->out_ptrs[0];
+        const double *__restrict p1 = r->out_ptrs[1];
+        float *__restrict dst = out_pcm;
+        for (size_t i = 0; i < n_out; ++i) {
+            dst[i * 2] = static_cast<float>(p0[i]);
+            dst[i * 2 + 1] = static_cast<float>(p1[i]);
+        }
+    } else {
+        for (size_t i = 0; i < n_out; ++i) {
+            for (uint8_t ch = 0; ch < ch_count; ++ch) {
+                out_pcm[i * ch_count + ch] = static_cast<float>(r->out_ptrs[ch][i]);
+            }
         }
     }
 

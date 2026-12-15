@@ -49,17 +49,28 @@ const PacketStats = struct {
 pub const NoDelayPlan = struct {
     trim_frames: u64,
     lead_silence_frames: u64,
+    remaining_delay_samples: u32,
 };
 
-/// Computes the number of leading priming frames to trim and the leading silence
-/// samples to prepend before input so decoded sample 0 aligns with input sample 0.
+/// Computes priming-frame trimming and leading silence to minimize AAC-LC encoder delay
+/// to the theoretical 1-frame IMDCT overlap minimum (1024 samples) without causing
+/// uncancelled TDAC aliasing on the first decoded audio frame.
 pub fn computeNoDelayTrim(encoder_delay_samples: u32, frame_size_samples: u32) NoDelayPlan {
     const frame_sz: u64 = frame_size_samples;
     const delay: u64 = encoder_delay_samples;
-    const trim_frames = (delay + frame_sz - 1) / frame_sz;
+    if (delay == 0 or frame_sz == 0) {
+        return .{ .trim_frames = 0, .lead_silence_frames = 0, .remaining_delay_samples = 0 };
+    }
+    if (delay <= frame_sz) {
+        return .{ .trim_frames = 0, .lead_silence_frames = 0, .remaining_delay_samples = encoder_delay_samples };
+    }
+    const aligned_frames = (delay + frame_sz - 1) / frame_sz;
+    const trim_frames = aligned_frames -| 1;
+    const remaining_frames = aligned_frames - trim_frames;
     return .{
         .trim_frames = trim_frames,
-        .lead_silence_frames = trim_frames * frame_sz - delay,
+        .lead_silence_frames = aligned_frames * frame_sz - delay,
+        .remaining_delay_samples = @intCast(remaining_frames * frame_sz),
     };
 }
 
@@ -273,16 +284,19 @@ pub fn runEncode(
 
         stats = try enc.finishStats();
         if (job.settings.no_delay) {
-            stats.encoder_delay_samples = 0;
             if (push_state.no_delay_primed) {
                 const dropped = no_delay_plan.trim_frames - push_state.packets_to_drop;
+                stats.encoder_delay_samples = no_delay_plan.remaining_delay_samples;
                 stats.total_input_samples -|= push_state.lead_silence_pushed;
                 stats.total_packets -|= dropped;
                 const coded = stats.total_packets * @as(u64, stream_info.frame_size_samples);
-                stats.padding_samples = if (coded >= stats.total_input_samples)
-                    @intCast(coded - stats.total_input_samples)
+                const payload_with_delay = stats.total_input_samples + @as(u64, stats.encoder_delay_samples);
+                stats.padding_samples = if (coded >= payload_with_delay)
+                    @intCast(coded - payload_with_delay)
                 else
                     0;
+            } else {
+                stats.encoder_delay_samples = 0;
             }
         }
 
@@ -348,15 +362,30 @@ fn formatEncoderSettings(buf: []u8, settings: args.EncodeSettings, src_rate: u32
     return fbs.buffered();
 }
 
-test "computeNoDelayTrim aligns AAC-LC 2112-sample delay to 3 frames with 960-sample lead silence" {
+test "computeNoDelayTrim reduces AAC-LC 2112-sample delay to 1-frame (1024-sample) IMDCT overlap" {
     const plan = computeNoDelayTrim(2112, 1024);
-    try std.testing.expectEqual(@as(u64, 3), plan.trim_frames);
+    try std.testing.expectEqual(@as(u64, 2), plan.trim_frames);
     try std.testing.expectEqual(@as(u64, 960), plan.lead_silence_frames);
-    try std.testing.expectEqual(@as(u64, 2112) + plan.lead_silence_frames, plan.trim_frames * 1024);
+    try std.testing.expectEqual(@as(u32, 1024), plan.remaining_delay_samples);
+    try std.testing.expectEqual(
+        @as(u64, 2112) + plan.lead_silence_frames,
+        plan.trim_frames * 1024 + plan.remaining_delay_samples,
+    );
 
     const exact = computeNoDelayTrim(2048, 1024);
-    try std.testing.expectEqual(@as(u64, 2), exact.trim_frames);
+    try std.testing.expectEqual(@as(u64, 1), exact.trim_frames);
     try std.testing.expectEqual(@as(u64, 0), exact.lead_silence_frames);
+    try std.testing.expectEqual(@as(u32, 1024), exact.remaining_delay_samples);
+
+    const one_frame = computeNoDelayTrim(1024, 1024);
+    try std.testing.expectEqual(@as(u64, 0), one_frame.trim_frames);
+    try std.testing.expectEqual(@as(u64, 0), one_frame.lead_silence_frames);
+    try std.testing.expectEqual(@as(u32, 1024), one_frame.remaining_delay_samples);
+
+    const sub_frame = computeNoDelayTrim(500, 1024);
+    try std.testing.expectEqual(@as(u64, 0), sub_frame.trim_frames);
+    try std.testing.expectEqual(@as(u64, 0), sub_frame.lead_silence_frames);
+    try std.testing.expectEqual(@as(u32, 500), sub_frame.remaining_delay_samples);
 }
 
 test "formatEncoderSettings formats canonical CLI flags for each rate mode" {

@@ -45,6 +45,84 @@ pub inline fn fastLnVector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f32
     return @mulAdd(F, exp_f, @as(F, @splat(std.math.ln2)), ln_m);
 }
 
+/// Portable SIMD base-2 logarithm `log2(x)` for positive finite normal `f32` lanes
+/// (max error < 2e-6 across `[1e-20, 1e20]`, zero libm scalar calls).
+pub inline fn fastLog2Vector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f32) {
+    const U = @Vector(N, u32);
+    const I = @Vector(N, i32);
+    const F = @Vector(N, f32);
+
+    const bias: U = @splat(0x3F35_04F3);
+    const mant_mask: U = @splat(0x007F_FFFF);
+    const bits: U = @bitCast(x);
+    const diff: U = bits -% bias;
+    const diff_i: I = @bitCast(diff);
+    const exp_i: I = diff_i >> @splat(23);
+    const m: F = @bitCast((diff & mant_mask) +% bias);
+
+    const one: F = @splat(1.0);
+    const u = (m - one) / (m + one);
+    const u_sq = u * u;
+    var poly: F = @splat(1.0 / 7.0);
+    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 5.0)));
+    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 3.0)));
+    poly = @mulAdd(F, poly, u_sq, one);
+    const log2_m = @as(F, @splat(2.0 * std.math.log2e)) * u * poly;
+
+    const exp_f: F = @floatFromInt(exp_i);
+    return exp_f + log2_m;
+}
+
+/// Portable SIMD base-2 exponential `2^x` for finite `f32` lanes clamped to `[-126, 127]`
+/// (max relative error < 5e-7, exact at integer inputs, zero libm scalar calls).
+pub inline fn fastExp2Vector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f32) {
+    const I = @Vector(N, i32);
+    const U = @Vector(N, u32);
+    const F = @Vector(N, f32);
+
+    const xc = @min(@max(x, @as(F, @splat(-126.0))), @as(F, @splat(127.0)));
+    const kf = @round(xc);
+    const f = xc - kf; // f in [-0.5, 0.5]
+    const u = f * @as(F, @splat(std.math.ln2)); // |u| <= 0.346574
+
+    // Degree-6 Taylor polynomial for exp(u): truncation error <= 0.3466^7 / 5040 < 1.2e-7.
+    var poly: F = @splat(1.0 / 720.0);
+    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 120.0)));
+    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 24.0)));
+    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 6.0)));
+    poly = @mulAdd(F, poly, u, @as(F, @splat(0.5)));
+    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0)));
+    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0)));
+
+    const ki: I = @intFromFloat(kf);
+    const scale_bits: U = @bitCast((ki +% @as(I, @splat(127))) << @splat(23));
+    const scale: F = @bitCast(scale_bits);
+    return poly * scale;
+}
+
+/// Vectorized maximum absolute value over an `i16` slice.
+pub fn absMaxI16(slice: []const i16) u16 {
+    var i: usize = 0;
+    var max_val: u16 = 0;
+    if (slice.len >= 8) {
+        var acc: @Vector(8, u16) = @splat(0);
+        while (i + 8 <= slice.len) : (i += 8) {
+            const v: @Vector(8, i16) = slice[i..][0..8].*;
+            acc = @max(acc, @abs(v));
+        }
+        max_val = @reduce(.Max, acc);
+    }
+    if (i + 4 <= slice.len) {
+        const v: @Vector(4, i16) = slice[i..][0..4].*;
+        max_val = @max(max_val, @reduce(.Max, @abs(v)));
+        i += 4;
+    }
+    while (i < slice.len) : (i += 1) {
+        max_val = @max(max_val, @abs(slice[i]));
+    }
+    return max_val;
+}
+
 pub fn mulWindowScalar(dst: []f32, src: []const f32, window: []const f32) void {
     std.debug.assert(dst.len == src.len and dst.len == window.len);
     for (dst, src, window) |*d, s, w| {
@@ -336,13 +414,35 @@ test "portable @Vector DSP kernels match scalar reference" {
         try std.testing.expectApproxEqAbs(s, v, 1e-6);
     }
 
-    // Verify fastLnVector accuracy across 40 orders of magnitude.
+    // Verify fastLnVector, fastLog2Vector, fastExp2Vector, and absMaxI16.
     const ln_inputs = [8]f32{ 1e-18, 0.5, 0.70710678, 1.0, 1.41421356, 2.7182818, 12345.6, 1e18 };
     const ln_arr: [8]f32 = fastLnVector(8, ln_inputs);
+    const log2_arr: [8]f32 = fastLog2Vector(8, ln_inputs);
     for (0..8) |k| {
-        const expected = @log(ln_inputs[k]);
-        try std.testing.expectApproxEqAbs(expected, ln_arr[k], 2e-5);
+        const expected_ln = @log(ln_inputs[k]);
+        try std.testing.expectApproxEqAbs(expected_ln, ln_arr[k], 2e-5);
+        const expected_log2 = @log2(ln_inputs[k]);
+        try std.testing.expectApproxEqAbs(expected_log2, log2_arr[k], 2e-5);
     }
+
+    const exp2_inputs = [8]f32{ -40.3, -3.5, -1.0, -0.25, 0.0, 0.37, 5.75, 42.1 };
+    const exp2_arr: [8]f32 = fastExp2Vector(8, exp2_inputs);
+    for (0..8) |k| {
+        const expected = @exp2(exp2_inputs[k]);
+        try std.testing.expectApproxEqRel(expected, exp2_arr[k], 2e-6);
+    }
+    // Exact integer exponents and clamp bounds.
+    const exp2_edges = [4]f32{ -150.0, 0.0, 10.0, 150.0 };
+    const exp2_edge_out: [4]f32 = fastExp2Vector(4, exp2_edges);
+    try std.testing.expectEqual(@as(f32, 1.0), exp2_edge_out[1]);
+    try std.testing.expectEqual(@as(f32, 1024.0), exp2_edge_out[2]);
+    try std.testing.expect(std.math.isFinite(exp2_edge_out[0]) and exp2_edge_out[0] > 0.0);
+    try std.testing.expect(std.math.isFinite(exp2_edge_out[3]) and exp2_edge_out[3] > 1e37);
+
+    const i16_vals = [_]i16{ -12, 34, -500, 123, 0, -42, 8191, -7, 19, -8192, 5, 3, -1 };
+    try std.testing.expectEqual(@as(u16, 8192), absMaxI16(&i16_vals));
+    try std.testing.expectEqual(@as(u16, 500), absMaxI16(i16_vals[0..5]));
+    try std.testing.expectEqual(@as(u16, 0), absMaxI16(&[_]i16{}));
 
     // Verify sanitizeFiniteVector zeroes NaN/+Inf/-Inf while preserving finite values.
     const dirty: F32x4 = .{ 1.5, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };

@@ -97,7 +97,7 @@ pub const params = clap.parseParamsComptime(
     \\    --fast                Faster encoding with slightly reduced quality.
     \\    --rate <u32>          Resample to target AAC sample rate (Hz).
     \\    --format <format>     Override container: auto, m4a, adts, raw.
-    \\    --no-delay            Compensate encoder delay for 0-delay sync.
+    \\    --no-delay            Minimize encoder delay to 1 frame (1024 samples) for low-delay sync.
     \\    --no-gapless          Disable gapless delay/padding metadata.
     \\    --no-tags             Do not copy metadata, chapters, or artwork.
     \\-v, --verbose             Show detailed stream, instant bitrate, and gapless statistics.

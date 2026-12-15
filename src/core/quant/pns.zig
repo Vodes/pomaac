@@ -7,6 +7,7 @@
 const std = @import("std");
 const frame = @import("../bitstream/frame.zig");
 const tns = @import("../tns/tns.zig");
+const simd = @import("../simd/ops.zig");
 
 pub const max_channels: usize = 8;
 pub const max_grouped_sfb: usize = frame.max_grouped_sfb;
@@ -81,11 +82,21 @@ pub const PnsState = struct {
             var max_win_e: f32 = 0.0;
             for (0..num_windows) |w| {
                 const base = w * win_len;
-                var win_e: f32 = 0.0;
-                for (spectrum[base + start .. base + end]) |v| {
-                    if (std.math.isFinite(v)) {
-                        win_e += v * v;
-                    }
+                var acc8: simd.F32x8 = @splat(0.0);
+                var k: usize = start;
+                while (k + 8 <= end) : (k += 8) {
+                    const v = simd.sanitizeFiniteVector(8, spectrum[base + k ..][0..8].*);
+                    acc8 = @mulAdd(simd.F32x8, v, v, acc8);
+                }
+                var win_e: f32 = @reduce(.Add, acc8);
+                if (k + 4 <= end) {
+                    const v = simd.sanitizeFiniteVector(4, spectrum[base + k ..][0..4].*);
+                    win_e += @reduce(.Add, v * v);
+                    k += 4;
+                }
+                while (k < end) : (k += 1) {
+                    const v = spectrum[base + k];
+                    if (std.math.isFinite(v)) win_e += v * v;
                 }
                 if (win_e > max_win_e) max_win_e = win_e;
             }
@@ -347,19 +358,36 @@ pub fn analyzeChannelPns(
             var tonal_peak = false;
 
             const q_step: usize = width / 4;
+            var e_buf: [256]f32 = undefined;
+            std.debug.assert(width <= e_buf.len and width % 4 == 0);
 
             for (0..g_len) |w| {
                 const base = (win_base + w) * 128;
-                var win_e: f32 = 0.0;
-                var win_max_e: f32 = 0.0;
-                for (0..width) |j| {
-                    const raw = spectrum[base + start + j];
-                    const v = if (std.math.isFinite(raw)) raw else 0.0;
+                var sum8: simd.F32x8 = @splat(0.0);
+                var max8: simd.F32x8 = @splat(0.0);
+                var j: usize = 0;
+                while (j + 8 <= width) : (j += 8) {
+                    const v = simd.sanitizeFiniteVector(8, spectrum[base + start + j ..][0..8].*);
                     const e = v * v;
-                    win_e += e;
-                    if (e > win_max_e) win_max_e = e;
-                    const qi: usize = @min(j / q_step, 3);
-                    q_e[qi] += e;
+                    e_buf[j..][0..8].* = e;
+                    sum8 += e;
+                    max8 = @max(max8, e);
+                }
+                var win_e: f32 = @reduce(.Add, sum8);
+                var win_max_e: f32 = @reduce(.Max, max8);
+                if (j + 4 <= width) {
+                    const v = simd.sanitizeFiniteVector(4, spectrum[base + start + j ..][0..4].*);
+                    const e = v * v;
+                    e_buf[j..][0..4].* = e;
+                    win_e += @reduce(.Add, e);
+                    win_max_e = @max(win_max_e, @reduce(.Max, e));
+                }
+
+                // Accumulate 4 equal-width quarter energies without integer division.
+                inline for (0..4) |qi| {
+                    var qs: f32 = 0.0;
+                    for (e_buf[qi * q_step .. (qi + 1) * q_step]) |ev| qs += ev;
+                    q_e[qi] += qs;
                 }
 
                 total_e += win_e;
@@ -376,18 +404,32 @@ pub fn analyzeChannelPns(
                 sum_trim_e += trim_e;
                 if (trim_e < min_trim_e) min_trim_e = trim_e;
 
-                // Opus 3-point CDF sparsity + log-energy for spectral flatness.
+                // Opus 3-point CDF sparsity + log-energy for spectral flatness (vectorized).
                 const inv_win_e = width_f / win_e;
                 const log_floor = win_e * 1e-8;
-                for (0..width) |j| {
-                    const raw = spectrum[base + start + j];
-                    const v = if (std.math.isFinite(raw)) raw else 0.0;
-                    const e = v * v;
-                    const x2n = e * inv_win_e;
-                    if (x2n < 0.25) c0 += 1;
-                    if (x2n < 0.0625) c1 += 1;
-                    if (x2n < 0.015625) c2 += 1;
-                    log2_sum += @log2(@max(e, log_floor));
+                const inv_v8: simd.F32x8 = @splat(inv_win_e);
+                const flr_v8: simd.F32x8 = @splat(log_floor);
+                const t0_v8: simd.F32x8 = @splat(0.25);
+                const t1_v8: simd.F32x8 = @splat(0.0625);
+                const t2_v8: simd.F32x8 = @splat(0.015625);
+                var log8: simd.F32x8 = @splat(0.0);
+                var k: usize = 0;
+                while (k + 8 <= width) : (k += 8) {
+                    const e: simd.F32x8 = e_buf[k..][0..8].*;
+                    const x2n = e * inv_v8;
+                    c0 += @popCount(@as(u8, @bitCast(x2n < t0_v8)));
+                    c1 += @popCount(@as(u8, @bitCast(x2n < t1_v8)));
+                    c2 += @popCount(@as(u8, @bitCast(x2n < t2_v8)));
+                    log8 += simd.fastLog2Vector(8, @max(e, flr_v8));
+                }
+                log2_sum += @reduce(.Add, log8);
+                if (k + 4 <= width) {
+                    const e: simd.F32x4 = e_buf[k..][0..4].*;
+                    const x2n = e * @as(simd.F32x4, @splat(inv_win_e));
+                    c0 += @popCount(@as(u4, @bitCast(x2n < @as(simd.F32x4, @splat(0.25)))));
+                    c1 += @popCount(@as(u4, @bitCast(x2n < @as(simd.F32x4, @splat(0.0625)))));
+                    c2 += @popCount(@as(u4, @bitCast(x2n < @as(simd.F32x4, @splat(0.015625)))));
+                    log2_sum += @reduce(.Add, simd.fastLog2Vector(4, @max(e, @as(simd.F32x4, @splat(log_floor)))));
                 }
             }
 
@@ -472,19 +514,25 @@ pub fn finalizePairPns(
 
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
-            var e_l: f64 = 0.0;
-            var e_r: f64 = 0.0;
-            var dot: f64 = 0.0;
+            var e_l_v: simd.F64x4 = @splat(0.0);
+            var e_r_v: simd.F64x4 = @splat(0.0);
+            var dot_v: simd.F64x4 = @splat(0.0);
             for (0..g_len) |w| {
                 const base = (win_base + w) * 128;
-                for (start..end) |k| {
-                    const l: f64 = if (std.math.isFinite(left_spec[base + k])) left_spec[base + k] else 0.0;
-                    const r: f64 = if (std.math.isFinite(right_spec[base + k])) right_spec[base + k] else 0.0;
-                    e_l += l * l;
-                    e_r += r * r;
-                    dot += l * r;
+                var k: usize = start;
+                while (k + 4 <= end) : (k += 4) {
+                    const lf = simd.sanitizeFiniteVector(4, left_spec[base + k ..][0..4].*);
+                    const rf = simd.sanitizeFiniteVector(4, right_spec[base + k ..][0..4].*);
+                    const l: simd.F64x4 = @floatCast(lf);
+                    const r: simd.F64x4 = @floatCast(rf);
+                    e_l_v = @mulAdd(simd.F64x4, l, l, e_l_v);
+                    e_r_v = @mulAdd(simd.F64x4, r, r, e_r_v);
+                    dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
                 }
             }
+            const e_l = @reduce(.Add, e_l_v);
+            const e_r = @reduce(.Add, e_r_v);
+            const dot = @reduce(.Add, dot_v);
             const denom = @sqrt(e_l * e_r);
             const ccf: f64 = if (denom > 1e-12) dot / denom else 0.0;
             const e_m = 0.25 * (e_l + e_r + 2.0 * dot);

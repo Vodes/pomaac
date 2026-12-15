@@ -236,20 +236,51 @@ pub const FlacReader = struct {
         if (channels == 0 or channels != ctx.info.channels) return abortWrite(ctx);
 
         const inv_scale = pcmInvScale(fr.header.bits_per_sample) orelse return abortWrite(ctx);
+        if (blocksize == 0) return c.FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 
-        if (blocksize > 0) {
-            if (buffer == null) return abortWrite(ctx);
-            for (0..channels) |ch| {
-                if (buffer[ch] == null) return abortWrite(ctx);
-            }
+        if (buffer == null) return abortWrite(ctx);
+        for (0..channels) |ch| {
+            if (buffer[ch] == null) return abortWrite(ctx);
         }
 
         ctx.pcm_queue.ensureUnusedCapacity(ctx.allocator, blocksize * channels) catch return abortWrite(ctx);
+        const out = ctx.pcm_queue.addManyAsSliceAssumeCapacity(blocksize * channels);
 
-        for (0..blocksize) |i| {
-            for (0..channels) |ch| {
-                const sample: f32 = @floatCast(@as(f64, @floatFromInt(buffer[ch][i])) * inv_scale);
-                ctx.pcm_queue.appendAssumeCapacity(sample);
+        if (fr.header.bits_per_sample <= 24 and channels == 2) {
+            const left: [*]const i32 = @ptrCast(buffer[0]);
+            const right: [*]const i32 = @ptrCast(buffer[1]);
+            const scale_f32: f32 = @floatCast(inv_scale);
+            const scale_v: @Vector(8, f32) = @splat(scale_f32);
+            var i: usize = 0;
+            while (i + 8 <= blocksize) : (i += 8) {
+                const lv: @Vector(8, i32) = left[i..][0..8].*;
+                const rv: @Vector(8, i32) = right[i..][0..8].*;
+                const lf: @Vector(8, f32) = @as(@Vector(8, f32), @floatFromInt(lv)) * scale_v;
+                const rf: @Vector(8, f32) = @as(@Vector(8, f32), @floatFromInt(rv)) * scale_v;
+                out[2 * i ..][0..16].* = @shuffle(f32, lf, rf, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+            }
+            while (i < blocksize) : (i += 1) {
+                out[2 * i] = @as(f32, @floatFromInt(left[i])) * scale_f32;
+                out[2 * i + 1] = @as(f32, @floatFromInt(right[i])) * scale_f32;
+            }
+        } else if (fr.header.bits_per_sample <= 24 and channels == 1) {
+            const mono: [*]const i32 = @ptrCast(buffer[0]);
+            const scale_f32: f32 = @floatCast(inv_scale);
+            const scale_v: @Vector(8, f32) = @splat(scale_f32);
+            var i: usize = 0;
+            while (i + 8 <= blocksize) : (i += 8) {
+                const mv: @Vector(8, i32) = mono[i..][0..8].*;
+                out[i..][0..8].* = @as(@Vector(8, f32), @floatFromInt(mv)) * scale_v;
+            }
+            while (i < blocksize) : (i += 1) {
+                out[i] = @as(f32, @floatFromInt(mono[i])) * scale_f32;
+            }
+        } else {
+            for (0..blocksize) |i| {
+                const base = i * channels;
+                for (0..channels) |ch| {
+                    out[base + ch] = @floatCast(@as(f64, @floatFromInt(buffer[ch][i])) * inv_scale);
+                }
             }
         }
         return c.FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
@@ -378,4 +409,32 @@ test "parseNumberPair and applyVorbisComment parse track/disc ratios and extende
     applyVorbisComment(alloc, &tags, "DISCTOTAL=4");
     try std.testing.expectEqual(@as(?u16, 15), tags.track_total);
     try std.testing.expectEqual(@as(?u16, 4), tags.disc_total);
+}
+
+test "writeCallback safely ignores zero-length FLAC blocks with null buffer pointers" {
+    const alloc = std.testing.allocator;
+    var tags: meta.TagSet = .{};
+    defer tags.deinit(alloc);
+
+    var ctx: DecodeContext = .{
+        .allocator = alloc,
+        .info = .{
+            .sample_rate = 48000,
+            .channels = 2,
+            .bits_per_sample = 16,
+            .total_samples = 0,
+        },
+        .tags = &tags,
+    };
+    defer ctx.pcm_queue.deinit(alloc);
+
+    var fr: c.FLAC__Frame = std.mem.zeroes(c.FLAC__Frame);
+    fr.header.blocksize = 0;
+    fr.header.channels = 2;
+    fr.header.bits_per_sample = 16;
+
+    const status = FlacReader.writeCallback(null, &fr, null, &ctx);
+    try std.testing.expectEqual(@as(c.FLAC__StreamDecoderWriteStatus, c.FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE), status);
+    try std.testing.expectEqual(@as(usize, 0), ctx.pcm_queue.items.len);
+    try std.testing.expect(!ctx.had_error);
 }

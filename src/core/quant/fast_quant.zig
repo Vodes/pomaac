@@ -56,6 +56,7 @@ pub fn prepareChannel(
             const peak_pow34 = stats.peak_pow34;
 
             scratch.band_energy[idx] = energy;
+            scratch.band_peak_pow34[idx] = peak_pow34;
             const min_sf = quant_tables.minScalefactorForPeakPow34(peak_pow34);
             scratch.band_min_sf[idx] = min_sf;
 
@@ -69,10 +70,10 @@ pub fn prepareChannel(
                 any_active = true;
 
                 // Analytical AAC companded quantization noise inversion:
-                // E_noise ≈ (4/27) * g^(3/2) * sum(|X|^0.5).
+                // E_noise ≈ (4/27) * g^(3/2) * sum(|X|^0.5) => log2(g) = (2/3) * log2(thr / denom).
                 const denom = @max(0.14815 * sum_sqrt, 1e-12);
-                const g_target = std.math.pow(f32, thr / denom, 2.0 / 3.0);
-                const sf_raw = 100.0 + 4.0 * @log2(@max(g_target, 1e-12));
+                const log2_g = (2.0 / 3.0) * @log2(@max(thr / denom, 1e-18));
+                const sf_raw = 100.0 + 4.0 * log2_g;
                 const sf_est: i32 = if (std.math.isFinite(sf_raw))
                     @intFromFloat(std.math.clamp(@round(sf_raw), @as(f32, @floatFromInt(min_sf)), 255.0))
                 else if (sf_raw > 0.0)
@@ -151,6 +152,8 @@ fn smoothBaseScalefactors(
         const n_lines: f32 = @floatFromInt(scratch.band_lines[idx]);
         const rd_slope: f32 = 0.7213475 * n_lines;
 
+        const peak_pow34 = scratch.band_peak_pow34[idx];
+        const band_energy = scratch.band_energy[idx];
         var node_cost: [num_states]f32 = undefined;
         for (0..num_states) |k| {
             const sf_u8: u8 = @intCast(std.math.clamp(base_sf + offsets[k], min_sf, 255));
@@ -160,22 +163,29 @@ fn smoothBaseScalefactors(
                 continue;
             }
 
-            const rd = quantizer.evalBandRateDistortion(
-                true,
-                false,
-                scratch,
-                active_win_base[a],
-                active_g_len[a],
-                start,
-                end,
-                sf_u8,
-            );
-            const ratio = @max(rd.dist, 1e-12) / thr;
+            const inv_gain = quant_tables.inv_gain_pow34_table[sf_u8];
+            var rd_dist: f32 = band_energy;
+            var rd_bits: u32 = 0;
+            if (peak_pow34 * inv_gain + quant_tables.quant_magic >= 1.0) {
+                const rd = quantizer.evalBandRateDistortion(
+                    true,
+                    false,
+                    scratch,
+                    active_win_base[a],
+                    active_g_len[a],
+                    start,
+                    end,
+                    sf_u8,
+                );
+                rd_dist = rd.dist;
+                rd_bits = rd.spec_bits;
+            }
+            const ratio = @max(rd_dist, 1e-12) / thr;
             const dist_pen: f32 = if (ratio > 1.0)
                 1.60 * rd_slope * @log(ratio)
             else
                 0.35 * rd_slope * @log(ratio);
-            node_cost[k] = @as(f32, @floatFromInt(rd.spec_bits)) + dist_pen;
+            node_cost[k] = @as(f32, @floatFromInt(rd_bits)) + dist_pen;
         }
 
         if (a == 0) {

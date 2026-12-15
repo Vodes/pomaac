@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const bit_writer = @import("../bitstream/writer.zig");
+const simd = @import("../simd/ops.zig");
 
 pub const max_quantized_magnitude: i32 = 8191;
 
@@ -587,11 +588,7 @@ pub fn spectralBandBitsSigned5Offset(d: []const u8) u32 {
 pub fn spectralBandBits(codebook: u4, values: []const i16) ?u32 {
     if (codebook > 11) return null;
 
-    var max_abs: u32 = 0;
-    for (values) |v| {
-        const mag: u32 = @abs(v);
-        if (mag > max_abs) max_abs = mag;
-    }
+    const max_abs: u32 = simd.absMaxI16(values);
 
     if (codebook == 0) return if (max_abs == 0) 0 else null;
     if (codebook == 11) {
@@ -620,15 +617,12 @@ pub fn spectralBandBits(codebook: u4, values: []const i16) ?u32 {
 }
 
 /// Accumulates exact spectral bit costs into `out_costs[min_cb .. max_cb]` for `values`
-/// (with known `max_abs > 0` and `values.len % 4 == 0`), fusing shared tuple/sign calculations
-/// across paired codebooks.
-///
+/// (with known `max_abs > 0` and `values.len % 4 == 0`), using pre-baked `lengths_*_with_signs`
+/// tables to fuse paired codebooks without runtime sign counting.
 inline fn accumulatePairs(
     comptime min_cb: u4,
     comptime max_cb: u4,
-    comptime count_signs: bool,
     values: []const i16,
-    precomputed_signs: u32,
     out_costs: *[12]u32,
 ) void {
     var c5: u32 = 0;
@@ -638,7 +632,6 @@ inline fn accumulatePairs(
     var c9: u32 = 0;
     var c10: u32 = 0;
     var c11: u32 = 0;
-    var signs: u32 = if (count_signs) 0 else precomputed_signs;
     var at: usize = 0;
     while (at < values.len) : (at += 2) {
         const v0: i32 = values[at];
@@ -651,31 +644,28 @@ inline fn accumulatePairs(
         if (max_cb >= 7) {
             const a0: usize = @abs(v0);
             const a1: usize = @abs(v1);
-            if (count_signs) {
-                signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0));
-            }
             if (min_cb <= 7) {
                 const sym78 = (a0 << 3) | a1;
-                c7 += lengths_7[sym78];
-                if (max_cb >= 8) c8 += lengths_8[sym78];
+                c7 += lengths_7_with_signs[sym78];
+                if (max_cb >= 8) c8 += lengths_8_with_signs[sym78];
             }
             if (min_cb <= 9 and max_cb >= 9) {
                 const sym910 = a0 * 13 + a1;
-                c9 += lengths_9[sym910];
-                if (max_cb >= 10) c10 += lengths_10[sym910];
+                c9 += lengths_9_with_signs[sym910];
+                if (max_cb >= 10) c10 += lengths_10_with_signs[sym910];
             }
             if (max_cb >= 11) {
-                c11 += lengths_11[a0 * 17 + a1];
+                c11 += lengths_11_with_signs[a0 * 17 + a1];
             }
         }
     }
     if (min_cb <= 5 and max_cb >= 5) out_costs[5] += c5;
     if (min_cb <= 6 and max_cb >= 6) out_costs[6] += c6;
-    if (min_cb <= 7 and max_cb >= 7) out_costs[7] += c7 + signs;
-    if (min_cb <= 8 and max_cb >= 8) out_costs[8] += c8 + signs;
-    if (min_cb <= 9 and max_cb >= 9) out_costs[9] += c9 + signs;
-    if (min_cb <= 10 and max_cb >= 10) out_costs[10] += c10 + signs;
-    if (max_cb >= 11) out_costs[11] += c11 + signs;
+    if (min_cb <= 7 and max_cb >= 7) out_costs[7] += c7;
+    if (min_cb <= 8 and max_cb >= 8) out_costs[8] += c8;
+    if (min_cb <= 9 and max_cb >= 9) out_costs[9] += c9;
+    if (min_cb <= 10 and max_cb >= 10) out_costs[10] += c10;
+    if (max_cb >= 11) out_costs[11] += c11;
 }
 
 /// When `fast == true`, accumulates only the nearest 3 legal codebooks (`min_cb .. min(11, min_cb + 2)`);
@@ -694,7 +684,6 @@ pub fn accumulateSpectralBandBits(
         var c2: u32 = 0;
         var c3: u32 = 0;
         var c4: u32 = 0;
-        var signs: u32 = 0;
         var at: usize = 0;
         while (at < values.len) : (at += 4) {
             const v0: i32 = values[at];
@@ -714,24 +703,21 @@ pub fn accumulateSpectralBandBits(
             const a2: usize = @abs(v2);
             const a3: usize = @abs(v3);
             const sym_u = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
-            c3 += lengths_3[sym_u];
-            if (!fast) c4 += lengths_4[sym_u];
-            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
-                @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+            c3 += lengths_3_with_signs[sym_u];
+            if (!fast) c4 += lengths_4_with_signs[sym_u];
         }
         out_costs[1] += c1;
         out_costs[2] += c2;
-        out_costs[3] += c3 + signs;
+        out_costs[3] += c3;
         if (fast) return;
-        out_costs[4] += c4 + signs;
-        accumulatePairs(5, 11, false, values, signs, out_costs);
+        out_costs[4] += c4;
+        accumulatePairs(5, 11, values, out_costs);
         return;
     }
 
     if (max_abs <= 2) {
         var c3: u32 = 0;
         var c4: u32 = 0;
-        var signs: u32 = 0;
         var at: usize = 0;
         while (at < values.len) : (at += 4) {
             const a0: usize = @abs(values[at]);
@@ -739,35 +725,33 @@ pub fn accumulateSpectralBandBits(
             const a2: usize = @abs(values[at + 2]);
             const a3: usize = @abs(values[at + 3]);
             const sym_u = ((a0 * 3 + a1) * 3 + a2) * 3 + a3;
-            c3 += lengths_3[sym_u];
-            c4 += lengths_4[sym_u];
-            signs += @as(u32, @intFromBool(a0 != 0)) + @as(u32, @intFromBool(a1 != 0)) +
-                @as(u32, @intFromBool(a2 != 0)) + @as(u32, @intFromBool(a3 != 0));
+            c3 += lengths_3_with_signs[sym_u];
+            c4 += lengths_4_with_signs[sym_u];
         }
-        out_costs[3] += c3 + signs;
-        out_costs[4] += c4 + signs;
+        out_costs[3] += c3;
+        out_costs[4] += c4;
         if (fast) {
             out_costs[5] += spectralBandBitsSingle(5, values);
             return;
         }
-        accumulatePairs(5, 11, false, values, signs, out_costs);
+        accumulatePairs(5, 11, values, out_costs);
         return;
     }
 
     if (max_abs <= 4) {
-        accumulatePairs(5, if (fast) 7 else 11, true, values, 0, out_costs);
+        accumulatePairs(5, if (fast) 7 else 11, values, out_costs);
         return;
     }
     if (max_abs <= 7) {
-        accumulatePairs(7, if (fast) 9 else 11, true, values, 0, out_costs);
+        accumulatePairs(7, if (fast) 9 else 11, values, out_costs);
         return;
     }
     if (max_abs <= 12) {
-        accumulatePairs(9, 11, true, values, 0, out_costs);
+        accumulatePairs(9, 11, values, out_costs);
         return;
     }
     if (max_abs <= 15) {
-        accumulatePairs(11, 11, true, values, 0, out_costs);
+        accumulatePairs(11, 11, values, out_costs);
         return;
     }
 

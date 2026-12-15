@@ -242,43 +242,43 @@ pub const Filterbank = struct {
     ) void {
         const m = n / 2;
         const q = n / 4;
-        comptime std.debug.assert(q % 4 == 0);
+        comptime std.debug.assert(q % 8 == 0);
         const u = input[0..n];
         const v = input[n .. 2 * n];
 
         var j: usize = 0;
-        while (j < q) : (j += 4) {
-            const u_lo: simd.F32x8 = u[m - 8 - 2 * j ..][0..8].*;
-            const u_hi: simd.F32x8 = u[m + 2 * j ..][0..8].*;
-            const v_lo: simd.F32x8 = v[m - 8 - 2 * j ..][0..8].*;
-            const v_hi: simd.F32x8 = v[m + 2 * j ..][0..8].*;
+        while (j < q) : (j += 8) {
+            const u_lo: @Vector(16, f32) = u[m - 16 - 2 * j ..][0..16].*;
+            const u_hi: @Vector(16, f32) = u[m + 2 * j ..][0..16].*;
+            const v_lo: @Vector(16, f32) = v[m - 16 - 2 * j ..][0..16].*;
+            const v_hi: @Vector(16, f32) = v[m + 2 * j ..][0..16].*;
 
-            const a: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 7, 5, 3, 1 });
-            const b: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 6, 4, 2, 0 });
-            const c: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 0, 2, 4, 6 });
-            const d: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 1, 3, 5, 7 });
-            const va: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 7, 5, 3, 1 });
-            const vb: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 6, 4, 2, 0 });
-            const vc: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 0, 2, 4, 6 });
-            const vd: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 1, 3, 5, 7 });
+            const a: simd.F32x8 = @shuffle(f32, u_lo, undefined, [8]i32{ 15, 13, 11, 9, 7, 5, 3, 1 });
+            const b: simd.F32x8 = @shuffle(f32, u_lo, undefined, [8]i32{ 14, 12, 10, 8, 6, 4, 2, 0 });
+            const c: simd.F32x8 = @shuffle(f32, u_hi, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+            const d: simd.F32x8 = @shuffle(f32, u_hi, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
+            const va: simd.F32x8 = @shuffle(f32, v_lo, undefined, [8]i32{ 15, 13, 11, 9, 7, 5, 3, 1 });
+            const vb: simd.F32x8 = @shuffle(f32, v_lo, undefined, [8]i32{ 14, 12, 10, 8, 6, 4, 2, 0 });
+            const vc: simd.F32x8 = @shuffle(f32, v_hi, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+            const vd: simd.F32x8 = @shuffle(f32, v_hi, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
 
-            const w18: simd.F32x4 = twiddles.im_x2[j..][0..4].*;
-            const w19: simd.F32x4 = twiddles.re_x2[j..][0..4].*;
-            const w21: simd.F32x4 = twiddles.rev_im_x2[j..][0..4].*;
-            const w17: simd.F32x4 = twiddles.rev_re_x2[j..][0..4].*;
+            const w18: simd.F32x8 = twiddles.im_x2[j..][0..8].*;
+            const w19: simd.F32x8 = twiddles.re_x2[j..][0..8].*;
+            const w21: simd.F32x8 = twiddles.rev_im_x2[j..][0..8].*;
+            const w17: simd.F32x8 = twiddles.rev_re_x2[j..][0..8].*;
 
             const x0 = if (is_mdst) vc - va else a - c;
             const y0 = if (is_mdst) -(a + c) else -(va + vc);
             const x1 = if (is_mdst) -(b + d) else -(vb + vd);
             const y1 = if (is_mdst) vd - vb else b - d;
 
-            const re0 = @mulAdd(simd.F32x4, x0, w18, y0 * w19);
-            const im0 = @mulAdd(simd.F32x4, x0, w19, -(y0 * w18));
-            const re1 = @mulAdd(simd.F32x4, x1, w21, y1 * w17);
-            const im1 = @mulAdd(simd.F32x4, x1, w17, -(y1 * w21));
+            const re0 = @mulAdd(simd.F32x8, x0, w18, y0 * w19);
+            const im0 = @mulAdd(simd.F32x8, x0, w19, -(y0 * w18));
+            const re1 = @mulAdd(simd.F32x8, x1, w21, y1 * w17);
+            const im1 = @mulAdd(simd.F32x8, x1, w17, -(y1 * w21));
 
-            fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
-            fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
+            fft_in[2 * j ..][0..16].* = @shuffle(f32, re0, im0, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+            fft_in[2 * (m - 8 - j) ..][0..16].* = @shuffle(f32, re1, im1, [16]i32{ 7, -8, 6, -7, 5, -6, 4, -5, 3, -4, 2, -3, 1, -2, 0, -1 });
         }
     }
 
@@ -313,32 +313,33 @@ pub const Filterbank = struct {
     ) void {
         const m = n / 2;
         const q = n / 4;
+        comptime std.debug.assert(q % 8 == 0);
         var i: usize = 0;
-        while (i < q) : (i += 4) {
-            const p0: simd.F32x4 = twiddles.re[i..][0..4].*;
-            const p1: simd.F32x4 = twiddles.im[i..][0..4].*;
-            const q0: simd.F32x4 = twiddles.rev_re[i..][0..4].*;
-            const q1: simd.F32x4 = twiddles.rev_im[i..][0..4].*;
+        while (i < q) : (i += 8) {
+            const p0: simd.F32x8 = twiddles.re[i..][0..8].*;
+            const p1: simd.F32x8 = twiddles.im[i..][0..8].*;
+            const q0: simd.F32x8 = twiddles.rev_re[i..][0..8].*;
+            const q1: simd.F32x8 = twiddles.rev_im[i..][0..8].*;
 
-            const f0: simd.F32x8 = fft_out[2 * i ..][0..8].*;
-            const f1: simd.F32x8 = fft_out[2 * (m - 4 - i) ..][0..8].*;
-            const re0: simd.F32x4 = @shuffle(f32, f0, undefined, [4]i32{ 0, 2, 4, 6 });
-            const im0: simd.F32x4 = @shuffle(f32, f0, undefined, [4]i32{ 1, 3, 5, 7 });
-            const re1: simd.F32x4 = @shuffle(f32, f1, undefined, [4]i32{ 6, 4, 2, 0 });
-            const im1: simd.F32x4 = @shuffle(f32, f1, undefined, [4]i32{ 7, 5, 3, 1 });
+            const f0: @Vector(16, f32) = fft_out[2 * i ..][0..16].*;
+            const f1: @Vector(16, f32) = fft_out[2 * (m - 8 - i) ..][0..16].*;
+            const re0: simd.F32x8 = @shuffle(f32, f0, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+            const im0: simd.F32x8 = @shuffle(f32, f0, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
+            const re1: simd.F32x8 = @shuffle(f32, f1, undefined, [8]i32{ 14, 12, 10, 8, 6, 4, 2, 0 });
+            const im1: simd.F32x8 = @shuffle(f32, f1, undefined, [8]i32{ 15, 13, 11, 9, 7, 5, 3, 1 });
 
-            var even_lo = @mulAdd(simd.F32x4, p1, im0, p0 * re0);
-            const odd_lo = @mulAdd(simd.F32x4, q1, re1, -(q0 * im1));
-            const odd_hi = @mulAdd(simd.F32x4, p1, re0, -(p0 * im0));
-            var even_hi = @mulAdd(simd.F32x4, q1, im1, q0 * re1);
+            var even_lo = @mulAdd(simd.F32x8, p1, im0, p0 * re0);
+            const odd_lo = @mulAdd(simd.F32x8, q1, re1, -(q0 * im1));
+            const odd_hi = @mulAdd(simd.F32x8, p1, re0, -(p0 * im0));
+            var even_hi = @mulAdd(simd.F32x8, q1, im1, q0 * re1);
 
             if (negate_even) {
                 even_lo = -even_lo;
                 even_hi = -even_hi;
             }
 
-            dst[2 * i ..][0..8].* = @shuffle(f32, even_lo, odd_lo, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
-            dst[n - 8 - 2 * i ..][0..8].* = @shuffle(f32, even_hi, odd_hi, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
+            dst[2 * i ..][0..16].* = @shuffle(f32, even_lo, odd_lo, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+            dst[n - 16 - 2 * i ..][0..16].* = @shuffle(f32, even_hi, odd_hi, [16]i32{ 7, -8, 6, -7, 5, -6, 4, -5, 3, -4, 2, -3, 1, -2, 0, -1 });
         }
     }
 };

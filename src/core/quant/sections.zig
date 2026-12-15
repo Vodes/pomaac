@@ -4,6 +4,7 @@
 const std = @import("std");
 const huffman = @import("../tables/huffman.zig");
 const frame = @import("../bitstream/frame.zig");
+const simd = @import("../simd/ops.zig");
 
 const inf_bits: u32 = 0x1FFF_FFFF;
 
@@ -100,9 +101,7 @@ pub fn optimizeChannelSections(
             var max_abs: u32 = 0;
             for (0..g_len) |w| {
                 const base = (win_base + w) * 128;
-                for (ch.quantized[base + start .. base + end]) |v| {
-                    max_abs = @max(max_abs, @abs(v));
-                }
+                max_abs = @max(max_abs, simd.absMaxI16(ch.quantized[base + start .. base + end]));
             }
 
             if (max_abs == 0) {

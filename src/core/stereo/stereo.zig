@@ -462,10 +462,7 @@ fn computeBandStats(
     std.debug.assert((end - start) % 4 == 0);
     var e_l_v: simd.F64x4 = @splat(0.0);
     var e_r_v: simd.F64x4 = @splat(0.0);
-    var e_m_v: simd.F64x4 = @splat(0.0);
-    var e_s_v: simd.F64x4 = @splat(0.0);
     var dot_v: simd.F64x4 = @splat(0.0);
-    const half_v: simd.F64x4 = @splat(0.5);
 
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
@@ -475,22 +472,24 @@ fn computeBandStats(
             const rf: simd.F32x4 = right_spec[base + k ..][0..4].*;
             const l: simd.F64x4 = @floatCast(lf);
             const r: simd.F64x4 = @floatCast(rf);
-            const m = half_v * (l + r);
-            const s = half_v * (l - r);
             e_l_v = @mulAdd(simd.F64x4, l, l, e_l_v);
             e_r_v = @mulAdd(simd.F64x4, r, r, e_r_v);
-            e_m_v = @mulAdd(simd.F64x4, m, m, e_m_v);
-            e_s_v = @mulAdd(simd.F64x4, s, s, e_s_v);
             dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
         }
     }
 
+    const e_l = @reduce(.Add, e_l_v);
+    const e_r = @reduce(.Add, e_r_v);
+    const dot = @reduce(.Add, dot_v);
+    // Parallelogram identity: sum((0.5*(L +/- R))^2) = 0.25 * (E_L + E_R +/- 2*dot).
+    const e_m = @max(@as(f64, 0.0), 0.25 * (e_l + e_r + 2.0 * dot));
+    const e_s = @max(@as(f64, 0.0), 0.25 * (e_l + e_r - 2.0 * dot));
     return .{
-        .e_l = @reduce(.Add, e_l_v),
-        .e_r = @reduce(.Add, e_r_v),
-        .e_m = @reduce(.Add, e_m_v),
-        .e_s = @reduce(.Add, e_s_v),
-        .dot = @reduce(.Add, dot_v),
+        .e_l = e_l,
+        .e_r = e_r,
+        .e_m = e_m,
+        .e_s = e_s,
+        .dot = dot,
     };
 }
 

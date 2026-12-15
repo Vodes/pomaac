@@ -640,11 +640,12 @@ fn sumEnergy(slice: []const f32) f64 {
     return acc;
 }
 
-/// Out-of-place bidirectional TNS analysis FIR returning filtered output energy in a
-/// single vectorized pass without delay-line shifts:
+/// Out-of-place bidirectional TNS analysis FIR in a single vectorized pass without
+/// delay-line shifts; when `compute_energy` is true, also returns filtered output energy.
 /// - Upward (`direction_down == false`):   `y[n] = x[n] + sum(a[i] * x[n - 1 - i])`
 /// - Downward (`direction_down == true`):  `y[n] = x[n] + sum(a[i] * x[n + 1 + i])`
-fn applyAnalysisFirOutOfPlaceAndEnergy(
+fn applyAnalysisFirOutOfPlace(
+    comptime compute_energy: bool,
     src: []const f32,
     dst: []f32,
     lpc: []const f32,
@@ -654,7 +655,7 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
     std.debug.assert(src.len == dst.len and order <= max_order);
     if (order == 0) {
         @memcpy(dst, src);
-        return sumEnergy(dst);
+        return if (compute_energy) sumEnergy(dst) else 0.0;
     }
 
     var e_acc: simd.F64x4 = @splat(0.0);
@@ -668,8 +669,10 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
                 y += lpc[i] * src[n - 1 - i];
             }
             dst[n] = y;
-            const yd: f64 = y;
-            e_scalar += yd * yd;
+            if (compute_energy) {
+                const yd: f64 = y;
+                e_scalar += yd * yd;
+            }
         }
 
         var n: usize = head;
@@ -681,12 +684,14 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
                 vy = @mulAdd(simd.F32x8, tap, x_prev, vy);
             }
             dst[n..][0..8].* = vy;
-            const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
-            const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
-            const lo_d: simd.F64x4 = @floatCast(lo_f);
-            const hi_d: simd.F64x4 = @floatCast(hi_f);
-            e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
-            e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+            if (compute_energy) {
+                const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
+                const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
+                const lo_d: simd.F64x4 = @floatCast(lo_f);
+                const hi_d: simd.F64x4 = @floatCast(hi_f);
+                e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+                e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+            }
         }
 
         while (n < src.len) : (n += 1) {
@@ -695,8 +700,10 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
                 y += lpc[i] * src[n - 1 - i];
             }
             dst[n] = y;
-            const yd: f64 = y;
-            e_scalar += yd * yd;
+            if (compute_energy) {
+                const yd: f64 = y;
+                e_scalar += yd * yd;
+            }
         }
     } else {
         const body_end: usize = src.len -| order;
@@ -709,12 +716,14 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
                 vy = @mulAdd(simd.F32x8, tap, x_next, vy);
             }
             dst[n..][0..8].* = vy;
-            const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
-            const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
-            const lo_d: simd.F64x4 = @floatCast(lo_f);
-            const hi_d: simd.F64x4 = @floatCast(hi_f);
-            e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
-            e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+            if (compute_energy) {
+                const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
+                const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
+                const lo_d: simd.F64x4 = @floatCast(lo_f);
+                const hi_d: simd.F64x4 = @floatCast(hi_f);
+                e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+                e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+            }
         }
 
         while (n < src.len) : (n += 1) {
@@ -724,12 +733,23 @@ fn applyAnalysisFirOutOfPlaceAndEnergy(
                 y += lpc[i] * src[n + 1 + i];
             }
             dst[n] = y;
-            const yd: f64 = y;
-            e_scalar += yd * yd;
+            if (compute_energy) {
+                const yd: f64 = y;
+                e_scalar += yd * yd;
+            }
         }
     }
 
-    return e_scalar + @reduce(.Add, e_acc);
+    return if (compute_energy) e_scalar + @reduce(.Add, e_acc) else 0.0;
+}
+
+inline fn applyAnalysisFirOutOfPlaceAndEnergy(
+    src: []const f32,
+    dst: []f32,
+    lpc: []const f32,
+    direction_down: bool,
+) f64 {
+    return applyAnalysisFirOutOfPlace(true, src, dst, lpc, direction_down);
 }
 
 /// Computes the participation ratio `(sum x^2)^2 / sum x^4` (effective number of
@@ -826,22 +846,51 @@ fn quantizeAndPruneReflections(reflections: []const f32, coef_res: u4) Quantized
     return fit;
 }
 
-/// Evaluates normalized lag-1..4 autocorrelation on `slice` to measure whether lower and
-/// upper spectral regions have divergent temporal envelopes (warranting 2-filter TNS).
+/// Evaluates normalized lag-1..4 autocorrelation on `slice` in a single vectorized pass
+/// to measure whether lower and upper spectral regions have divergent temporal envelopes.
 fn computeNormalizedLags4(slice: []const f32, out: *[4]f64) bool {
     if (slice.len <= 8) return false;
-    var r0: f64 = 0.0;
-    for (slice) |v| r0 += @as(f64, v) * @as(f64, v);
+    var r0_v: simd.F64x4 = @splat(0.0);
+    var r1_v: simd.F64x4 = @splat(0.0);
+    var r2_v: simd.F64x4 = @splat(0.0);
+    var r3_v: simd.F64x4 = @splat(0.0);
+    var r4_v: simd.F64x4 = @splat(0.0);
+
+    var j: usize = 0;
+    const vec_limit = slice.len - 4;
+    while (j + 4 <= vec_limit) : (j += 4) {
+        const x0: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j..][0..4].*));
+        const x1: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 1 ..][0..4].*));
+        const x2: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 2 ..][0..4].*));
+        const x3: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 3 ..][0..4].*));
+        const x4: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 4 ..][0..4].*));
+        r0_v = @mulAdd(simd.F64x4, x0, x0, r0_v);
+        r1_v = @mulAdd(simd.F64x4, x0, x1, r1_v);
+        r2_v = @mulAdd(simd.F64x4, x0, x2, r2_v);
+        r3_v = @mulAdd(simd.F64x4, x0, x3, r3_v);
+        r4_v = @mulAdd(simd.F64x4, x0, x4, r4_v);
+    }
+
+    var r0: f64 = @reduce(.Add, r0_v);
+    var r1: f64 = @reduce(.Add, r1_v);
+    var r2: f64 = @reduce(.Add, r2_v);
+    var r3: f64 = @reduce(.Add, r3_v);
+    var r4: f64 = @reduce(.Add, r4_v);
+
+    while (j < slice.len) : (j += 1) {
+        const x0: f64 = slice[j];
+        r0 += x0 * x0;
+        if (j + 1 < slice.len) r1 += x0 * @as(f64, slice[j + 1]);
+        if (j + 2 < slice.len) r2 += x0 * @as(f64, slice[j + 2]);
+        if (j + 3 < slice.len) r3 += x0 * @as(f64, slice[j + 3]);
+        if (j + 4 < slice.len) r4 += x0 * @as(f64, slice[j + 4]);
+    }
     if (r0 <= energy_epsilon or !std.math.isFinite(r0)) return false;
     const inv_r0 = 1.0 / r0;
-    for (0..4) |k| {
-        const lag = k + 1;
-        var s: f64 = 0.0;
-        for (0..slice.len - lag) |j| {
-            s += @as(f64, slice[j]) * @as(f64, slice[j + lag]);
-        }
-        out[k] = s * inv_r0;
-    }
+    out[0] = r1 * inv_r0;
+    out[1] = r2 * inv_r0;
+    out[2] = r3 * inv_r0;
+    out[3] = r4 * inv_r0;
     return true;
 }
 
@@ -946,6 +995,63 @@ const ChannelTnsPlan = struct {
     windows: [frame.max_short_windows]WindowTnsPlan = @splat(.{}),
 };
 
+const RawFilterAnalysis = struct {
+    reflections: [max_order_long]f32 = @splat(0.0),
+    order: usize = 0,
+    pred_gain: f32 = 1.0,
+    valid: bool = false,
+};
+
+fn evaluateReflectionsOnWindow(
+    win_spec: []const f32,
+    swb_offsets: []const u16,
+    applied_end_sfb: usize,
+    primary_start_sfb: usize,
+    retry_start_sfb: usize,
+    reflections: []const f32,
+    pred_gain: f32,
+    min_pred_gain: f32,
+    min_energy_gain: f64,
+    allow_down: bool,
+    prefer_down: bool,
+    coef_res: u4,
+    scratch: *[1024]f32,
+) WindowTnsPlan {
+    var plan: WindowTnsPlan = .{ .coef_res = coef_res };
+    const num_swb = swb_offsets.len - 1;
+    const qfit = quantizeAndPruneReflections(reflections, coef_res);
+    if (qfit.order == 0 or qfit.post_q_gain < min_pred_gain * 0.90) return plan;
+
+    const candidates = [_]usize{ primary_start_sfb, retry_start_sfb };
+    for (candidates, 0..) |start_sfb, attempt| {
+        if (attempt > 0 and (start_sfb <= primary_start_sfb or start_sfb >= applied_end_sfb)) continue;
+        const start_line: usize = swb_offsets[start_sfb];
+        const end_line: usize = swb_offsets[applied_end_sfb];
+        if (end_line <= start_line or (end_line - start_line) <= qfit.order) continue;
+
+        const src_slice = win_spec[start_line..end_line];
+        const src_energy = sumEnergy(src_slice);
+        if (src_energy <= energy_epsilon) continue;
+
+        const eval = evalFilterOnSlice(src_slice, qfit.lpc[0..qfit.order], allow_down, prefer_down, scratch);
+        if (src_energy >= eval.flt_energy * min_energy_gain) {
+            plan.num_filters = 1;
+            plan.filters[0] = .{
+                .length = @intCast(num_swb - start_sfb),
+                .order = @intCast(qfit.order),
+                .direction = eval.direction_down,
+            };
+            @memcpy(plan.filters[0].coefs[0..qfit.order], qfit.coefs[0..qfit.order]);
+            plan.lpc[0] = qfit.lpc;
+            plan.max_pred_gain = pred_gain;
+            plan.src_energy = src_energy;
+            plan.flt_energy = eval.flt_energy;
+            return plan;
+        }
+    }
+    return plan;
+}
+
 fn planSingleFilterWindow(
     win_spec: []const f32,
     whitened: []const f32,
@@ -957,9 +1063,9 @@ fn planSingleFilterWindow(
     prefer_down: bool,
     coef_res: u4,
     scratch: *[1024]f32,
+    out_raw: ?*RawFilterAnalysis,
 ) WindowTnsPlan {
-    var plan: WindowTnsPlan = .{ .coef_res = coef_res };
-    const num_swb = swb_offsets.len - 1;
+    const plan: WindowTnsPlan = .{ .coef_res = coef_res };
     const order: usize = if (is_short) max_order_short else max_order_long;
     const min_pred_gain: f32 = if (is_short) min_pred_gain_short else min_pred_gain_long;
     const min_energy_gain: f64 = if (is_short) min_energy_gain_short else min_energy_gain_long;
@@ -996,37 +1102,32 @@ fn planSingleFilterWindow(
     if (pred_gain <= min_pred_gain) return plan;
 
     dampReflections(reflections[0..order]);
-    const qfit = quantizeAndPruneReflections(reflections[0..order], coef_res);
-    if (qfit.order == 0 or qfit.post_q_gain < min_pred_gain * 0.90) return plan;
-
-    const candidates = [_]usize{ primary_start_sfb, retry_start_sfb };
-    for (candidates, 0..) |start_sfb, attempt| {
-        if (attempt > 0 and (start_sfb <= primary_start_sfb or start_sfb >= applied_end_sfb)) continue;
-        const start_line: usize = swb_offsets[start_sfb];
-        const end_line: usize = swb_offsets[applied_end_sfb];
-        if (end_line <= start_line or (end_line - start_line) <= qfit.order) continue;
-
-        const src_slice = win_spec[start_line..end_line];
-        const src_energy = sumEnergy(src_slice);
-        if (src_energy <= energy_epsilon) continue;
-
-        const eval = evalFilterOnSlice(src_slice, qfit.lpc[0..qfit.order], allow_down, prefer_down, scratch);
-        if (src_energy >= eval.flt_energy * min_energy_gain) {
-            plan.num_filters = 1;
-            plan.filters[0] = .{
-                .length = @intCast(num_swb - start_sfb),
-                .order = @intCast(qfit.order),
-                .direction = eval.direction_down,
+    const result = evaluateReflectionsOnWindow(
+        win_spec,
+        swb_offsets,
+        applied_end_sfb,
+        primary_start_sfb,
+        retry_start_sfb,
+        reflections[0..order],
+        pred_gain,
+        min_pred_gain,
+        min_energy_gain,
+        allow_down,
+        prefer_down,
+        coef_res,
+        scratch,
+    );
+    if (out_raw) |raw| {
+        if (result.num_filters == 1) {
+            raw.* = .{
+                .reflections = reflections,
+                .order = order,
+                .pred_gain = pred_gain,
+                .valid = true,
             };
-            @memcpy(plan.filters[0].coefs[0..qfit.order], qfit.coefs[0..qfit.order]);
-            plan.lpc[0] = qfit.lpc;
-            plan.max_pred_gain = pred_gain;
-            plan.src_energy = src_energy;
-            plan.flt_energy = eval.flt_energy;
-            return plan;
         }
     }
-    return plan;
+    return result;
 }
 
 fn planLongWindowTns(
@@ -1047,6 +1148,7 @@ fn planLongWindowTns(
     const prefer_down = window_sequence == .long_stop;
 
     // 1. Evaluate primary single-filter candidate at 4-bit resolution.
+    var raw_primary: RawFilterAnalysis = .{};
     var best = planSingleFilterWindow(
         win_spec,
         &whitened,
@@ -1058,6 +1160,7 @@ fn planLongWindowTns(
         prefer_down,
         coef_res_long,
         &scratch,
+        &raw_primary,
     );
 
     if (fast_mode) return best;
@@ -1161,6 +1264,7 @@ fn planLongWindowTns(
                             split_plan.max_pred_gain = lo_fit.pred_gain;
                         }
                         best = split_plan;
+                        raw_primary.valid = false;
                     }
                 }
             }
@@ -1169,14 +1273,19 @@ fn planLongWindowTns(
 
     // 3. 3-bit vs 4-bit MSE selection for single-filter long TNS: if 3-bit stays within
     //    3% of 4-bit filtered energy while saving >= 4 bits, use 3-bit coefficient resolution.
-    if (best.num_filters == 1 and best.filters[0].order >= 4) {
-        const plan3 = planSingleFilterWindow(
+    //    Reuses the damped reflection coefficients from step 1 (no redundant ACF/Schur pass).
+    if (best.num_filters == 1 and best.filters[0].order >= 4 and raw_primary.valid) {
+        const retry_start_sfb = frequencyToSfb(retry_start_hz_long, sample_rate, swb_offsets);
+        const plan3 = evaluateReflectionsOnWindow(
             win_spec,
-            &whitened,
             swb_offsets,
             applied_end_sfb,
-            sample_rate,
-            false,
+            primary_start_sfb,
+            retry_start_sfb,
+            raw_primary.reflections[0..raw_primary.order],
+            raw_primary.pred_gain,
+            min_pred_gain_long,
+            min_energy_gain_long,
             allow_down,
             prefer_down,
             coef_res_short,
@@ -1236,6 +1345,7 @@ fn planChannelTns(
             false,
             coef_res_short,
             &scratch,
+            null,
         );
     }
     return plan;
@@ -1335,10 +1445,21 @@ fn syncStereoTnsPlans(
         const sl = left_spec[w * win_len ..][0..win_len];
         const sr = right_spec[w * win_len ..][0..win_len];
 
-        var el: f64 = 0.0;
-        var er: f64 = 0.0;
-        var dot: f64 = 0.0;
-        for (start_line..end_line) |k| {
+        var el_v: simd.F64x4 = @splat(0.0);
+        var er_v: simd.F64x4 = @splat(0.0);
+        var dot_v: simd.F64x4 = @splat(0.0);
+        var k: usize = start_line;
+        while (k + 4 <= end_line) : (k += 4) {
+            const lv: simd.F64x4 = @floatCast(@as(simd.F32x4, sl[k..][0..4].*));
+            const rv: simd.F64x4 = @floatCast(@as(simd.F32x4, sr[k..][0..4].*));
+            el_v = @mulAdd(simd.F64x4, lv, lv, el_v);
+            er_v = @mulAdd(simd.F64x4, rv, rv, er_v);
+            dot_v = @mulAdd(simd.F64x4, lv, rv, dot_v);
+        }
+        var el: f64 = @reduce(.Add, el_v);
+        var er: f64 = @reduce(.Add, er_v);
+        var dot: f64 = @reduce(.Add, dot_v);
+        while (k < end_line) : (k += 1) {
             const l: f64 = sl[k];
             const r: f64 = sr[k];
             el += l * l;
@@ -1452,7 +1573,7 @@ fn commitChannelTns(
             if (end_line <= start_line) continue;
 
             const slice = win_spec[start_line..end_line];
-            _ = applyAnalysisFirOutOfPlaceAndEnergy(slice, scratch[0..slice.len], wp.lpc[f][0..flt.order], flt.direction);
+            _ = applyAnalysisFirOutOfPlace(false, slice, scratch[0..slice.len], wp.lpc[f][0..flt.order], flt.direction);
             @memcpy(slice, scratch[0..slice.len]);
             win_active = true;
         }

@@ -704,20 +704,35 @@ const ConverterObject = struct {
 
             const endian: std.builtin.Endian = if (is_big_endian) .big else .little;
             const default_signed = (flags == 0);
-            for (0..ch) |d| {
-                const src_ch: usize = perm.src_for_dst[d];
-                const src_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[src_ch].mData.?);
-                for (0..frames) |f| {
-                    dst_buf[f * ch + d] = readSampleF32(
-                        src_bytes + f * sample_stride,
-                        bits,
-                        sample_stride,
-                        is_float,
-                        is_signed,
-                        is_aligned_high,
-                        endian,
-                        default_signed,
-                    );
+            if (ch == 2 and is_float and !is_big_endian and bits == 32 and sample_stride == 4) {
+                const left_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[perm.src_for_dst[0]].mData.?);
+                const right_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[perm.src_for_dst[1]].mData.?);
+                var f: usize = 0;
+                while (f + 8 <= frames) : (f += 8) {
+                    const lv: @Vector(8, f32) = @as(*align(1) const [8]f32, @ptrCast(left_bytes + f * 4)).*;
+                    const rv: @Vector(8, f32) = @as(*align(1) const [8]f32, @ptrCast(right_bytes + f * 4)).*;
+                    dst_buf[2 * f ..][0..16].* = @shuffle(f32, lv, rv, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
+                }
+                while (f < frames) : (f += 1) {
+                    dst_buf[2 * f] = @as(*align(1) const f32, @ptrCast(left_bytes + f * 4)).*;
+                    dst_buf[2 * f + 1] = @as(*align(1) const f32, @ptrCast(right_bytes + f * 4)).*;
+                }
+            } else {
+                for (0..ch) |d| {
+                    const src_ch: usize = perm.src_for_dst[d];
+                    const src_bytes: [*]const u8 = @ptrCast(input_abl.mBuffers[src_ch].mData.?);
+                    for (0..frames) |f| {
+                        dst_buf[f * ch + d] = readSampleF32(
+                            src_bytes + f * sample_stride,
+                            bits,
+                            sample_stride,
+                            is_float,
+                            is_signed,
+                            is_aligned_high,
+                            endian,
+                            default_signed,
+                        );
+                    }
                 }
             }
             if (use_resampler) {
@@ -775,17 +790,44 @@ const ConverterObject = struct {
         const endian: std.builtin.Endian = if (is_big_endian) .big else .little;
         const default_signed = (flags == 0);
         if (perm.is_identity) {
-            for (0..total_samples) |i| {
-                dst_buf[i] = readSampleF32(
-                    src_bytes + i * sample_stride,
-                    bits,
-                    sample_stride,
-                    is_float,
-                    is_signed,
-                    is_aligned_high,
-                    endian,
-                    default_signed,
-                );
+            if (!is_float and !is_big_endian and (is_signed or default_signed) and bits == 16 and sample_stride == 2) {
+                const inv_s16: f32 = 1.0 / 32768.0;
+                const scale_v: @Vector(8, f32) = @splat(inv_s16);
+                var i: usize = 0;
+                while (i + 8 <= total_samples) : (i += 8) {
+                    const iv: @Vector(8, i16) = @as(*align(1) const [8]i16, @ptrCast(src_bytes + i * 2)).*;
+                    dst_buf[i..][0..8].* = @as(@Vector(8, f32), @floatFromInt(iv)) * scale_v;
+                }
+                while (i < total_samples) : (i += 1) {
+                    const v = @as(*align(1) const i16, @ptrCast(src_bytes + i * 2)).*;
+                    dst_buf[i] = @as(f32, @floatFromInt(v)) * inv_s16;
+                }
+            } else if (!is_float and !is_big_endian and (is_signed or default_signed) and bits == 32 and sample_stride == 4) {
+                const inv_s32: f64 = 1.0 / 2147483648.0;
+                const scale_v: @Vector(4, f64) = @splat(inv_s32);
+                var i: usize = 0;
+                while (i + 4 <= total_samples) : (i += 4) {
+                    const iv: @Vector(4, i32) = @as(*align(1) const [4]i32, @ptrCast(src_bytes + i * 4)).*;
+                    const dv: @Vector(4, f64) = @as(@Vector(4, f64), @floatFromInt(iv)) * scale_v;
+                    dst_buf[i..][0..4].* = @as(@Vector(4, f32), @floatCast(dv));
+                }
+                while (i < total_samples) : (i += 1) {
+                    const v = @as(*align(1) const i32, @ptrCast(src_bytes + i * 4)).*;
+                    dst_buf[i] = @floatCast(@as(f64, @floatFromInt(v)) * inv_s32);
+                }
+            } else {
+                for (0..total_samples) |i| {
+                    dst_buf[i] = readSampleF32(
+                        src_bytes + i * sample_stride,
+                        bits,
+                        sample_stride,
+                        is_float,
+                        is_signed,
+                        is_aligned_high,
+                        endian,
+                        default_signed,
+                    );
+                }
             }
         } else {
             for (0..frames) |f| {
