@@ -78,10 +78,6 @@ pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
 pub inline fn quantizeLine(abs_pow34: f32, negative: bool, sf: u8) i16 {
     if (!std.math.isFinite(abs_pow34) or abs_pow34 <= 0.0) return 0;
     const scaled = abs_pow34 * inv_gain_pow34_table[sf];
-    // Perceptual deadzone on the 0 <-> 1 boundary (0.635 vs 0.595) prevents positive
-    // high-frequency energy bias and saves sparse ±1 noise bits while keeping standard
-    // 0.4054 rounding for |q| >= 2.
-    if (scaled < 0.635) return 0;
     const mag_i: i32 = @intFromFloat(@min(scaled + quant_magic, @as(f32, @floatFromInt(max_quant_val))));
     return @intCast(if (negative) -mag_i else mag_i);
 }
@@ -111,6 +107,11 @@ test "comptime quantizer LUTs satisfy round-trip and overflow-protection invaria
         const recon = dequantizeLine(q, sf);
         try std.testing.expectApproxEqRel(x, recon, 0.01);
     }
+
+    // Pure ISO 0.4054 rounding threshold (`1.0 - 0.4054 = 0.5946`) at `sf = 100` (`inv_gain = 1.0`).
+    try std.testing.expectEqual(@as(i16, 0), quantizeLine(0.59, false, 100));
+    try std.testing.expectEqual(@as(i16, 1), quantizeLine(0.60, false, 100));
+    try std.testing.expectEqual(@as(i16, -1), quantizeLine(0.60, true, 100));
 
     // Non-finite and extreme inputs must never panic or produce out-of-range outputs.
     try std.testing.expectEqual(@as(f32, 0.0), pow34(std.math.nan(f32)));

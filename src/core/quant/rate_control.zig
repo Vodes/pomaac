@@ -41,35 +41,65 @@ pub fn tvbrNominalPerChannelBps(sample_rate: u32, quality: u8) u32 {
 }
 
 /// Computes the AAC-LC bandwidth cutoff (`long_max_sfb`, `short_max_sfb`)
-/// and default window shape preference for any canonical rate, channel count, and rate mode.
+/// and default window shape preference for any canonical rate, channel layout, and rate mode.
 pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
-    const ch: u32 = @max(@as(u32, cfg.channels), 1);
+    const eff_ch: u32 = @max(@as(u32, cfg.effectiveChannels()), 1);
     const eff_per_ch: u32 = switch (cfg.bitrate_mode) {
         .tvbr => tvbrNominalPerChannelBps(cfg.sample_rate, cfg.vbr_quality),
-        .cbr, .abr, .cvbr => cfg.bitrate_bps / ch,
+        .cbr, .abr, .cvbr => cfg.bitrate_bps / eff_ch,
     };
-
-    // Piecewise acoustic bandwidth target vs per-channel bitrate (calibrated across 8–48 kHz).
-    const nyquist: f32 = @as(f32, @floatFromInt(cfg.sample_rate)) * 0.5;
-    const raw_cutoff_hz: f32 = blk: {
-        if (eff_per_ch <= 16000) break :blk 8500.0;
-        if (eff_per_ch <= 24000) break :blk 11500.0;
-        if (eff_per_ch <= 32000) break :blk 14250.0;
-        if (eff_per_ch <= 40000) break :blk 15200.0;
-        if (eff_per_ch <= 48000) break :blk 15800.0;
-        if (eff_per_ch <= 56000) break :blk 16400.0;
-        if (eff_per_ch <= 68000) break :blk 17000.0;
-        if (eff_per_ch <= 84000) break :blk 18500.0;
-        if (eff_per_ch <= 112000) break :blk 19400.0;
-        break :blk nyquist;
-    };
-    const cutoff_hz = @min(raw_cutoff_hz, nyquist);
 
     const long_tbl = sfb_tables.longTableForRate(cfg.sample_rate);
     const short_tbl = sfb_tables.shortTableForRate(cfg.sample_rate);
 
-    const long_max = sfbCountForCutoff(long_tbl, cfg.sample_rate, 1024, cutoff_hz);
-    const short_max = sfbCountForCutoff(short_tbl, cfg.sample_rate, 128, cutoff_hz);
+    const max_sfb_pair: struct { long: u8, short: u8 } = blk: {
+        // Stereo and multichannel layouts achieve wider usable bandwidth than mono
+        // at the same per-channel bitrate thanks to M/S joint stereo coding.
+        if (eff_ch >= 2 and cfg.sample_rate == 48000 and eff_per_ch >= 32000) {
+            if (eff_per_ch >= 128000) break :blk .{ .long = 49, .short = 14 };
+            if (eff_per_ch >= 112000) break :blk .{ .long = 47, .short = 13 };
+            if (eff_per_ch >= 64000) break :blk .{ .long = 46, .short = 13 };
+            if (eff_per_ch >= 56000) break :blk .{ .long = 41, .short = 12 };
+            if (eff_per_ch >= 48000) break :blk .{ .long = 40, .short = 12 };
+            if (eff_per_ch >= 40000) break :blk .{ .long = 39, .short = 11 };
+            break :blk .{ .long = 38, .short = 11 };
+        }
+        if (eff_ch >= 2 and cfg.sample_rate == 44100 and eff_per_ch >= 32000) {
+            if (eff_per_ch >= 112000) break :blk .{ .long = 49, .short = 14 };
+            if (eff_per_ch >= 64000) break :blk .{ .long = 48, .short = 14 };
+            if (eff_per_ch >= 56000) break :blk .{ .long = 43, .short = 12 };
+            if (eff_per_ch >= 48000) break :blk .{ .long = 42, .short = 12 };
+            if (eff_per_ch >= 40000) break :blk .{ .long = 41, .short = 12 };
+            break :blk .{ .long = 39, .short = 11 };
+        }
+
+        // Smooth frequency-based cutoff for mono (all rates), low bitrates (< 32k/ch),
+        // and canonical rates <= 32 kHz (with a +10% stereo/mch boost around 56–96k/ch).
+        const nyquist: f32 = @as(f32, @floatFromInt(cfg.sample_rate)) * 0.5;
+        var raw_cutoff_hz: f32 = cutoff: {
+            if (eff_per_ch <= 16000) break :cutoff 8500.0;
+            if (eff_per_ch <= 24000) break :cutoff 11500.0;
+            if (eff_per_ch <= 32000) break :cutoff 14250.0;
+            if (eff_per_ch <= 40000) break :cutoff 15200.0;
+            if (eff_per_ch <= 48000) break :cutoff 15800.0;
+            if (eff_per_ch <= 56000) break :cutoff 16400.0;
+            if (eff_per_ch <= 68000) break :cutoff 17000.0;
+            if (eff_per_ch <= 84000) break :cutoff 18500.0;
+            if (eff_per_ch <= 112000) break :cutoff 19400.0;
+            break :cutoff nyquist;
+        };
+        if (eff_ch >= 2 and eff_per_ch >= 56000 and eff_per_ch <= 96000) {
+            raw_cutoff_hz *= 1.10;
+        }
+        const cutoff_hz = @min(raw_cutoff_hz, nyquist);
+        break :blk .{
+            .long = sfbCountForCutoff(long_tbl, cfg.sample_rate, 1024, cutoff_hz),
+            .short = sfbCountForCutoff(short_tbl, cfg.sample_rate, 128, cutoff_hz),
+        };
+    };
+
+    const long_max: u8 = @min(max_sfb_pair.long, @as(u8, @intCast(long_tbl.num_sfb)));
+    const short_max: u8 = @min(max_sfb_pair.short, @as(u8, @intCast(short_tbl.num_sfb)));
 
     return .{
         .long_max_sfb = long_max,
@@ -97,14 +127,14 @@ fn sfbCountForCutoff(tbl: sfb_tables.BandTable, sample_rate: u32, num_lines: u32
 /// Bit-reservoir and frame-budget controller supporting `TVBR`, `CBR`, `ABR`, and `CVBR`.
 pub const RateController = struct {
     mode: config.BitrateMode,
-    channels: u8,
+    effective_channels: u8,
     policy: BandwidthPolicy,
     /// Precomputed perceptual masking threshold multiplier (`10^(offset_db / 10)`).
     base_threshold_scale: f32,
 
     /// Nominal average bits per AAC frame (1024 samples).
     avg_frame_bits: f64,
-    /// Hard ISO/IEC 14496-3 per-frame bit ceiling (`6144 * channels`, minus safety margin).
+    /// Hard ISO/IEC 14496-3 per-frame bit ceiling (`6144 * effective_channels`, minus safety margin).
     max_frame_bits: u32,
     /// Current bit reservoir level in bits (`0 .. max_reservoir_bits`).
     reservoir_bits: f64,
@@ -116,23 +146,18 @@ pub const RateController = struct {
 
     pub fn init(cfg: config.ResolvedConfig) RateController {
         const policy = bandwidthPolicyForConfig(cfg);
-        const ch_u32: u32 = cfg.channels;
-        const hard_max: u32 = ch_u32 * max_bits_per_channel - 32;
+        const eff_ch: u8 = cfg.effectiveChannels();
+        const eff_ch_u32: u32 = @max(@as(u32, eff_ch), 1);
+        const hard_max: u32 = eff_ch_u32 * max_bits_per_channel - 32;
 
         const target_bps: f64 = switch (cfg.bitrate_mode) {
-            .tvbr => @floatFromInt(policy.effective_per_ch_bps * ch_u32),
+            .tvbr => @floatFromInt(policy.effective_per_ch_bps * eff_ch_u32),
             .cbr, .abr, .cvbr => @floatFromInt(cfg.bitrate_bps),
         };
         const avg_bits: f64 = target_bps * 1024.0 / @as(f64, @floatFromInt(cfg.sample_rate));
 
-        // ISO bit reservoir is up to `6144 * ch - avg_bits`, scaled by mode tightness.
-        const iso_res = @max(0.0, @as(f64, @floatFromInt(hard_max)) - avg_bits);
-        const max_res: f64 = switch (cfg.bitrate_mode) {
-            .cbr => @min(iso_res, avg_bits * 3.0),
-            .abr => @min(iso_res, avg_bits * 4.0),
-            .cvbr => @min(iso_res, avg_bits * 3.5),
-            .tvbr => iso_res,
-        };
+        // Full ISO/IEC 14496-3 bit reservoir capacity (`6144 * eff_ch - avg_bits`), initialized 90% full.
+        const max_res: f64 = @max(0.0, @as(f64, @floatFromInt(hard_max)) - avg_bits);
 
         const offset_db: f32 = switch (cfg.bitrate_mode) {
             // Map TVBR quality `0..127` to a perceptual masking offset in dB:
@@ -141,28 +166,28 @@ pub const RateController = struct {
             // q=91  -> -4.05 dB (~190 kbps stereo, transparent default)
             // q=127 -> -10.0 dB (~260-320 kbps stereo, archival transparency)
             .tvbr => 11.0 - 21.0 * (@as(f32, @floatFromInt(cfg.vbr_quality)) / 127.0),
-            // Anchor `threshold_scale` to per-channel bitrate so `prepareChannel` gates
-            // masked bands appropriately (64 kbps/ch -> 0 dB, 160 kbps/ch -> -10 dB, 32 kbps/ch -> +4.5 dB).
+            // Anchor `threshold_scale` near each bitrate's natural operating point so easy
+            // frames bank bits into the reservoir and transients borrow freely (64k/ch -> +1.3 dB).
             .cbr, .abr, .cvbr => blk: {
                 const eff_kbps: f32 = @as(f32, @floatFromInt(policy.effective_per_ch_bps)) / 1000.0;
-                break :blk std.math.clamp(6.0 - 0.10 * eff_kbps, -11.0, 6.0);
+                break :blk std.math.clamp(8.0 - 0.105 * eff_kbps, -10.5, 8.0);
             },
         };
 
         return .{
             .mode = cfg.bitrate_mode,
-            .channels = cfg.channels,
+            .effective_channels = eff_ch,
             .policy = policy,
             .base_threshold_scale = std.math.pow(f32, 10.0, offset_db * 0.1),
             .avg_frame_bits = avg_bits,
             .max_frame_bits = hard_max,
-            .reservoir_bits = max_res * 0.5,
+            .reservoir_bits = max_res * 0.90,
             .max_reservoir_bits = max_res,
         };
     }
 
     pub fn reset(self: *RateController) void {
-        self.reservoir_bits = self.max_reservoir_bits * 0.5;
+        self.reservoir_bits = self.max_reservoir_bits * 0.90;
         self.frames_coded = 0;
         self.total_bits_coded = 0;
     }
@@ -170,79 +195,75 @@ pub const RateController = struct {
     pub const FrameBudget = struct {
         /// Perceptual masking threshold multiplier (< 1.0 = higher quality / lower noise).
         threshold_scale: f32,
-        /// Target frame bit budget (`null` in pure TVBR quality mode).
-        target_bits: ?u32,
+        /// Lower bound of the acceptance bit band (`null` in pure TVBR quality mode).
+        low_bits: ?u32,
+        /// Upper bound of the acceptance bit band (`null` in pure TVBR quality mode).
+        high_bits: ?u32,
         /// Hard maximum bits allowed for this frame.
         max_bits: u32,
     };
 
-    /// Computes this frame's quantization budget given perceptual entropy `pe`
-    /// and whether any channel uses short blocks (transients need extra bits).
+    /// Computes this frame's quantization acceptance band `[low_bits, high_bits]`
+    /// from the bit-reservoir fill ratio and whether any channel uses short blocks.
     pub fn planFrame(self: *const RateController, pe: f32, has_short_window: bool) FrameBudget {
+        _ = pe;
         switch (self.mode) {
             .tvbr => return .{
                 .threshold_scale = self.base_threshold_scale,
-                .target_bits = null,
+                .low_bits = null,
+                .high_bits = null,
                 .max_bits = self.max_frame_bits,
             },
             .cbr, .abr, .cvbr => {
-                // Demand factor from perceptual entropy (`pe` normalized around ~1000/ch) and short blocks.
-                const safe_pe: f64 = if (std.math.isFinite(pe) and pe > 0.0) @as(f64, pe) else 0.0;
-                const nominal_pe: f64 = 900.0 * @as(f64, @floatFromInt(self.channels));
-                const pe_ratio: f64 = std.math.clamp(safe_pe / @max(nominal_pe, 1.0), 0.65, 1.75);
-                const transient_boost: f64 = if (has_short_window) 1.35 else 1.0;
-
-                // Reservoir fill fraction `[0, 1]`: donate spare bits when full, conserve when low.
-                const fill: f64 = if (self.max_reservoir_bits > 1.0)
+                const r: f64 = if (self.max_reservoir_bits > 1.0)
                     std.math.clamp(self.reservoir_bits / self.max_reservoir_bits, 0.0, 1.0)
                 else
                     0.5;
 
-                // Long-term drift correction in f64 so multi-hour streams never suffer precision loss.
-                var drift_adj: f64 = 0.0;
-                if (self.frames_coded > 4) {
-                    const expected_total = self.avg_frame_bits * @as(f64, @floatFromInt(self.frames_coded));
-                    const actual_total: f64 = @floatFromInt(self.total_bits_coded);
-                    const error_bits = expected_total - actual_total;
-                    drift_adj = std.math.clamp(error_bits * 0.12, -self.avg_frame_bits * 0.25, self.avg_frame_bits * 0.25);
-                }
-
-                const demand_factor: f64 = switch (self.mode) {
-                    .cbr => 0.65 + 0.50 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.9),
-                    .abr => 0.62 + 0.52 * std.math.clamp(pe_ratio * transient_boost, 0.55, 2.0),
-                    .cvbr => 0.65 + 0.48 * std.math.clamp(pe_ratio * transient_boost, 0.55, 1.85),
-                    .tvbr => unreachable,
+                const low_frac: f64 = if (has_short_window) blk: {
+                    const r_lo = std.math.clamp(r, 0.10, 0.75);
+                    break :blk 0.60 - (r_lo - 0.10) * ((0.60 - 0.05) / (0.75 - 0.10));
+                } else blk: {
+                    const r_lo = std.math.clamp(r, 0.20, 0.95);
+                    break :blk 0.70 - (r_lo - 0.20) * ((0.70 - 0.05) / (0.95 - 0.20));
                 };
 
-                var target = self.avg_frame_bits * demand_factor + drift_adj;
-                // Blend reservoir pressure: avoid draining reservoir below 15% or overflowing above 85%.
-                const res_bias = (fill - 0.5) * self.avg_frame_bits * 0.45;
-                target += res_bias;
+                const high_frac: f64 = if (has_short_window) blk: {
+                    const r_hi = std.math.clamp(r, 0.05, 0.75);
+                    break :blk -0.02 + (r_hi - 0.05) * ((0.50 - (-0.02)) / (0.75 - 0.05));
+                } else blk: {
+                    const r_hi = std.math.clamp(r, 0.10, 0.95);
+                    break :blk -0.04 + (r_hi - 0.10) * ((0.40 - (-0.04)) / (0.95 - 0.10));
+                };
 
-                // Clamp within mode-specific bounds and available reservoir + frame average.
+                const high_allow = @min(high_frac * self.max_reservoir_bits, self.reservoir_bits * 0.90);
+                const low_allow = @min(low_frac * self.max_reservoir_bits, @max(0.0, self.max_reservoir_bits - self.reservoir_bits));
+
+                var available_bits: f64 = self.avg_frame_bits;
+                if (self.mode == .abr or self.mode == .cvbr) {
+                    // Gentle long-term drift correction in f64 keeps ABR/CVBR tightly on target.
+                    if (self.frames_coded > 4) {
+                        const expected_total = self.avg_frame_bits * @as(f64, @floatFromInt(self.frames_coded));
+                        const actual_total: f64 = @floatFromInt(self.total_bits_coded);
+                        const error_bits = expected_total - actual_total;
+                        const drift_adj = std.math.clamp(
+                            error_bits * 0.08,
+                            -self.avg_frame_bits * 0.20,
+                            self.avg_frame_bits * 0.20,
+                        );
+                        available_bits = @max(64.0, available_bits + drift_adj);
+                    }
+                }
+
                 const max_frame_f64: f64 = @floatFromInt(self.max_frame_bits);
-                const min_target = self.avg_frame_bits * (if (self.mode == .cbr) @as(f64, 0.50) else @as(f64, 0.45));
-                const max_avail = @min(
-                    max_frame_f64,
-                    self.avg_frame_bits + self.reservoir_bits * 0.85,
-                );
-                const max_target = @min(
-                    max_avail,
-                    self.avg_frame_bits * (if (self.mode == .cbr) @as(f64, 1.80) else @as(f64, 1.90)),
-                );
-                target = std.math.clamp(target, min_target, @max(min_target, max_target));
-                target = std.math.clamp(target, 0.0, max_frame_f64);
-
-                const cap_f64 = std.math.clamp(@ceil(@max(target * 1.12, max_avail)), 0.0, max_frame_f64);
-                const hard_cap: u32 = @min(
-                    self.max_frame_bits,
-                    @as(u32, @intFromFloat(cap_f64)),
-                );
+                const high_f64 = std.math.clamp(@round(available_bits + high_allow), 64.0, max_frame_f64);
+                const low_f64 = std.math.clamp(@round(available_bits - low_allow), 0.0, high_f64);
 
                 return .{
                     .threshold_scale = self.base_threshold_scale,
-                    .target_bits = @intFromFloat(@round(target)),
-                    .max_bits = hard_cap,
+                    .low_bits = @intFromFloat(low_f64),
+                    .high_bits = @intFromFloat(high_f64),
+                    .max_bits = self.max_frame_bits,
                 };
             },
         }
@@ -278,16 +299,27 @@ pub const RateController = struct {
 };
 
 test "bandwidth policy matches expected cutoffs across canonical rates and bitrates" {
-    const cfg_128 = try (config.Config{
+    const cfg_48k_128 = try (config.Config{
         .sample_rate = 48000,
         .channels = 2,
         .bitrate_mode = .cbr,
         .bitrate_bps = 128_000,
     }).validate();
-    const pol_128 = bandwidthPolicyForConfig(cfg_128);
-    try std.testing.expectEqual(@as(u8, 42), pol_128.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 12), pol_128.short_max_sfb);
-    try std.testing.expect(!pol_128.prefer_kbd);
+    const pol_48k_128 = bandwidthPolicyForConfig(cfg_48k_128);
+    try std.testing.expectEqual(@as(u8, 46), pol_48k_128.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_48k_128.short_max_sfb);
+    try std.testing.expect(!pol_48k_128.prefer_kbd);
+
+    const cfg_44k_128 = try (config.Config{
+        .sample_rate = 44100,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 128_000,
+    }).validate();
+    const pol_44k_128 = bandwidthPolicyForConfig(cfg_44k_128);
+    try std.testing.expectEqual(@as(u8, 48), pol_44k_128.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 14), pol_44k_128.short_max_sfb);
+    try std.testing.expect(!pol_44k_128.prefer_kbd);
 
     const cfg_64 = try (config.Config{
         .sample_rate = 48000,
@@ -297,7 +329,17 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     }).validate();
     const pol_64 = bandwidthPolicyForConfig(cfg_64);
     try std.testing.expectEqual(@as(u8, 38), pol_64.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 11), pol_64.short_max_sfb);
     try std.testing.expect(pol_64.prefer_kbd);
+
+    const cfg_mono_64 = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 1,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 64_000,
+    }).validate();
+    const pol_mono_64 = bandwidthPolicyForConfig(cfg_mono_64);
+    try std.testing.expect(pol_mono_64.long_max_sfb < pol_48k_128.long_max_sfb);
 
     const cfg_tvbr = try (config.Config{
         .sample_rate = 44100,
@@ -306,10 +348,30 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .vbr_quality = 91,
     }).validate();
     const pol_tvbr = bandwidthPolicyForConfig(cfg_tvbr);
-    try std.testing.expect(pol_tvbr.long_max_sfb >= 46);
+    try std.testing.expectEqual(@as(u8, 48), pol_tvbr.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 14), pol_tvbr.short_max_sfb);
 }
 
-test "RateController tracks bit reservoir and converges average bitrate in CBR/ABR" {
+test "RateController excludes LFE from effective channels and ISO max_frame_bits on 5.1" {
+    const cfg_5_1 = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 6,
+        .channel_layout = .ch_5_1,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 320_000,
+    }).validate();
+    try std.testing.expectEqual(@as(u8, 5), cfg_5_1.effectiveChannels());
+
+    const rc = RateController.init(cfg_5_1);
+    try std.testing.expectEqual(@as(u8, 5), rc.effective_channels);
+    try std.testing.expectEqual(@as(u32, 64_000), rc.policy.effective_per_ch_bps);
+    try std.testing.expect(rc.max_frame_bits <= 5 * max_bits_per_channel);
+    try std.testing.expectEqual(@as(u32, 5 * max_bits_per_channel - 32), rc.max_frame_bits);
+    try std.testing.expectEqual(@as(u8, 46), rc.policy.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), rc.policy.short_max_sfb);
+}
+
+test "RateController tracks bit reservoir acceptance band and converges average bitrate in CBR/ABR" {
     const cfg = try (config.Config{
         .sample_rate = 48000,
         .channels = 2,
@@ -317,13 +379,27 @@ test "RateController tracks bit reservoir and converges average bitrate in CBR/A
         .bitrate_bps = 128_000,
     }).validate();
     var rc = RateController.init(cfg);
-    for (0..50) |i| {
-        const budget = rc.planFrame(if (i % 7 == 0) 2400.0 else 1600.0, i % 7 == 0);
-        try std.testing.expect(budget.target_bits != null);
-        try std.testing.expect(budget.target_bits.? <= budget.max_bits);
-        rc.recordFrameBits(budget.target_bits.?);
+    // Initialized 90% full of full ISO reservoir capacity.
+    try std.testing.expectApproxEqRel(rc.max_reservoir_bits * 0.90, rc.reservoir_bits, 1e-6);
+
+    // Short blocks receive wider upper allowance than long blocks at the same reservoir level.
+    const long_b = rc.planFrame(1600.0, false);
+    const short_b = rc.planFrame(2400.0, true);
+    try std.testing.expect(short_b.high_bits.? > long_b.high_bits.?);
+
+    for (0..80) |i| {
+        const is_short = (i % 7 == 0);
+        const budget = rc.planFrame(if (is_short) 2400.0 else 1600.0, is_short);
+        try std.testing.expect(budget.low_bits != null and budget.high_bits != null);
+        try std.testing.expect(budget.low_bits.? <= budget.high_bits.?);
+        try std.testing.expect(budget.high_bits.? <= budget.max_bits);
+
+        const raw_demand: u32 = if (is_short) 4200 else 2500;
+        const coded = std.math.clamp(raw_demand, budget.low_bits.?, budget.high_bits.?);
+        const fill = rc.cbrFillBitsNeeded(coded);
+        rc.recordFrameBits(coded + fill);
     }
-    const avg_coded = @as(f64, @floatFromInt(rc.total_bits_coded)) / 50.0;
+    const avg_coded = @as(f64, @floatFromInt(rc.total_bits_coded)) / 80.0;
     const expected = 128_000.0 * 1024.0 / 48000.0;
     try std.testing.expectApproxEqRel(expected, avg_coded, 0.05);
 }
@@ -362,15 +438,17 @@ test "RateController computes CBR reservoir fill bits on quiet frames and preser
     try std.testing.expectEqual(@as(u32, 0), rc_abr.cbrFillBitsNeeded(48));
 
     // Multi-hour f64 accumulator precision (~3 hours at 48 kHz = 506,250 frames > f32 exact bit limit).
-    rc.reset();
-    rc.frames_coded = 506_250;
-    rc.total_bits_coded = @intFromFloat(@round(rc.avg_frame_bits * 506_250.0));
-    const budget = rc.planFrame(1800.0, false);
-    try std.testing.expect(budget.target_bits != null);
-    try std.testing.expect(budget.target_bits.? <= budget.max_bits);
+    rc_abr.reset();
+    rc_abr.frames_coded = 506_250;
+    rc_abr.total_bits_coded = @intFromFloat(@round(rc_abr.avg_frame_bits * 506_250.0));
+    const budget = rc_abr.planFrame(1800.0, false);
+    try std.testing.expect(budget.low_bits != null and budget.high_bits != null);
+    try std.testing.expect(budget.low_bits.? <= budget.high_bits.?);
+    try std.testing.expect(budget.high_bits.? <= budget.max_bits);
 
     // Non-finite PE must never panic in planFrame.
     const nan_budget = rc.planFrame(std.math.nan(f32), false);
-    try std.testing.expect(nan_budget.target_bits != null);
-    try std.testing.expect(nan_budget.target_bits.? <= nan_budget.max_bits);
+    try std.testing.expect(nan_budget.low_bits != null and nan_budget.high_bits != null);
+    try std.testing.expect(nan_budget.low_bits.? <= nan_budget.high_bits.?);
+    try std.testing.expect(nan_budget.high_bits.? <= nan_budget.max_bits);
 }

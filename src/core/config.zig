@@ -75,6 +75,14 @@ pub const ChannelLayout = enum(u8) {
         };
     }
 
+    /// Returns true if this channel layout includes a dedicated LFE channel.
+    pub fn hasLfe(self: ChannelLayout) bool {
+        return switch (self) {
+            .ch_5_1, .ch_6_1, .ch_7_1_b, .ch_7_1_rear => true,
+            else => false,
+        };
+    }
+
     /// MPEG-4 AudioSpecificConfig `channelConfiguration` field (0 indicates PCE).
     pub fn mpegChannelConfig(self: ChannelLayout) u4 {
         return switch (self) {
@@ -223,6 +231,11 @@ pub const ResolvedConfig = struct {
         };
     }
 
+    /// Number of full-bandwidth channels excluding LFE (ISO/IEC 14496-3 LFE contributes 0 to bit buffer).
+    pub fn effectiveChannels(self: ResolvedConfig) u8 {
+        return self.channels - (if (self.channel_layout.hasLfe()) @as(u8, 1) else @as(u8, 0));
+    }
+
     /// Upper bound on encoded AAC access unit size (ISO/IEC 14496-3: 6144 bits/ch + ADTS headroom).
     pub fn maxPacketBytes(self: ResolvedConfig) u32 {
         const raw_max: u32 = @as(u32, self.channels) * 768;
@@ -300,4 +313,26 @@ test "config validates all MPEG channel configs and rejects non-MPEG layouts" {
             (Config{ .channels = tc.ch, .channel_layout = tc.layout }).validate(),
         );
     }
+}
+
+test "config hasLfe and effectiveChannels exclude LFE for multichannel layouts" {
+    try std.testing.expect(!ChannelLayout.mono.hasLfe());
+    try std.testing.expect(!ChannelLayout.stereo.hasLfe());
+    try std.testing.expect(!ChannelLayout.ch_5_0.hasLfe());
+    try std.testing.expect(ChannelLayout.ch_5_1.hasLfe());
+    try std.testing.expect(ChannelLayout.ch_6_1.hasLfe());
+    try std.testing.expect(ChannelLayout.ch_7_1_b.hasLfe());
+    try std.testing.expect(ChannelLayout.ch_7_1_rear.hasLfe());
+
+    const res_stereo = try (Config{ .channels = 2, .channel_layout = .stereo }).validate();
+    try std.testing.expectEqual(@as(u8, 2), res_stereo.effectiveChannels());
+
+    const res_5_0 = try (Config{ .channels = 5, .channel_layout = .ch_5_0 }).validate();
+    try std.testing.expectEqual(@as(u8, 5), res_5_0.effectiveChannels());
+
+    const res_5_1 = try (Config{ .channels = 6, .channel_layout = .ch_5_1 }).validate();
+    try std.testing.expectEqual(@as(u8, 5), res_5_1.effectiveChannels());
+
+    const res_7_1 = try (Config{ .channels = 8, .channel_layout = .ch_7_1_b }).validate();
+    try std.testing.expectEqual(@as(u8, 7), res_7_1.effectiveChannels());
 }

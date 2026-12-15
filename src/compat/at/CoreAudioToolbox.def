@@ -1,10 +1,15 @@
 ; Explicit PE/COFF export table for slim CoreAudioToolbox.dll (qaac compatibility).
 EXPORTS
     ACMP4AACHighEfficiencyEncoderFactory
+    AudioCodecGetProperty
+    AudioCodecGetPropertyInfo
     AudioComponentCount
     AudioComponentFindNext
     AudioComponentGetDescription
     AudioComponentGetVersion
+    AudioComponentInstanceDispose
+    AudioComponentInstanceNew
+    AudioComponentRegister
     AudioConverterDispose
     AudioConverterFillComplexBuffer
     AudioConverterGetProperty
@@ -12,3 +17,4 @@ EXPORTS
     AudioConverterNew
     AudioConverterReset
     AudioConverterSetProperty
+    AudioFormatGetProperty

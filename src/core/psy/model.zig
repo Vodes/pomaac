@@ -354,7 +354,7 @@ pub const PsyModel = struct {
             const e_m = mdct_energy[dst];
             if (std.math.isFinite(e_m) and e_m > thr) {
                 const width_f: f32 = @floatFromInt(swb_offsets[dst + 1] - swb_offsets[dst]);
-                pe += width_f * @log2(e_m / thr);
+                pe += 0.5 * width_f * @log2(e_m / thr);
             }
         }
         self.prev_was_long[ch] = true;
@@ -451,7 +451,7 @@ pub const PsyModel = struct {
 
                 if (std.math.isFinite(group_e) and std.math.isFinite(group_thr) and group_e > group_thr and group_thr > 0.0) {
                     const lines_f: f32 = @floatFromInt((swb_offsets[b + 1] - swb_offsets[b]) * g_len);
-                    pe += lines_f * @log2(group_e / group_thr);
+                    pe += 0.5 * lines_f * @log2(group_e / group_thr);
                 }
             }
             win_base += g_len;

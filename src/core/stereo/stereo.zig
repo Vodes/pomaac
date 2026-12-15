@@ -254,13 +254,15 @@ pub fn applyJointStereo(
                 }
             }
 
-            // 2. Perceptual M/S bit-demand comparison with exact noise-budget split.
-            //    Decoder reconstructs L = M + S, R = M - S, so var(e_L) = var(e_M) + var(e_S).
-            //    Below 2 kHz enforce strict BMLD protection on panned bands (`min(thr_L, thr_R)`),
-            //    while allowing gentle geometric averaging on well-balanced bands; above 2 kHz
-            //    allow averaging capped at `1.6 * min(thr_L, thr_R)`.
-            //    When one component (M or S) is below half the budget, allocate the remaining
-            //    headroom to the dominant component so mono/near-mono pays zero -3 dB penalty.
+            // 2. Perceptual M/S bit-demand comparison with smooth correlation-weighted
+            //    threshold scaling. Decoder reconstructs L = M + S, R = M - S, so
+            //    var(e_L) = var(e_M) + var(e_S). Below 2 kHz enforce strict BMLD protection
+            //    on panned bands (`min(thr_L, thr_R)`), while allowing gentle geometric
+            //    averaging on well-balanced bands; above 2 kHz allow averaging capped at
+            //    `1.6 * min(thr_L, thr_R)`.
+            //    Scale the shared M/S noise threshold smoothly by `1 / (1 + min_ms / (max_ms + 1))`
+            //    so correlated/mono-like bands retain nearly the full budget (0 dB penalty)
+            //    while uncorrelated bands (`e_m == e_s`) conserve exact L/R noise power (-3 dB).
             const max_e = @max(stats.e_l, stats.e_r);
             const close_balance = (max_e <= min_energy) or (@abs(stats.e_l - stats.e_r) < max_e * 0.5);
             const min_thr = @min(thr_l, thr_r);
@@ -274,17 +276,18 @@ pub fn applyJointStereo(
                     min_thr,
                 min_threshold,
             );
-            const t_budget_eff = @max(t_budget * thr_scale, min_threshold);
-            const half_budget: f64 = 0.5 * @as(f64, t_budget_eff);
-            var thr_m: f32 = 0.5 * t_budget;
-            var thr_s: f32 = 0.5 * t_budget;
-            if (stats.e_s < half_budget) {
-                thr_m = @max(t_budget - @as(f32, @floatCast(stats.e_s)) / thr_scale, 0.5 * t_budget);
-                thr_s = t_budget;
-            } else if (stats.e_m < half_budget) {
-                thr_s = @max(t_budget - @as(f32, @floatCast(stats.e_m)) / thr_scale, 0.5 * t_budget);
-                thr_m = t_budget;
-            }
+            const min_ms = @min(stats.e_m, stats.e_s);
+            const max_ms = @max(stats.e_m, stats.e_s);
+            const t_budget_f64: f64 = t_budget;
+            // Smoothly scale from 0.7071 (-1.5 dB) for correlated/mono-like bands
+            // to 0.5000 (-3.0 dB) for uncorrelated bands (`e_m == e_s`), preserving
+            // exact L/R noise power invariance while avoiding unnecessary bit inflation.
+            const ms_thr: f32 = @max(
+                @as(f32, @floatCast(t_budget_f64 * (0.70710678 / (1.0 + 0.41421356 * (min_ms / (max_ms + 1.0)))))),
+                min_threshold,
+            );
+            const thr_m = ms_thr;
+            const thr_s = ms_thr;
             thr_m_buf[idx] = thr_m;
             thr_s_buf[idx] = thr_s;
 

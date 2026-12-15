@@ -167,7 +167,7 @@ pub fn prepareChannel(
             const thr: f32 = if (std.math.isFinite(raw_thr)) @max(raw_thr, 1e-12) else 1e-12;
             // If the band's entire energy is below the masking threshold (or negligible),
             // zeroing the band is perceptually transparent and saves bits.
-            if (energy <= thr * 0.92 or peak_pow34 <= 1e-6) {
+            if (energy <= thr * 0.65 or peak_pow34 <= 1e-6) {
                 scratch.band_active[idx] = false;
                 scratch.base_sf[idx] = 255;
             } else {
@@ -687,7 +687,8 @@ const JointEvalCtx = struct {
 };
 
 /// Solves a single channel (SCE/LFE) or a set of channels jointly to meet
-/// `target_bits` (for CBR/ABR/CVBR) or `delta_sf = 0` capped by `max_bits` (for TVBR).
+/// the `[low_bits, high_bits]` acceptance band (for CBR/ABR/CVBR) or `delta_sf = 0`
+/// capped by `max_bits` (for TVBR).
 ///
 /// Uses a fast bracketed binary search over integer global `delta_sf` so all
 /// channels in a frame share a uniform perceptual SNR shift!
@@ -698,7 +699,8 @@ pub fn quantizeChannelsJoint(
     include_ics_info: []const bool,
     fixed_overhead_bits: u32,
     threshold_scale: f32,
-    target_bits: ?u32,
+    low_bits: ?u32,
+    high_bits: ?u32,
     max_bits: u32,
 ) u32 {
     std.debug.assert(channels.len == inputs.len);
@@ -727,62 +729,73 @@ pub fn quantizeChannelsJoint(
         .fixed_overhead_bits = fixed_overhead_bits,
     };
 
-    // 1. TVBR mode (`target_bits == null`): evaluate at `delta = 0`, only coarsen if > `max_bits`.
-    if (target_bits == null) {
-        const bits0 = ctx.eval(0);
+    // Evaluate psychoacoustic target at `delta = 0` first.
+    const bits0 = ctx.eval(0);
+
+    // 1. TVBR mode (`low_bits == null` or `high_bits == null`): accept `delta = 0`, only coarsen if > `max_bits`.
+    if (low_bits == null or high_bits == null) {
         if (bits0 <= max_bits) return bits0;
         return ctx.capToMaxBits(0, max_bits);
     }
 
-    // 2. Bitrate-targeted mode (`CBR` / `ABR` / `CVBR`):
-    // Find the smallest `delta_sf` (finest quantization) whose bit count fits within `goal`.
-    const goal = @min(target_bits.?, max_bits);
+    // 2. Bitrate-targeted acceptance-band mode (`CBR` / `ABR` / `CVBR`):
+    const upper = @min(high_bits.?, max_bits);
+    const lower = @min(low_bits.?, upper);
 
-    // Evaluate at `delta = 0` first to pick search direction quickly.
-    const bits0 = ctx.eval(0);
+    // Easy/normal frames that naturally land in `[lower, upper]` accept `delta = 0` immediately.
+    if (bits0 >= lower and bits0 <= upper) {
+        return bits0;
+    }
 
-    var lo: i32 = -64;
-    var hi: i32 = 255;
-
-    if (bits0 <= goal) {
-        // Under budget: search negative `delta` (finer quality) down to `-64` (or until bits > goal).
-        hi = 0;
-        lo = -8;
-        while (lo > -64) {
-            if (ctx.eval(lo) > goal) break;
-            hi = lo;
-            lo *= 2;
-        }
-        if (lo <= -64) lo = -64;
-    } else {
-        // Over budget: search positive `delta` (coarser quantization) up to `255`.
-        lo = 0;
-        hi = 8;
+    if (bits0 > upper) {
+        // Over upper bound: search positive `delta` (`1..255`) to bring bits `<= upper`.
+        var lo: i32 = 0;
+        var hi: i32 = 8;
         while (hi < 255) {
-            if (ctx.eval(hi) <= goal) break;
+            if (ctx.eval(hi) <= upper) break;
             lo = hi;
             hi = @min(hi * 2, 255);
         }
-    }
-
-    const chosen = ctx.searchDelta(lo, hi, goal);
-    var final_bits = ctx.eval(chosen);
-    if (final_bits > max_bits) {
-        return ctx.capToMaxBits(chosen, max_bits);
-    }
-
-    // One-step perceptual polish: if `chosen - 1` is still within `max_bits` and within 3% of `goal`,
-    // prefer the finer quantization to avoid wasting reservoir slack.
-    if (chosen > -64 and final_bits < goal) {
-        const finer_bits = ctx.eval(chosen - 1);
-        if (finer_bits <= max_bits and finer_bits <= goal + goal / 32) {
-            return finer_bits;
+        const chosen = ctx.searchDelta(lo, hi, upper);
+        const final_bits = ctx.eval(chosen);
+        if (final_bits > upper) {
+            return ctx.capToMaxBits(chosen, upper);
         }
-        // Restore `chosen`
-        final_bits = ctx.eval(chosen);
+        return final_bits;
     }
 
-    return final_bits;
+    // Under lower bound (`bits0 < lower`): search negative `delta` (`-64..0`) to raise quality
+    // toward `lower` (stopping before exceeding `upper`) rather than wasting bits on `ID_FIL`.
+    var hi: i32 = 0;
+    var lo: i32 = -4;
+    while (true) {
+        const b = ctx.eval(lo);
+        if (b >= lower) break;
+        hi = lo;
+        if (lo == -64) {
+            return b;
+        }
+        lo = @max(lo * 2, -64);
+    }
+    // Invariant: `eval(lo) >= lower`, `eval(hi) < lower`.
+    while (lo + 1 < hi) {
+        const mid = @divFloor(lo + hi, 2);
+        if (ctx.eval(mid) >= lower) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const bits_lo = ctx.eval(lo);
+    if (bits_lo <= upper) {
+        return bits_lo;
+    }
+    // A single -1 step jumped past `upper`; keep `hi` (`< lower <= upper`).
+    const bits_hi = ctx.eval(hi);
+    if (bits_hi <= upper) {
+        return bits_hi;
+    }
+    return ctx.capToMaxBits(hi, upper);
 }
 
 /// Deterministic hard-cap fallback: when even `delta_sf = 255` exceeds `max_bits`,
@@ -934,24 +947,28 @@ test "quantizeChannelsJoint hits bitrate budget and reconstructs high-SNR spectr
         }
     }.snr;
 
-    // 1. Target 1365 bits (~64 kbps mono @ 48 kHz) over 400 dense bins (~3.1 bits/bin)
-    const bits_64 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 1365, 6144);
-    try std.testing.expect(bits_64 <= 1450 and bits_64 >= 900);
+    // 1. Target band [1200, 1365] bits (~64 kbps mono @ 48 kHz) over 400 dense bins (~3.1 bits/bin)
+    const bits_64 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 1200, 1365, 6144);
+    try std.testing.expect(bits_64 <= 1365 and bits_64 >= 900);
     const snr_64 = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_64 > 14.0);
 
-    // 2. Target 2730 bits (~128 kbps mono @ 48 kHz): strictly higher SNR
-    const bits_128 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 2730, 6144);
-    try std.testing.expect(bits_128 <= 2850 and bits_128 > bits_64);
+    // 2. Target band [2600, 2730] bits (~128 kbps mono @ 48 kHz): strictly higher SNR
+    const bits_128 = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 2600, 2730, 6144);
+    try std.testing.expect(bits_128 <= 2730 and bits_128 > bits_64);
     const snr_128 = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_128 > snr_64 + 8.0);
     try std.testing.expect(snr_128 > 25.0);
 
-    // 3. TVBR mode (`target_bits = null`) meets 25 dB masking threshold directly
-    const bits_vbr = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, 6144);
+    // 3. TVBR mode (`low_bits = null, high_bits = null`) meets 25 dB masking threshold directly
+    const bits_vbr = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, 6144);
     try std.testing.expect(bits_vbr <= 6144);
     const snr_vbr = measureSnr(&spec, &ch, long_tbl.offsets);
     try std.testing.expect(snr_vbr > 24.5);
+
+    // 4. Wide acceptance band enclosing `bits_vbr` accepts `delta = 0` immediately without perturbation
+    const bits_band = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, bits_vbr -| 200, bits_vbr + 200, 6144);
+    try std.testing.expectEqual(bits_vbr, bits_band);
 }
 
 test "quantizeChannelAtOffset fixed-point loop maintains |delta| <= 60 when lifted bridge band zeros out" {
@@ -1046,12 +1063,12 @@ test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy s
     const incs = [_]bool{true};
     const tight_cap: u32 = 300;
 
-    // 1. TVBR mode (`target_bits == null`)
+    // 1. TVBR mode (`low_bits == null, high_bits == null`)
     {
         var ch: frame.ChannelStream = .{};
         var chs = [_]*frame.ChannelStream{&ch};
         var scs = [_]ChannelQuantScratch{.{}};
-        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, tight_cap);
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, null, null, tight_cap);
         try std.testing.expect(bits <= tight_cap);
         var buf: [256]u8 = undefined;
         var bw = bit_writer.BitWriter.init(&buf);
@@ -1059,12 +1076,12 @@ test "quantizeChannelsJoint enforces tight max_bits cap on extreme high-energy s
         try std.testing.expectEqual(@as(usize, bits - 10), bw.totalBitsWritten());
     }
 
-    // 2. CBR/ABR mode (`target_bits != null`)
+    // 2. CBR/ABR mode (`low_bits != null, high_bits != null`)
     {
         var ch: frame.ChannelStream = .{};
         var chs = [_]*frame.ChannelStream{&ch};
         var scs = [_]ChannelQuantScratch{.{}};
-        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 250, tight_cap);
+        const bits = quantizeChannelsJoint(&chs, &inps, &scs, &incs, 10, 1.0, 200, 250, tight_cap);
         try std.testing.expect(bits <= tight_cap);
         var buf: [256]u8 = undefined;
         var bw = bit_writer.BitWriter.init(&buf);

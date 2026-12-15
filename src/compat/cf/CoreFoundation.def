@@ -8,6 +8,7 @@ EXPORTS
     CFDataGetBytePtr
     CFDataGetLength
     CFDataGetTypeID
+    CFDictionaryApplyFunction
     CFDictionaryGetTypeID
     CFGetRetainCount
     CFGetTypeID
@@ -15,7 +16,9 @@ EXPORTS
     CFRelease
     CFRetain
     CFStringCreateWithCString
+    CFStringCreateWithCharacters
     CFStringGetCString
+    CFStringGetCharacters
     CFStringGetLength
     CFStringGetTypeID
     kCFBooleanFalse DATA

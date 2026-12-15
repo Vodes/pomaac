@@ -219,7 +219,10 @@ pub const Encoder = struct {
         var is_lfe: [max_channels]bool = @splat(false);
         for (layout_map.slice()) |elem| {
             switch (elem) {
-                .lfe => |l| is_lfe[l.ch] = true,
+                .lfe => |l| {
+                    is_lfe[l.ch] = true;
+                    workspace.prev_window_shape[l.ch] = .sine;
+                },
                 else => {},
             }
         }
@@ -253,6 +256,9 @@ pub const Encoder = struct {
         self.block_switcher.reset();
         self.rate_controller.reset();
         @memset(self.workspace.prev_window_shape, self.rate_controller.defaultWindowShape());
+        for (0..self.cfg.channels) |c| {
+            if (self.is_lfe[c]) self.workspace.prev_window_shape[c] = .sine;
+        }
         self.total_input_samples = 0;
         self.packets_emitted = 0;
         self.target_total_packets = null;
@@ -422,9 +428,12 @@ pub const Encoder = struct {
             seqs[0..ch],
             shapes[0..ch],
         );
-        // ISO/IEC 14496-3 §4.5.2.3.4: LFE channels always use ONLY_LONG_SEQUENCE.
+        // ISO/IEC 14496-3 §4.5.2.3.4: LFE channels always use ONLY_LONG_SEQUENCE and sine window shape.
         for (0..ch) |c| {
-            if (self.is_lfe[c]) seqs[c] = .only_long;
+            if (self.is_lfe[c]) {
+                seqs[c] = .only_long;
+                shapes[c] = .sine;
+            }
         }
 
         // 3. Window & forward MDCT/MDST per channel (long or 8x short).
@@ -727,7 +736,8 @@ pub const Encoder = struct {
             include_ics[0..ch],
             fixed_overhead,
             budget.threshold_scale,
-            budget.target_bits,
+            budget.low_bits,
+            budget.high_bits,
             budget.max_bits,
         );
 
@@ -1218,6 +1228,7 @@ test "streaming Encoder enforces ISO LFE 12-line and ONLY_LONG limits on 5.1" {
                     total_pkts += 1;
                     const lfe_stream = &enc.workspace.ch_streams[lfe_ch];
                     try std.testing.expectEqual(mdct.WindowSequence.only_long, lfe_stream.window_sequence);
+                    try std.testing.expectEqual(mdct.WindowShape.sine, lfe_stream.window_shape);
                     try std.testing.expect(!lfe_stream.tns.present);
                     try std.testing.expect(lfe_stream.max_sfb <= 3);
                     for (lfe_stream.quantized[0..12]) |q| {
@@ -1241,6 +1252,7 @@ test "streaming Encoder enforces ISO LFE 12-line and ONLY_LONG limits on 5.1" {
                 total_pkts += 1;
                 const lfe_stream = &enc.workspace.ch_streams[lfe_ch];
                 try std.testing.expectEqual(mdct.WindowSequence.only_long, lfe_stream.window_sequence);
+                try std.testing.expectEqual(mdct.WindowShape.sine, lfe_stream.window_shape);
                 try std.testing.expect(!lfe_stream.tns.present);
                 try std.testing.expect(lfe_stream.max_sfb <= 3);
                 for (lfe_stream.quantized[0..12]) |q| {
