@@ -11,8 +11,21 @@ const huffman = @import("huffman.zig");
 
 pub const max_quant_val: usize = @intCast(huffman.max_quantized_magnitude); // 8191
 pub const quant_magic: f32 = 0.4054;
+/// Exact MSE-optimal decision boundary for `0 -> 1`: `1 - (0.5)^(3/4) = 0.4053964425`.
+pub const mse_magic_zero: f32 = 0.4053964425;
 pub const sf_offset: i32 = 100;
 pub const sf_count: usize = 256;
+
+/// Branchless zero-division SIMD MSE-optimal rounding offset in `|X|^(3/4)` space.
+/// Exact (`0.40539644`, `0.471989`, `0.483281`) for `q = 0, 1, 2` and within `< 0.004`
+/// of exact MSE-optimal borders across `q = 3..8191` with zero divisions or gathers.
+pub inline fn mseMagicVec(comptime N: usize, scaled: @Vector(N, f32)) @Vector(N, f32) {
+    const F = @Vector(N, f32);
+    var m: F = @select(f32, scaled < @as(F, @splat(5.0)), @as(F, @splat(0.4893)), @as(F, @splat(0.4960)));
+    m = @select(f32, scaled < @as(F, @splat(3.0)), @as(F, @splat(0.483281)), m);
+    m = @select(f32, scaled < @as(F, @splat(2.0)), @as(F, @splat(0.471989)), m);
+    return @select(f32, scaled < @as(F, @splat(1.0)), @as(F, @splat(mse_magic_zero)), m);
+}
 
 /// `i^(4/3)` for `i in 0..8191`, generated at comptime.
 pub const pow43_table: [max_quant_val + 1]f32 = blk: {
@@ -57,18 +70,38 @@ pub inline fn pow34(abs_x: f32) f32 {
 }
 
 /// Computes the smallest legal scalefactor `sf in 0..255` such that a coefficient
-/// with `peak_pow34 = |X_max|^(3/4)` quantizes to `<= 8191`.
+/// with `peak_pow34 = |X_max|^(3/4)` quantizes to `<= 8191` under both standard
+/// (`0.4054`) and per-level MSE-optimal rounding (`<= 0.5`).
 pub fn minScalefactorForPeakPow34(peak_pow34: f32) u8 {
     if (!(peak_pow34 > 0.0)) return 0;
     if (!std.math.isFinite(peak_pow34)) return 255;
-    // Need: peak_pow34 * 2^(-3*(sf-100)/16) + quant_magic < 8192.0
-    // => (sf - 100) > (16/3) * log2(peak_pow34 / (8191.5 - quant_magic))
-    const limit: f32 = @as(f32, @floatFromInt(max_quant_val)) + 0.5 - quant_magic;
+    // Need: peak_pow34 * 2^(-3*(sf-100)/16) + 0.5 < 8192.0  =>  peak_pow34 * inv_gain < 8191.5
+    const limit: f32 = @as(f32, @floatFromInt(max_quant_val)) + 0.5;
     if (peak_pow34 * inv_gain_pow34_table[0] < limit) return 0;
     const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(peak_pow34 / limit);
     var sf: i32 = @intFromFloat(std.math.clamp(@ceil(sf_f), 0.0, 255.0));
     // Double-check against actual table multiplication to guard against rounding at the edge.
-    while (sf < 255 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + quant_magic) >= @as(f32, @floatFromInt(max_quant_val + 1))) {
+    while (sf < 255 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + 0.5) >= @as(f32, @floatFromInt(max_quant_val + 1))) {
+        sf += 1;
+    }
+    return @intCast(sf);
+}
+
+/// Computes the smallest scalefactor `sf in 0..256` at which a band with peak
+/// `peak_pow34` quantizes completely to zero (`scaled + mse_magic_zero < 1.0`).
+/// Returns `256` if even `sf = 255` produces a non-zero coefficient.
+pub fn zeroScalefactorForPeakPow34(peak_pow34: f32) u16 {
+    if (!(peak_pow34 > 0.0)) return 0;
+    if (!std.math.isFinite(peak_pow34)) return 256;
+    const zero_thresh: f32 = 1.0 - mse_magic_zero;
+    if (peak_pow34 * inv_gain_pow34_table[0] < zero_thresh) return 0;
+    const sf_f = @as(f32, @floatFromInt(sf_offset)) + (16.0 / 3.0) * @log2(peak_pow34 / zero_thresh);
+    if (!std.math.isFinite(sf_f) or sf_f >= 256.0) return 256;
+    var sf: i32 = @intFromFloat(std.math.clamp(@floor(sf_f), 0.0, 256.0));
+    while (sf > 0 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf - 1)] + mse_magic_zero) < 1.0) {
+        sf -= 1;
+    }
+    while (sf < 256 and (peak_pow34 * inv_gain_pow34_table[@intCast(sf)] + mse_magic_zero) >= 1.0) {
         sf += 1;
     }
     return @intCast(sf);
@@ -134,4 +167,25 @@ test "comptime quantizer LUTs satisfy round-trip and overflow-protection invaria
     try std.testing.expectEqual(@as(i16, 0), quantizeLine(std.math.inf(f32), false, 100));
     try std.testing.expectEqual(@as(i16, 8191), quantizeLine(1e30, false, 0));
     try std.testing.expectEqual(@as(i16, -8191), quantizeLine(1e30, true, 0));
+
+    // Verify branchless zero-division MSE border approximation accuracy across q = 0..63.
+    for (0..64) |q| {
+        const q0: f64 = @floatFromInt(q);
+        const q1: f64 = @floatFromInt(q + 1);
+        const mid = 0.5 * (q0 * std.math.cbrt(q0) + q1 * std.math.cbrt(q1));
+        const s = @sqrt(mid);
+        const exact_magic: f32 = @floatCast(q1 - s * @sqrt(s));
+        const border: f32 = @as(f32, @floatFromInt(q + 1)) - exact_magic;
+        const approx = mseMagicVec(1, @as(@Vector(1, f32), .{border}))[0];
+        const tol: f32 = if (q <= 2) 1e-4 else 4.5e-3;
+        try std.testing.expectApproxEqAbs(exact_magic, approx, tol);
+    }
+
+    // Verify zeroScalefactorForPeakPow34 boundary exactness and non-finite edge cases.
+    try std.testing.expectEqual(@as(u16, 0), zeroScalefactorForPeakPow34(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(u16, 256), zeroScalefactorForPeakPow34(std.math.inf(f32)));
+    const zsf = zeroScalefactorForPeakPow34(pow34(100.0));
+    try std.testing.expect(zsf > 0 and zsf < 256);
+    try std.testing.expectEqual(@as(i16, 0), quantizeLine(pow34(100.0), false, @intCast(zsf)));
+    try std.testing.expect(quantizeLine(pow34(100.0), false, @intCast(zsf - 1)) >= 1);
 }

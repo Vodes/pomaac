@@ -110,6 +110,128 @@ pub fn complexPowerVector(dst_power: []f32, re: []const f32, im: []const f32) vo
     }
 }
 
+/// Scalar reference Viterbi trellis transition step for scalefactor DP (`|delta| <= 60`):
+/// For each `o in 0..n_cur`, finds `op in 0..n_prev` with `|base + (o - op) * step| <= 60`
+/// minimizing `dpp[op] + lamsf[base + (o - op) * step + 60]`, then sets
+/// `dp[o] = node[o] + best_cost` and `bp[o] = best_op`.
+pub fn nmrTrellisStepScalar(
+    dp: []f32,
+    bp: []u8,
+    dpp: []const f32,
+    node: []const f32,
+    lamsf: *const [121]f32,
+    n_cur: usize,
+    n_prev: usize,
+    base: i32,
+    step: i32,
+) void {
+    std.debug.assert(step >= 1);
+    const mdiff: i32 = 60;
+    const big: f32 = std.math.floatMax(f32);
+    for (0..n_cur) |o| {
+        const edge: i32 = base + @as(i32, @intCast(o)) * step + mdiff;
+        // Require 0 <= edge - op * step <= 2*mdiff (120).
+        const op_lo_i: i32 = @max(@as(i32, 0), @divFloor(edge - 2 * mdiff + step - 1, step));
+        const op_hi_i: i32 = @min(@as(i32, @intCast(n_prev)) - 1, @divFloor(edge, step));
+        var best_c: f32 = big;
+        var best_op: usize = 0;
+        var found = false;
+        if (op_lo_i <= op_hi_i) {
+            var op: usize = @intCast(op_lo_i);
+            const op_end: usize = @intCast(op_hi_i + 1);
+            while (op < op_end) : (op += 1) {
+                const idx: usize = @intCast(edge - @as(i32, @intCast(op)) * step);
+                const c = dpp[op] + lamsf[idx];
+                if (c < best_c) {
+                    best_c = c;
+                    best_op = op;
+                    found = true;
+                }
+            }
+        }
+        bp[o] = @intCast(best_op);
+        dp[o] = if (found) node[o] + best_c else big;
+    }
+}
+
+/// Vectorized `@Vector(8, f32)` Viterbi trellis transition step for scalefactor DP.
+/// `lamsf_rev[j] = lamsf[120 - j]` enables unit-stride contiguous vector loads when `step == 1`.
+pub fn nmrTrellisStep(
+    dp: []f32,
+    bp: []u8,
+    dpp: []const f32,
+    node: []const f32,
+    lamsf: *const [121]f32,
+    lamsf_rev: *const [121]f32,
+    n_cur: usize,
+    n_prev: usize,
+    base: i32,
+    step: i32,
+) void {
+    std.debug.assert(step >= 1);
+    if (step != 1) {
+        nmrTrellisStepScalar(dp, bp, dpp, node, lamsf, n_cur, n_prev, base, step);
+        return;
+    }
+    const big: f32 = std.math.floatMax(f32);
+    const lane_offsets: @Vector(8, i32) = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    for (0..n_cur) |o| {
+        const edge: i32 = base + @as(i32, @intCast(o)) + 60;
+        const op_lo_i: i32 = @max(@as(i32, 0), edge - 120);
+        const op_hi_i: i32 = @min(@as(i32, @intCast(n_prev)) - 1, edge);
+        if (op_lo_i > op_hi_i) {
+            bp[o] = 0;
+            dp[o] = big;
+            continue;
+        }
+        var op: usize = @intCast(op_lo_i);
+        const op_end: usize = @intCast(op_hi_i + 1);
+        const rev_base: i32 = 120 - edge;
+
+        var best_v: F32x8 = @splat(big);
+        var best_idx_v: @Vector(8, i32) = @splat(0);
+        var any_vec = false;
+
+        while (op + 8 <= op_end) : (op += 8) {
+            const d_vec: F32x8 = dpp[op..][0..8].*;
+            const rev_off: usize = @intCast(rev_base + @as(i32, @intCast(op)));
+            const l_vec: F32x8 = lamsf_rev[rev_off..][0..8].*;
+            const c_vec = d_vec + l_vec;
+            const op_vec = @as(@Vector(8, i32), @splat(@intCast(op))) + lane_offsets;
+            const better = c_vec < best_v;
+            best_v = @select(f32, better, c_vec, best_v);
+            best_idx_v = @select(i32, better, op_vec, best_idx_v);
+            any_vec = true;
+        }
+
+        var best_c: f32 = big;
+        var best_op: usize = 0;
+        var found = false;
+        if (any_vec) {
+            const c_arr: [8]f32 = best_v;
+            const idx_arr: [8]i32 = best_idx_v;
+            for (0..8) |j| {
+                if (c_arr[j] < best_c or (c_arr[j] == best_c and found and @as(usize, @intCast(idx_arr[j])) < best_op)) {
+                    best_c = c_arr[j];
+                    best_op = @intCast(idx_arr[j]);
+                    found = true;
+                }
+            }
+        }
+        while (op < op_end) : (op += 1) {
+            const rev_off: usize = @intCast(rev_base + @as(i32, @intCast(op)));
+            const c = dpp[op] + lamsf_rev[rev_off];
+            if (c < best_c) {
+                best_c = c;
+                best_op = op;
+                found = true;
+            }
+        }
+        bp[o] = @intCast(best_op);
+        dp[o] = if (found) node[o] + best_c else big;
+    }
+}
+
 test "portable @Vector DSP kernels match scalar reference" {
     const n = 131; // Deliberately non-multiple of vec_len to test tail loop.
     var src: [n]f32 = undefined;
@@ -155,4 +277,33 @@ test "portable @Vector DSP kernels match scalar reference" {
     try std.testing.expectEqual(@as(f32, 0.0), clean[1]);
     try std.testing.expectEqual(@as(f32, 0.0), clean[2]);
     try std.testing.expectEqual(@as(f32, 0.0), clean[3]);
+
+    // Verify nmrTrellisStep matches scalar reference across step=1 and step=6.
+    var lamsf: [121]f32 = undefined;
+    var lamsf_rev: [121]f32 = undefined;
+    for (0..121) |k| {
+        const d: f32 = @floatFromInt(@as(i32, @intCast(k)) - 60);
+        lamsf[k] = 1.0 + 0.35 * @abs(d);
+    }
+    for (0..121) |k| lamsf_rev[k] = lamsf[120 - k];
+
+    var dpp: [24]f32 = undefined;
+    var node: [24]f32 = undefined;
+    for (0..24) |k| {
+        const kf: f32 = @floatFromInt(k);
+        dpp[k] = 5.0 + @sin(kf * 0.7) * 3.0;
+        node[k] = 2.0 + @cos(kf * 0.5) * 1.5;
+    }
+    var dp_s: [24]f32 = undefined;
+    var dp_v: [24]f32 = undefined;
+    var bp_s: [24]u8 = undefined;
+    var bp_v: [24]u8 = undefined;
+    for ([_]i32{ -55, -7, 0, 12, 52 }) |base| {
+        nmrTrellisStepScalar(&dp_s, &bp_s, &dpp, &node, &lamsf, 19, 21, base, 1);
+        nmrTrellisStep(&dp_v, &bp_v, &dpp, &node, &lamsf, &lamsf_rev, 19, 21, base, 1);
+        for (0..19) |o| {
+            try std.testing.expectApproxEqAbs(dp_s[o], dp_v[o], 1e-5);
+            try std.testing.expectEqual(bp_s[o], bp_v[o]);
+        }
+    }
 }

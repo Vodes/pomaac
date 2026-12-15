@@ -57,6 +57,7 @@ const Workspace = struct {
     /// Windowed analysis scratch (shared across channels sequentially).
     windowed_long: [mdct.long_window_len]f32 = @splat(0.0),
     windowed_short: [frame.max_short_windows][mdct.short_window_len]f32 = @splat(@splat(0.0)),
+    aux_long_mdct: [frame_samples_lc]f32 = @splat(0.0),
 
     /// Per-channel MDCT and MDST spectra.
     mdct_spec: [][frame_samples_lc]f32,
@@ -636,17 +637,21 @@ pub const Encoder = struct {
                     const mdst_l: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.left];
                     const mdst_r: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[p.right];
                     if (seqs[p.left] == .eight_short) {
+                        const aux_l = self.computeAuxLongMdct(p.left);
                         self.psy_model.prepareShortChannel(
                             p.left,
                             &self.workspace.mdct_spec[p.left],
                             mdst_l,
+                            aux_l,
                             short_tbl.offsets,
                             policy.short_max_sfb,
                         );
+                        const aux_r = self.computeAuxLongMdct(p.right);
                         self.psy_model.prepareShortChannel(
                             p.right,
                             &self.workspace.mdct_spec[p.right],
                             mdst_r,
+                            aux_r,
                             short_tbl.offsets,
                             policy.short_max_sfb,
                         );
@@ -674,6 +679,13 @@ pub const Encoder = struct {
                             policy.short_max_sfb,
                             &self.workspace.thresholds[p.right],
                         );
+                        if (!self.cfg.fast) {
+                            psy.heuristics.applyStereoCrossTalkFloor(
+                                &self.workspace.thresholds[p.left],
+                                &self.workspace.thresholds[p.right],
+                                grp.num_groups * policy.short_max_sfb,
+                            );
+                        }
                     } else {
                         total_pe += self.psy_model.analyzeLong(
                             p.left,
@@ -691,8 +703,34 @@ pub const Encoder = struct {
                             policy.long_max_sfb,
                             &self.workspace.thresholds[p.right],
                         );
+                        if (!self.cfg.fast) {
+                            psy.heuristics.applyStereoCrossTalkFloor(
+                                &self.workspace.thresholds[p.left],
+                                &self.workspace.thresholds[p.right],
+                                policy.long_max_sfb,
+                            );
+                        }
                     }
                 },
+            }
+        }
+
+        // Multichannel (5.1/7.1) surround inter-channel masking floor across long-block non-LFE channels.
+        if (!self.cfg.fast and self.cfg.channels >= 4) {
+            var long_chs: [max_channels]usize = undefined;
+            var n_long: usize = 0;
+            for (0..self.cfg.channels) |c| {
+                if (!self.is_lfe[c] and seqs[c] != .eight_short) {
+                    long_chs[n_long] = c;
+                    n_long += 1;
+                }
+            }
+            if (n_long >= 2) {
+                psy.heuristics.applySurroundCrossTalkFloor(
+                    self.workspace.thresholds,
+                    long_chs[0..n_long],
+                    policy.long_max_sfb,
+                );
             }
         }
 
@@ -788,6 +826,8 @@ pub const Encoder = struct {
                 .thresholds = &self.workspace.thresholds[c],
                 .swb_offsets = if (is_short) short_tbl.offsets else long_tbl.offsets,
                 .max_sfb = if (self.is_lfe[c]) self.lfe_max_sfb else if (is_short) policy.short_max_sfb else policy.long_max_sfb,
+                .sample_rate = self.cfg.sample_rate,
+                .per_ch_bps = policy.effective_per_ch_bps,
             };
         }
 
@@ -913,6 +953,20 @@ pub const Encoder = struct {
         return @intCast(long_tbl.num_sfb);
     }
 
+    fn computeAuxLongMdct(self: *Encoder, c: usize) ?*const [1024]f32 {
+        if (self.cfg.fast) return null;
+        mdct.buildLongAnalysisInput(
+            &self.workspace.prev_hop[c],
+            &self.workspace.curr_hop[c],
+            .sine,
+            .sine,
+            .only_long,
+            &self.workspace.windowed_long,
+        );
+        self.filterbank.forwardLong(&self.workspace.windowed_long, &self.workspace.aux_long_mdct, null);
+        return &self.workspace.aux_long_mdct;
+    }
+
     fn analyzeSingleChannel(
         self: *Encoder,
         c: usize,
@@ -923,10 +977,12 @@ pub const Encoder = struct {
     ) f32 {
         const mdst: ?*const [1024]f32 = if (self.cfg.fast) null else &self.workspace.mdst_spec[c];
         if (seq == .eight_short) {
+            const aux_long = self.computeAuxLongMdct(c);
             self.psy_model.prepareShortChannel(
                 c,
                 &self.workspace.mdct_spec[c],
                 mdst,
+                aux_long,
                 short_offsets,
                 policy.short_max_sfb,
             );
