@@ -7,6 +7,7 @@
 const std = @import("std");
 const pffft = @import("../fft/pffft.zig");
 const window_tables = @import("../tables/window.zig");
+const simd = @import("../simd/ops.zig");
 
 pub const long_block_len: usize = 1024;
 pub const long_window_len: usize = 2048;
@@ -32,28 +33,49 @@ pub const WindowShape = enum(u1) {
     kbd = 1,
 };
 
-const Twiddle = struct {
-    re: f32,
-    im: f32,
-};
+fn TwiddleTable(comptime n: usize) type {
+    const q = n / 4;
+    return struct {
+        re: [q]f32,
+        im: [q]f32,
+        rev_re: [q]f32,
+        rev_im: [q]f32,
+        re_x2: [q]f32,
+        im_x2: [q]f32,
+        rev_re_x2: [q]f32,
+        rev_im_x2: [q]f32,
+    };
+}
 
-fn makeTwiddles(comptime n: usize) [n / 2]Twiddle {
+fn makeTwiddles(comptime n: usize) TwiddleTable(n) {
     @setEvalBranchQuota(n * 32);
     const m = n / 2;
-    var out: [m]Twiddle = undefined;
+    const q = n / 4;
+    var raw_re: [m]f32 = undefined;
+    var raw_im: [m]f32 = undefined;
     const denom: f64 = @floatFromInt(8 * n);
     for (0..m) |k| {
         const theta = std.math.pi * @as(f64, @floatFromInt(8 * k + 1)) / denom;
-        out[k] = .{
-            .re = @floatCast(@cos(theta)),
-            .im = @floatCast(@sin(theta)),
-        };
+        raw_re[k] = @floatCast(@cos(theta));
+        raw_im[k] = @floatCast(@sin(theta));
+    }
+
+    var out: TwiddleTable(n) = undefined;
+    for (0..q) |j| {
+        out.re[j] = raw_re[j];
+        out.im[j] = raw_im[j];
+        out.rev_re[j] = raw_re[m - 1 - j];
+        out.rev_im[j] = raw_im[m - 1 - j];
+        out.re_x2[j] = 2.0 * raw_re[j];
+        out.im_x2[j] = 2.0 * raw_im[j];
+        out.rev_re_x2[j] = 2.0 * raw_re[m - 1 - j];
+        out.rev_im_x2[j] = 2.0 * raw_im[m - 1 - j];
     }
     return out;
 }
 
-const twiddles_long: [long_block_len / 2]Twiddle = makeTwiddles(long_block_len);
-const twiddles_short: [short_block_len / 2]Twiddle = makeTwiddles(short_block_len);
+const twiddles_long: TwiddleTable(long_block_len) = makeTwiddles(long_block_len);
+const twiddles_short: TwiddleTable(short_block_len) = makeTwiddles(short_block_len);
 
 fn longHalfWindow(shape: WindowShape) *const [long_block_len]f32 {
     return switch (shape) {
@@ -62,10 +84,24 @@ fn longHalfWindow(shape: WindowShape) *const [long_block_len]f32 {
     };
 }
 
+fn longHalfWindowRev(shape: WindowShape) *const [long_block_len]f32 {
+    return switch (shape) {
+        .sine => &window_tables.sine_long_half_rev,
+        .kbd => &window_tables.kbd_long_half_rev,
+    };
+}
+
 fn shortHalfWindow(shape: WindowShape) *const [short_block_len]f32 {
     return switch (shape) {
         .sine => &window_tables.sine_short_half,
         .kbd => &window_tables.kbd_short_half,
+    };
+}
+
+fn shortHalfWindowRev(shape: WindowShape) *const [short_block_len]f32 {
+    return switch (shape) {
+        .sine => &window_tables.sine_short_half_rev,
+        .kbd => &window_tables.kbd_short_half_rev,
     };
 }
 
@@ -80,42 +116,37 @@ pub fn buildLongAnalysisInput(
     out: *[long_window_len]f32,
 ) void {
     const prev_long = longHalfWindow(prev_shape);
-    const curr_long = longHalfWindow(curr_shape);
+    const curr_long_rev = longHalfWindowRev(curr_shape);
     const prev_short = shortHalfWindow(prev_shape);
-    const curr_short = shortHalfWindow(curr_shape);
+    const curr_short_rev = shortHalfWindowRev(curr_shape);
 
     switch (sequence) {
         .only_long, .eight_short => {
-            for (0..long_block_len) |i| {
-                out[i] = previous[i] * prev_long[i];
-                out[long_block_len + i] = current[i] * curr_long[long_block_len - 1 - i];
-            }
+            simd.mulWindowVector(out[0..long_block_len], previous, prev_long);
+            simd.mulWindowVector(out[long_block_len..long_window_len], current, curr_long_rev);
         },
         .long_start => {
-            for (0..long_block_len) |i| {
-                out[i] = previous[i] * prev_long[i];
-            }
-            for (0..short_context_offset) |i| {
-                out[long_block_len + i] = current[i];
-            }
-            for (0..short_block_len) |i| {
-                out[long_block_len + short_context_offset + i] =
-                    current[short_context_offset + i] * curr_short[short_block_len - 1 - i];
-            }
+            simd.mulWindowVector(out[0..long_block_len], previous, prev_long);
+            @memcpy(out[long_block_len .. long_block_len + short_context_offset], current[0..short_context_offset]);
+            simd.mulWindowVector(
+                out[long_block_len + short_context_offset .. long_block_len + short_context_offset + short_block_len],
+                current[short_context_offset .. short_context_offset + short_block_len],
+                curr_short_rev,
+            );
             @memset(out[long_block_len + short_context_offset + short_block_len ..], 0.0);
         },
         .long_stop => {
             @memset(out[0..short_context_offset], 0.0);
-            for (0..short_block_len) |i| {
-                out[short_context_offset + i] =
-                    previous[short_context_offset + i] * prev_short[i];
-            }
-            for (short_context_offset + short_block_len..long_block_len) |i| {
-                out[i] = previous[i];
-            }
-            for (0..long_block_len) |i| {
-                out[long_block_len + i] = current[i] * curr_long[long_block_len - 1 - i];
-            }
+            simd.mulWindowVector(
+                out[short_context_offset .. short_context_offset + short_block_len],
+                previous[short_context_offset .. short_context_offset + short_block_len],
+                prev_short,
+            );
+            @memcpy(
+                out[short_context_offset + short_block_len .. long_block_len],
+                previous[short_context_offset + short_block_len .. long_block_len],
+            );
+            simd.mulWindowVector(out[long_block_len..long_window_len], current, curr_long_rev);
         },
     }
 }
@@ -136,15 +167,17 @@ pub fn buildShortAnalysisInputs(
 
     const prev_short = shortHalfWindow(prev_shape);
     const curr_short = shortHalfWindow(curr_shape);
+    const curr_short_rev = shortHalfWindowRev(curr_shape);
 
     for (0..short_blocks_per_frame) |w| {
         const start = w * short_block_len;
         const rising = if (w == 0) prev_short else curr_short;
-        for (0..short_block_len) |i| {
-            out[w][i] = context[start + i] * rising[i];
-            out[w][short_block_len + i] =
-                context[start + short_block_len + i] * curr_short[short_block_len - 1 - i];
-        }
+        simd.mulWindowVector(out[w][0..short_block_len], context[start .. start + short_block_len], rising);
+        simd.mulWindowVector(
+            out[w][short_block_len..short_window_len],
+            context[start + short_block_len .. start + short_window_len],
+            curr_short_rev,
+        );
     }
 }
 
@@ -204,109 +237,133 @@ pub const Filterbank = struct {
         self: *Filterbank,
         comptime n: usize,
         plan: *pffft.Plan,
-        twiddles: *const [n / 2]Twiddle,
+        twiddles: *const TwiddleTable(n),
         input: *const [2 * n]f32,
         mdct_out: *[n]f32,
         mdst_out: ?*[n]f32,
     ) void {
         const m = n / 2;
-        const scale: f32 = 2.0;
+        const q = n / 4;
+        comptime std.debug.assert(q % 4 == 0);
         const u = input[0..n];
         const v = input[n .. 2 * n];
 
-        // 1. Fold 2*N real samples into M = N/2 interleaved complex values for MDCT.
-        for (0..n / 4) |j| {
-            const a = u[m - 1 - 2 * j];
-            const b = u[m - 2 - 2 * j];
-            const c = u[m + 2 * j];
-            const d = u[m + 1 + 2 * j];
-            const va = v[m - 1 - 2 * j];
-            const vb = v[m - 2 - 2 * j];
-            const vc = v[m + 2 * j];
-            const vd = v[m + 1 + 2 * j];
+        // 1. Fold 2*N real samples into M = N/2 interleaved complex values for MDCT (4 pairs/iter).
+        var j: usize = 0;
+        while (j < q) : (j += 4) {
+            const u_lo: simd.F32x8 = u[m - 8 - 2 * j ..][0..8].*;
+            const u_hi: simd.F32x8 = u[m + 2 * j ..][0..8].*;
+            const v_lo: simd.F32x8 = v[m - 8 - 2 * j ..][0..8].*;
+            const v_hi: simd.F32x8 = v[m + 2 * j ..][0..8].*;
 
-            const w18 = scale * twiddles[j].im;
-            const w19 = scale * twiddles[j].re;
-            const w21 = scale * twiddles[m - 1 - j].im;
-            const w17 = scale * twiddles[m - 1 - j].re;
+            const a: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 7, 5, 3, 1 });
+            const b: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 6, 4, 2, 0 });
+            const c: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 0, 2, 4, 6 });
+            const d: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 1, 3, 5, 7 });
+            const va: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 7, 5, 3, 1 });
+            const vb: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 6, 4, 2, 0 });
+            const vc: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 0, 2, 4, 6 });
+            const vd: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 1, 3, 5, 7 });
+
+            const w18: simd.F32x4 = twiddles.im_x2[j..][0..4].*;
+            const w19: simd.F32x4 = twiddles.re_x2[j..][0..4].*;
+            const w21: simd.F32x4 = twiddles.rev_im_x2[j..][0..4].*;
+            const w17: simd.F32x4 = twiddles.rev_re_x2[j..][0..4].*;
 
             const e13 = a - c;
-            const e15 = -va - vc;
+            const e15 = -(va + vc);
             const e16 = b - d;
-            const e14 = -vb - vd;
+            const e14 = -(vb + vd);
 
-            const idx0 = 2 * j;
-            const idx1 = 2 * (m - 1 - j);
-            self.fft_in[idx0] = e13 * w18 + e15 * w19;
-            self.fft_in[idx0 + 1] = e13 * w19 - e15 * w18;
-            self.fft_in[idx1] = e14 * w21 + e16 * w17;
-            self.fft_in[idx1 + 1] = e14 * w17 - e16 * w21;
+            const re0 = @mulAdd(simd.F32x4, e13, w18, e15 * w19);
+            const im0 = @mulAdd(simd.F32x4, e13, w19, -(e15 * w18));
+            const re1 = @mulAdd(simd.F32x4, e14, w21, e16 * w17);
+            const im1 = @mulAdd(simd.F32x4, e14, w17, -(e16 * w21));
+
+            self.fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
+            self.fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
         }
 
         plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
-        postRotate(n, twiddles, self.fft_out[0..n], mdct_out);
+        postRotate(n, false, twiddles, self.fft_out[0..n], mdct_out);
 
         // 2. Optional MDST via second fold using the same twiddles and FFT plan.
         if (mdst_out) |dst| {
-            for (0..n / 4) |j| {
-                const a = u[m - 1 - 2 * j];
-                const b = u[m - 2 - 2 * j];
-                const c = u[m + 2 * j];
-                const d = u[m + 1 + 2 * j];
-                const va = v[m - 1 - 2 * j];
-                const vb = v[m - 2 - 2 * j];
-                const vc = v[m + 2 * j];
-                const vd = v[m + 1 + 2 * j];
+            j = 0;
+            while (j < q) : (j += 4) {
+                const u_lo: simd.F32x8 = u[m - 8 - 2 * j ..][0..8].*;
+                const u_hi: simd.F32x8 = u[m + 2 * j ..][0..8].*;
+                const v_lo: simd.F32x8 = v[m - 8 - 2 * j ..][0..8].*;
+                const v_hi: simd.F32x8 = v[m + 2 * j ..][0..8].*;
 
-                const w18 = scale * twiddles[j].im;
-                const w19 = scale * twiddles[j].re;
-                const w21 = scale * twiddles[m - 1 - j].im;
-                const w17 = scale * twiddles[m - 1 - j].re;
+                const a: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 7, 5, 3, 1 });
+                const b: simd.F32x4 = @shuffle(f32, u_lo, undefined, [4]i32{ 6, 4, 2, 0 });
+                const c: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 0, 2, 4, 6 });
+                const d: simd.F32x4 = @shuffle(f32, u_hi, undefined, [4]i32{ 1, 3, 5, 7 });
+                const va: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 7, 5, 3, 1 });
+                const vb: simd.F32x4 = @shuffle(f32, v_lo, undefined, [4]i32{ 6, 4, 2, 0 });
+                const vc: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 0, 2, 4, 6 });
+                const vd: simd.F32x4 = @shuffle(f32, v_hi, undefined, [4]i32{ 1, 3, 5, 7 });
 
-                const e20 = -a - c;
+                const w18: simd.F32x4 = twiddles.im_x2[j..][0..4].*;
+                const w19: simd.F32x4 = twiddles.re_x2[j..][0..4].*;
+                const w21: simd.F32x4 = twiddles.rev_im_x2[j..][0..4].*;
+                const w17: simd.F32x4 = twiddles.rev_re_x2[j..][0..4].*;
+
+                const e20 = -(a + c);
                 const e21 = vc - va;
-                const e22 = -b - d;
+                const e22 = -(b + d);
                 const e23 = vd - vb;
 
-                const idx0 = 2 * j;
-                const idx1 = 2 * (m - 1 - j);
-                self.fft_in[idx0] = e21 * w18 + e20 * w19;
-                self.fft_in[idx0 + 1] = e21 * w19 - e20 * w18;
-                self.fft_in[idx1] = e22 * w21 + e23 * w17;
-                self.fft_in[idx1 + 1] = e22 * w17 - e23 * w21;
+                const re0 = @mulAdd(simd.F32x4, e21, w18, e20 * w19);
+                const im0 = @mulAdd(simd.F32x4, e21, w19, -(e20 * w18));
+                const re1 = @mulAdd(simd.F32x4, e22, w21, e23 * w17);
+                const im1 = @mulAdd(simd.F32x4, e22, w17, -(e23 * w21));
+
+                self.fft_in[2 * j ..][0..8].* = @shuffle(f32, re0, im0, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
+                self.fft_in[2 * (m - 4 - j) ..][0..8].* = @shuffle(f32, re1, im1, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
             }
 
             plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
-            postRotate(n, twiddles, self.fft_out[0..n], dst);
-            var i: usize = 0;
-            while (i < n) : (i += 2) {
-                dst[i] = -dst[i];
-            }
+            postRotate(n, true, twiddles, self.fft_out[0..n], dst);
         }
     }
 
     fn postRotate(
         comptime n: usize,
-        twiddles: *const [n / 2]Twiddle,
+        comptime negate_even: bool,
+        twiddles: *const TwiddleTable(n),
         fft_out: *const [n]f32,
         dst: *[n]f32,
     ) void {
         const m = n / 2;
-        for (0..n / 4) |i| {
-            const p0 = twiddles[i].re;
-            const p1 = twiddles[i].im;
-            const q0 = twiddles[m - 1 - i].re;
-            const q1 = twiddles[m - 1 - i].im;
+        const q = n / 4;
+        var i: usize = 0;
+        while (i < q) : (i += 4) {
+            const p0: simd.F32x4 = twiddles.re[i..][0..4].*;
+            const p1: simd.F32x4 = twiddles.im[i..][0..4].*;
+            const q0: simd.F32x4 = twiddles.rev_re[i..][0..4].*;
+            const q1: simd.F32x4 = twiddles.rev_im[i..][0..4].*;
 
-            const re0 = fft_out[2 * i];
-            const im0 = fft_out[2 * i + 1];
-            const re1 = fft_out[2 * (m - 1 - i)];
-            const im1 = fft_out[2 * (m - 1 - i) + 1];
+            const f0: simd.F32x8 = fft_out[2 * i ..][0..8].*;
+            const f1: simd.F32x8 = fft_out[2 * (m - 4 - i) ..][0..8].*;
+            const re0: simd.F32x4 = @shuffle(f32, f0, undefined, [4]i32{ 0, 2, 4, 6 });
+            const im0: simd.F32x4 = @shuffle(f32, f0, undefined, [4]i32{ 1, 3, 5, 7 });
+            const re1: simd.F32x4 = @shuffle(f32, f1, undefined, [4]i32{ 6, 4, 2, 0 });
+            const im1: simd.F32x4 = @shuffle(f32, f1, undefined, [4]i32{ 7, 5, 3, 1 });
 
-            dst[2 * i] = p1 * im0 + p0 * re0;
-            dst[n - 1 - 2 * i] = p1 * re0 - p0 * im0;
-            dst[2 * i + 1] = q1 * re1 - q0 * im1;
-            dst[n - 2 - 2 * i] = q1 * im1 + q0 * re1;
+            var even_lo = @mulAdd(simd.F32x4, p1, im0, p0 * re0);
+            const odd_lo = @mulAdd(simd.F32x4, q1, re1, -(q0 * im1));
+            const odd_hi = @mulAdd(simd.F32x4, p1, re0, -(p0 * im0));
+            var even_hi = @mulAdd(simd.F32x4, q1, im1, q0 * re1);
+
+            if (negate_even) {
+                even_lo = -even_lo;
+                even_hi = -even_hi;
+            }
+
+            dst[2 * i ..][0..8].* = @shuffle(f32, even_lo, odd_lo, [8]i32{ 0, -1, 1, -2, 2, -3, 3, -4 });
+            dst[n - 8 - 2 * i ..][0..8].* = @shuffle(f32, even_hi, odd_hi, [8]i32{ 3, -4, 2, -3, 1, -2, 0, -1 });
         }
     }
 };

@@ -5,6 +5,7 @@
 const std = @import("std");
 const frame = @import("../bitstream/frame.zig");
 const tns = @import("../tns/tns.zig");
+const simd = @import("../simd/ops.zig");
 
 /// Maximum per-channel bitrate (bps) at which Intensity Stereo is permitted.
 /// Higher bitrates (>= 56 kbps/ch) stay pure M/S or L/R for spatial transparency.
@@ -392,6 +393,13 @@ fn computeBandStats(
     start: usize,
     end: usize,
 ) BandStats {
+    var e_l_v: simd.F64x4 = @splat(0.0);
+    var e_r_v: simd.F64x4 = @splat(0.0);
+    var e_m_v: simd.F64x4 = @splat(0.0);
+    var e_s_v: simd.F64x4 = @splat(0.0);
+    var dot_v: simd.F64x4 = @splat(0.0);
+    const half_v: simd.F64x4 = @splat(0.5);
+
     var e_l: f64 = 0.0;
     var e_r: f64 = 0.0;
     var e_m: f64 = 0.0;
@@ -400,7 +408,21 @@ fn computeBandStats(
 
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
+        var k: usize = start;
+        while (k + 4 <= end) : (k += 4) {
+            const lf: simd.F32x4 = left_spec[base + k ..][0..4].*;
+            const rf: simd.F32x4 = right_spec[base + k ..][0..4].*;
+            const l: simd.F64x4 = @floatCast(lf);
+            const r: simd.F64x4 = @floatCast(rf);
+            const m = half_v * (l + r);
+            const s = half_v * (l - r);
+            e_l_v = @mulAdd(simd.F64x4, l, l, e_l_v);
+            e_r_v = @mulAdd(simd.F64x4, r, r, e_r_v);
+            e_m_v = @mulAdd(simd.F64x4, m, m, e_m_v);
+            e_s_v = @mulAdd(simd.F64x4, s, s, e_s_v);
+            dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
+        }
+        while (k < end) : (k += 1) {
             const l: f64 = left_spec[base + k];
             const r: f64 = right_spec[base + k];
             const m = 0.5 * (l + r);
@@ -414,11 +436,11 @@ fn computeBandStats(
     }
 
     return .{
-        .e_l = e_l,
-        .e_r = e_r,
-        .e_m = e_m,
-        .e_s = e_s,
-        .dot = dot,
+        .e_l = e_l + @reduce(.Add, e_l_v),
+        .e_r = e_r + @reduce(.Add, e_r_v),
+        .e_m = e_m + @reduce(.Add, e_m_v),
+        .e_s = e_s + @reduce(.Add, e_s_v),
+        .dot = dot + @reduce(.Add, dot_v),
     };
 }
 
@@ -430,9 +452,24 @@ fn applyMidSideBand(
     start: usize,
     end: usize,
 ) void {
+    const half8: simd.F32x8 = @splat(0.5);
+    const half4: simd.F32x4 = @splat(0.5);
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
+        var k: usize = start;
+        while (k + 8 <= end) : (k += 8) {
+            const l: simd.F32x8 = left_spec[base + k ..][0..8].*;
+            const r: simd.F32x8 = right_spec[base + k ..][0..8].*;
+            left_spec[base + k ..][0..8].* = half8 * (l + r);
+            right_spec[base + k ..][0..8].* = half8 * (l - r);
+        }
+        while (k + 4 <= end) : (k += 4) {
+            const l: simd.F32x4 = left_spec[base + k ..][0..4].*;
+            const r: simd.F32x4 = right_spec[base + k ..][0..4].*;
+            left_spec[base + k ..][0..4].* = half4 * (l + r);
+            right_spec[base + k ..][0..4].* = half4 * (l - r);
+        }
+        while (k < end) : (k += 1) {
             const l = left_spec[base + k];
             const r = right_spec[base + k];
             left_spec[base + k] = 0.5 * (l + r);
@@ -451,9 +488,22 @@ fn foldIntensityBand(
     invert: f64,
     fold_scale: f64,
 ) void {
+    const inv_v: simd.F64x4 = @splat(invert);
+    const scale_v: simd.F64x4 = @splat(fold_scale);
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
+        var k: usize = start;
+        while (k + 4 <= end) : (k += 4) {
+            const lf: simd.F32x4 = left_spec[base + k ..][0..4].*;
+            const rf: simd.F32x4 = right_spec[base + k ..][0..4].*;
+            const l: simd.F64x4 = @floatCast(lf);
+            const r: simd.F64x4 = @floatCast(rf);
+            const out_d = @mulAdd(simd.F64x4, inv_v, r, l) * scale_v;
+            const out_f: simd.F32x4 = @floatCast(out_d);
+            left_spec[base + k ..][0..4].* = out_f;
+            right_spec[base + k ..][0..4].* = @splat(0.0);
+        }
+        while (k < end) : (k += 1) {
             const l: f64 = left_spec[base + k];
             const r: f64 = right_spec[base + k];
             left_spec[base + k] = @floatCast((l + invert * r) * fold_scale);

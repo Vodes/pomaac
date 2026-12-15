@@ -12,6 +12,7 @@
 const std = @import("std");
 const frame = @import("../bitstream/frame.zig");
 const sfb_tables = @import("../tables/sfb.zig");
+const simd = @import("../simd/ops.zig");
 pub const block_switch = @import("block_switch.zig");
 
 pub const max_channels: usize = 8;
@@ -103,6 +104,8 @@ fn buildSpreadMatrix(
     bark: *const [max_sfb]f64,
     width: *const [max_sfb]f64,
     out: *[max_sfb][max_sfb]f32,
+    out_start: *[max_sfb]u8,
+    out_end: *[max_sfb]u8,
 ) void {
     for (0..num_sfb) |dst| {
         var norm: f64 = 0.0;
@@ -111,10 +114,19 @@ fn buildSpreadMatrix(
             norm += w * (width[src] / width[dst]);
         }
         const inv_norm = if (norm > 0.0) 1.0 / norm else 1.0;
+        var first: usize = num_sfb;
+        var last: usize = 0;
         for (0..num_sfb) |src| {
             const w = barkSpreadWeight(bark[dst], bark[src]) * inv_norm;
-            out[dst][src] = @floatCast(if (w >= 1e-7) w else 0.0);
+            const wf: f32 = @floatCast(if (w >= 1e-7) w else 0.0);
+            out[dst][src] = wf;
+            if (wf != 0.0) {
+                if (first == num_sfb) first = src;
+                last = src + 1;
+            }
         }
+        out_start[dst] = @intCast(if (first < last) first else 0);
+        out_end[dst] = @intCast(if (first < last) last else 0);
     }
 }
 
@@ -130,9 +142,14 @@ pub const PsyModel = struct {
     ath_short: [max_sfb_short]f32 = @splat(1e3),
 
     /// Width-normalized Bark spreading matrices: `spread[dst][src]` gives the exact
-    /// linear multiplier from `src` band energy to `dst` band spread energy.
+    /// linear multiplier from `src` band energy to `dst` band spread energy, along with
+    /// tight per-row non-zero `[start, end)` bounds.
     spread_long: [max_sfb_long][max_sfb_long]f32 = @splat(@splat(0.0)),
+    spread_long_start: [max_sfb_long]u8 = @splat(0),
+    spread_long_end: [max_sfb_long]u8 = @splat(0),
     spread_short: [max_sfb_short][max_sfb_short]f32 = @splat(@splat(0.0)),
+    spread_short_start: [max_sfb_short]u8 = @splat(0),
+    spread_short_end: [max_sfb_short]u8 = @splat(0),
 
     /// Per-channel previous-frame long-block state for temporal pre-echo protection.
     prev_long_energy: [max_channels][max_sfb_long]f32 = @splat(@splat(0.0)),
@@ -198,7 +215,15 @@ pub const PsyModel = struct {
             ));
         }
 
-        buildSpreadMatrix(max_sfb_long, long_tbl.num_sfb, &bark_long, &width_long, &model.spread_long);
+        buildSpreadMatrix(
+            max_sfb_long,
+            long_tbl.num_sfb,
+            &bark_long,
+            &width_long,
+            &model.spread_long,
+            &model.spread_long_start,
+            &model.spread_long_end,
+        );
 
         // 2. Precompute short SFB Bark geometry, ATH floor, and spreading matrix.
         var bark_short: [max_sfb_short]f64 = @splat(0.0);
@@ -236,7 +261,15 @@ pub const PsyModel = struct {
             model.short_offset_lin[b] = @floatCast(std.math.pow(f64, 10.0, -short_db * 0.1));
         }
 
-        buildSpreadMatrix(max_sfb_short, short_tbl.num_sfb, &bark_short, &width_short, &model.spread_short);
+        buildSpreadMatrix(
+            max_sfb_short,
+            short_tbl.num_sfb,
+            &bark_short,
+            &width_short,
+            &model.spread_short,
+            &model.spread_short_start,
+            &model.spread_short_end,
+        );
 
         return model;
     }
@@ -264,7 +297,12 @@ pub const PsyModel = struct {
         var mdct_energy: [max_sfb_long]f32 = @splat(0.0);
         var tonality: [max_sfb_long]f32 = @splat(0.0);
 
-        // 1. Compute per-SFB complex power, MDCT power, and spectral-flatness tonality.
+        // 1. Compute per-SFB complex power, MDCT power, and spectral-flatness tonality using SIMD.
+        var tonal_energy: [max_sfb_long]f32 = @splat(0.0);
+        const eps: f32 = 1.0;
+        const eps8: simd.F32x8 = @splat(eps);
+        const eps4: simd.F32x4 = @splat(eps);
+
         for (0..n_sfb) |b| {
             const start: usize = swb_offsets[b];
             const end: usize = swb_offsets[b + 1];
@@ -273,11 +311,37 @@ pub const PsyModel = struct {
             var sum_p: f32 = 0.0;
             var sum_m: f32 = 0.0;
             var sum_log_p: f32 = 0.0;
-            const eps: f32 = 1.0;
 
             var sfm: f32 = 1.0;
             if (mdst_spec) |mdst| {
-                for (start..end) |k| {
+                var acc_m8: simd.F32x8 = @splat(0.0);
+                var acc_p8: simd.F32x8 = @splat(0.0);
+                var acc_l8: simd.F32x8 = @splat(0.0);
+                var k: usize = start;
+                while (k + 8 <= end) : (k += 8) {
+                    const r = simd.sanitizeFiniteVector(8, mdct_spec[k..][0..8].*);
+                    const im = simd.sanitizeFiniteVector(8, mdst[k..][0..8].*);
+                    const m2 = r * r;
+                    const p = simd.sanitizeFiniteVector(8, @mulAdd(simd.F32x8, im, im, m2));
+                    acc_m8 += m2;
+                    acc_p8 += p;
+                    acc_l8 += simd.fastLnVector(8, p + eps8);
+                }
+                sum_m = @reduce(.Add, acc_m8);
+                sum_p = @reduce(.Add, acc_p8);
+                sum_log_p = @reduce(.Add, acc_l8);
+
+                if (k + 4 <= end) {
+                    const r = simd.sanitizeFiniteVector(4, mdct_spec[k..][0..4].*);
+                    const im = simd.sanitizeFiniteVector(4, mdst[k..][0..4].*);
+                    const m2 = r * r;
+                    const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
+                    sum_m += @reduce(.Add, m2);
+                    sum_p += @reduce(.Add, p);
+                    sum_log_p += @reduce(.Add, simd.fastLnVector(4, p + eps4));
+                    k += 4;
+                }
+                while (k < end) : (k += 1) {
                     const raw_r = mdct_spec[k];
                     const raw_im = mdst[k];
                     const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
@@ -298,9 +362,32 @@ pub const PsyModel = struct {
             } else {
                 // Single-plane (MDCT-only) fast path: pair adjacent MDCT lines `r[2j]^2 + r[2j+1]^2`
                 // so noise follows the same chi-squared(2) flatness distribution as `MDCT^2 + MDST^2`
-                // without phase-crossing zero-dips inflating tonality, while halving `@log` calls.
+                // without phase-crossing zero-dips inflating tonality, while halving log calls.
                 const pairs_f: f32 = width_f * 0.5;
+                var acc_m4: simd.F32x4 = @splat(0.0);
+                var acc_l4: simd.F32x4 = @splat(0.0);
                 var k: usize = start;
+                while (k + 8 <= end) : (k += 8) {
+                    const r = simd.sanitizeFiniteVector(8, mdct_spec[k..][0..8].*);
+                    const sq = r * r;
+                    const ev = @shuffle(f32, sq, undefined, [4]i32{ 0, 2, 4, 6 });
+                    const od = @shuffle(f32, sq, undefined, [4]i32{ 1, 3, 5, 7 });
+                    const pair_e = simd.sanitizeFiniteVector(4, ev + od);
+                    acc_m4 += pair_e;
+                    acc_l4 += simd.fastLnVector(4, pair_e + eps4);
+                }
+                sum_m = @reduce(.Add, acc_m4);
+                sum_log_p = @reduce(.Add, acc_l4);
+
+                if (k + 4 <= end) {
+                    const r = simd.sanitizeFiniteVector(4, mdct_spec[k..][0..4].*);
+                    const sq = r * r;
+                    const pair_e = simd.sanitizeFiniteVector(2, @Vector(2, f32){ sq[0] + sq[1], sq[2] + sq[3] });
+                    sum_m += pair_e[0] + pair_e[1];
+                    const l2 = simd.fastLnVector(2, pair_e + @as(@Vector(2, f32), @splat(eps)));
+                    sum_log_p += l2[0] + l2[1];
+                    k += 4;
+                }
                 while (k + 1 < end) : (k += 2) {
                     const raw0 = mdct_spec[k];
                     const raw1 = mdct_spec[k + 1];
@@ -332,23 +419,36 @@ pub const PsyModel = struct {
                 }
             }
             tonality[b] = t_est;
+            tonal_energy[b] = sum_p * t_est;
         }
 
-        // 2. Convolve complex band energies with width-normalized Bark spreading matrix
+        // 2. Convolve complex band energies with sparse width-normalized Bark spreading matrix
         //    and apply tonality-interpolated masking offset + pre-echo guard + ATH floor.
         var pe: f32 = 0.0;
         const complex_to_mdct_db: f32 = 3.0103; // MDCT carries half of complex (MDCT^2 + MDST^2) power
+        const db_to_log2_pow: f32 = -0.33219280948873623; // -log2(10) / 10
 
         for (0..n_sfb) |dst| {
             const row = &self.spread_long[dst];
-            var spread_e: f32 = 0.0;
-            var spread_tonal_num: f32 = 0.0;
-            for (0..n_sfb) |src| {
+            const src_start: usize = self.spread_long_start[dst];
+            const src_end: usize = @min(@as(usize, self.spread_long_end[dst]), n_sfb);
+
+            var acc_e8: simd.F32x8 = @splat(0.0);
+            var acc_t8: simd.F32x8 = @splat(0.0);
+            var src: usize = src_start;
+            while (src + 8 <= src_end) : (src += 8) {
+                const wv: simd.F32x8 = row[src..][0..8].*;
+                const ev: simd.F32x8 = complex_energy[src..][0..8].*;
+                const tv: simd.F32x8 = tonal_energy[src..][0..8].*;
+                acc_e8 = @mulAdd(simd.F32x8, wv, ev, acc_e8);
+                acc_t8 = @mulAdd(simd.F32x8, wv, tv, acc_t8);
+            }
+            var spread_e: f32 = @reduce(.Add, acc_e8);
+            var spread_tonal_num: f32 = @reduce(.Add, acc_t8);
+            while (src < src_end) : (src += 1) {
                 const w = row[src];
-                if (w == 0.0) continue;
-                const contrib = w * complex_energy[src];
-                spread_e += contrib;
-                spread_tonal_num += contrib * tonality[src];
+                spread_e += w * complex_energy[src];
+                spread_tonal_num += w * tonal_energy[src];
             }
 
             const eff_tonal = if (spread_e > 1.0)
@@ -359,7 +459,7 @@ pub const PsyModel = struct {
             const offset_db = eff_tonal * self.long_tmn_db[dst] +
                 (1.0 - eff_tonal) * self.long_nmt_db[dst] +
                 complex_to_mdct_db;
-            var thr = spread_e * std.math.pow(f32, 10.0, -offset_db * 0.1);
+            var thr = spread_e * @exp2(offset_db * db_to_log2_pow);
 
             // Long-block pre-echo control: on sudden energy increases (> +4 dB), limit
             // threshold growth to at most +3 dB above the previous frame's threshold.
@@ -408,7 +508,20 @@ pub const PsyModel = struct {
                 var sum_m: f32 = 0.0;
                 var sum_p: f32 = 0.0;
                 if (mdst_spec) |mdst| {
-                    for (start..end) |k| {
+                    var acc_m4: simd.F32x4 = @splat(0.0);
+                    var acc_p4: simd.F32x4 = @splat(0.0);
+                    var k: usize = start;
+                    while (k + 4 <= end) : (k += 4) {
+                        const r = simd.sanitizeFiniteVector(4, mdct_spec[base + k ..][0..4].*);
+                        const im = simd.sanitizeFiniteVector(4, mdst[base + k ..][0..4].*);
+                        const m2 = r * r;
+                        const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
+                        acc_m4 += m2;
+                        acc_p4 += p;
+                    }
+                    sum_m = @reduce(.Add, acc_m4);
+                    sum_p = @reduce(.Add, acc_p4);
+                    while (k < end) : (k += 1) {
                         const raw_r = mdct_spec[base + k];
                         const raw_im = mdst[base + k];
                         const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
@@ -420,15 +533,19 @@ pub const PsyModel = struct {
                         sum_p += p;
                     }
                 } else {
-                    for (start..end) |k| {
+                    var acc_m4: simd.F32x4 = @splat(0.0);
+                    var k: usize = start;
+                    while (k + 4 <= end) : (k += 4) {
+                        const r = simd.sanitizeFiniteVector(4, mdct_spec[base + k ..][0..4].*);
+                        acc_m4 = @mulAdd(simd.F32x4, r, r, acc_m4);
+                    }
+                    sum_m = @reduce(.Add, acc_m4);
+                    while (k < end) : (k += 1) {
                         const raw_r = mdct_spec[base + k];
                         const r: f32 = if (std.math.isFinite(raw_r)) raw_r else 0.0;
-                        const m2 = r * r;
-                        const p = 2.0 * m2;
-                        if (!std.math.isFinite(p)) continue;
-                        sum_m += m2;
-                        sum_p += p;
+                        sum_m += r * r;
                     }
+                    sum_p = 2.0 * sum_m;
                 }
                 self.short_band_energy[ch][w][b] = if (std.math.isFinite(sum_m)) sum_m else 0.0;
                 complex_e[w][b] = if (std.math.isFinite(sum_p)) sum_p else 0.0;
@@ -439,8 +556,17 @@ pub const PsyModel = struct {
         for (0..frame.max_short_windows) |w| {
             for (0..n_sfb) |dst| {
                 const row = &self.spread_short[dst];
-                var spread_e: f32 = 0.0;
-                for (0..n_sfb) |src| {
+                const src_start: usize = self.spread_short_start[dst];
+                const src_end: usize = @min(@as(usize, self.spread_short_end[dst]), n_sfb);
+                var acc4: simd.F32x4 = @splat(0.0);
+                var src: usize = src_start;
+                while (src + 4 <= src_end) : (src += 4) {
+                    const wv: simd.F32x4 = row[src..][0..4].*;
+                    const ev: simd.F32x4 = complex_e[w][src..][0..4].*;
+                    acc4 = @mulAdd(simd.F32x4, wv, ev, acc4);
+                }
+                var spread_e: f32 = @reduce(.Add, acc4);
+                while (src < src_end) : (src += 1) {
                     spread_e += row[src] * complex_e[w][src];
                 }
                 var thr = spread_e * self.short_offset_lin[dst];

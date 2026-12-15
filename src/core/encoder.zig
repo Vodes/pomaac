@@ -16,6 +16,7 @@ const bit_writer = @import("bitstream/writer.zig");
 const frame = @import("bitstream/frame.zig");
 const asc = @import("bitstream/asc.zig");
 const adts = @import("bitstream/adts.zig");
+const simd = @import("simd/ops.zig");
 
 pub const max_channels: usize = 8;
 pub const frame_samples_lc: usize = 1024;
@@ -71,9 +72,6 @@ const Workspace = struct {
     /// Per-channel previous window shape (for MDCT left-half continuity).
     prev_window_shape: []mdct.WindowShape,
 
-    /// Reusable scratch buffer for assembling one raw AAC access unit.
-    raw_packet_buf: []u8,
-
     fn init(allocator: std.mem.Allocator, cfg: config.ResolvedConfig) !Workspace {
         const ch: usize = cfg.channels;
 
@@ -117,9 +115,6 @@ const Workspace = struct {
         errdefer allocator.free(prev_window_shape);
         @memset(prev_window_shape, .sine);
 
-        const raw_packet_buf = try allocator.alloc(u8, cfg.maxPacketBytes());
-        errdefer allocator.free(raw_packet_buf);
-
         return .{
             .pcm_queue = pcm_queue,
             .prev_hop = prev_hop,
@@ -131,12 +126,10 @@ const Workspace = struct {
             .ch_streams = ch_streams,
             .quant_scratch = quant_scratch,
             .prev_window_shape = prev_window_shape,
-            .raw_packet_buf = raw_packet_buf,
         };
     }
 
     fn deinit(self: *Workspace, allocator: std.mem.Allocator) void {
-        allocator.free(self.raw_packet_buf);
         allocator.free(self.prev_window_shape);
         allocator.free(self.quant_scratch);
         allocator.free(self.ch_streams);
@@ -287,8 +280,65 @@ pub const Encoder = struct {
         return self.workspace.availableSpace();
     }
 
-    inline fn sanitizePcmSample(s: f32) f32 {
-        return if (!std.math.isFinite(s)) 0.0 else std.math.clamp(s, -16.0, 16.0);
+    inline fn sanitizeAndScalePcmSample(s: f32) f32 {
+        return (if (!std.math.isFinite(s)) 0.0 else std.math.clamp(s, -16.0, 16.0)) * pcm_scale;
+    }
+
+    inline fn sanitizeAndScalePcmVec(comptime N: usize, v: @Vector(N, f32)) @Vector(N, f32) {
+        const F = @Vector(N, f32);
+        const clean = simd.sanitizeFiniteVector(N, v);
+        const clamped = @max(@as(F, @splat(-16.0)), @min(clean, @as(F, @splat(16.0))));
+        return clamped * @as(F, @splat(pcm_scale));
+    }
+
+    fn copyPlanarSanitizedScaled(dst: []f32, src: []const f32) void {
+        std.debug.assert(dst.len == src.len);
+        var i: usize = 0;
+        while (i + 8 <= dst.len) : (i += 8) {
+            dst[i..][0..8].* = sanitizeAndScalePcmVec(8, src[i..][0..8].*);
+        }
+        while (i < dst.len) : (i += 1) {
+            dst[i] = sanitizeAndScalePcmSample(src[i]);
+        }
+    }
+
+    fn deinterleaveStereoSanitizedScaled(dst_l: []f32, dst_r: []f32, src: []const f32) void {
+        const frames = dst_l.len;
+        std.debug.assert(dst_r.len == frames and src.len == frames * 2);
+        var f: usize = 0;
+        while (f + 8 <= frames) : (f += 8) {
+            const v0: simd.F32x8 = src[2 * f ..][0..8].*;
+            const v1: simd.F32x8 = src[2 * f + 8 ..][0..8].*;
+            const l: simd.F32x8 = @shuffle(f32, v0, v1, [8]i32{ 0, 2, 4, 6, -1, -3, -5, -7 });
+            const r: simd.F32x8 = @shuffle(f32, v0, v1, [8]i32{ 1, 3, 5, 7, -2, -4, -6, -8 });
+            dst_l[f..][0..8].* = sanitizeAndScalePcmVec(8, l);
+            dst_r[f..][0..8].* = sanitizeAndScalePcmVec(8, r);
+        }
+        while (f < frames) : (f += 1) {
+            dst_l[f] = sanitizeAndScalePcmSample(src[2 * f]);
+            dst_r[f] = sanitizeAndScalePcmSample(src[2 * f + 1]);
+        }
+    }
+
+    fn pushInterleavedContiguous(self: *Encoder, dst_off: usize, src: []const f32, frames: usize, ch: usize) void {
+        if (frames == 0) return;
+        if (ch == 2) {
+            const dst_l = self.workspace.channelBuf(0)[dst_off .. dst_off + frames];
+            const dst_r = self.workspace.channelBuf(1)[dst_off .. dst_off + frames];
+            deinterleaveStereoSanitizedScaled(dst_l, dst_r, src[0 .. frames * 2]);
+            return;
+        }
+        if (ch == 1) {
+            const dst0 = self.workspace.channelBuf(0)[dst_off .. dst_off + frames];
+            copyPlanarSanitizedScaled(dst0, src[0..frames]);
+            return;
+        }
+        for (0..frames) |f| {
+            const src_base = f * ch;
+            for (0..ch) |c| {
+                self.workspace.channelBuf(c)[dst_off + f] = sanitizeAndScalePcmSample(src[src_base + c]);
+            }
+        }
     }
 
     /// Pushes interleaved float32 PCM samples (`frames * channels` floats).
@@ -302,15 +352,17 @@ pub const Encoder = struct {
         const frames_avail = pcm.len / ch;
         const space = self.workspace.availableSpace();
         const to_copy = @min(frames_avail, space);
-        const write_base = self.workspace.queue_head + self.workspace.queue_len;
+        if (to_copy == 0) return 0;
 
-        for (0..to_copy) |f| {
-            const dst_idx = (write_base + f) & Workspace.queue_mask;
-            const src_base = f * ch;
-            for (0..ch) |c| {
-                self.workspace.channelBuf(c)[dst_idx] = sanitizePcmSample(pcm[src_base + c]);
-            }
+        const write_start = (self.workspace.queue_head + self.workspace.queue_len) & Workspace.queue_mask;
+        const seg1 = @min(to_copy, Workspace.queue_cap_per_ch - write_start);
+        const seg2 = to_copy - seg1;
+
+        self.pushInterleavedContiguous(write_start, pcm[0 .. seg1 * ch], seg1, ch);
+        if (seg2 > 0) {
+            self.pushInterleavedContiguous(0, pcm[seg1 * ch .. to_copy * ch], seg2, ch);
         }
+
         self.workspace.queue_len += to_copy;
         self.total_input_samples += to_copy;
         return to_copy;
@@ -327,14 +379,18 @@ pub const Encoder = struct {
 
         const space = self.workspace.availableSpace();
         const to_copy = @min(frames, space);
-        const write_base = self.workspace.queue_head + self.workspace.queue_len;
+        if (to_copy == 0) return 0;
+
+        const write_start = (self.workspace.queue_head + self.workspace.queue_len) & Workspace.queue_mask;
+        const seg1 = @min(to_copy, Workspace.queue_cap_per_ch - write_start);
+        const seg2 = to_copy - seg1;
 
         for (0..ch) |c| {
             const dst = self.workspace.channelBuf(c);
             const src = planes[c][0..to_copy];
-            for (0..to_copy) |f| {
-                const dst_idx = (write_base + f) & Workspace.queue_mask;
-                dst[dst_idx] = sanitizePcmSample(src[f]);
+            copyPlanarSanitizedScaled(dst[write_start .. write_start + seg1], src[0..seg1]);
+            if (seg2 > 0) {
+                copyPlanarSanitizedScaled(dst[0..seg2], src[seg1..to_copy]);
             }
         }
         self.workspace.queue_len += to_copy;
@@ -447,8 +503,10 @@ pub const Encoder = struct {
         var cpe_ms_info: [max_channels / 2]frame.MidSideInfo = @splat(.{});
         self.runStereoAndQuantize(&seqs, long_tbl, short_tbl, budget, &cpe_ms_info);
 
-        // 6. Assemble ISO/IEC 14496-3 `raw_data_block` and update bit reservoir.
-        const raw_slice = try self.serializeFrame(&seqs, long_tbl, short_tbl, &cpe_ms_info);
+        // 6. Assemble ISO/IEC 14496-3 `raw_data_block` directly into `out_buf` and update bit reservoir.
+        const raw_offset: usize = if (self.cfg.output_format == .adts) adts.header_size else 0;
+        if (out_buf.len < raw_offset) return error.BufferTooSmall;
+        const raw_slice = try self.serializeFrame(out_buf[raw_offset..], &seqs, long_tbl, short_tbl, &cpe_ms_info);
         self.rate_controller.recordFrameBits(@intCast(raw_slice.len * 8));
 
         // 7. Slide overlap buffer (`prev_hop <- curr_hop`) for the next frame.
@@ -460,15 +518,19 @@ pub const Encoder = struct {
         self.packets_emitted += 1;
 
         if (self.cfg.output_format == .adts) {
-            const total_len = adts.header_size + raw_slice.len;
-            if (out_buf.len < total_len) return error.BufferTooSmall;
             try adts.writeHeader(self.cfg, raw_slice.len, out_buf[0..adts.header_size]);
-            @memcpy(out_buf[adts.header_size..total_len], raw_slice);
-            return .{ .bytes = out_buf[0..total_len], .pts_samples = pts };
-        } else {
-            if (out_buf.len < raw_slice.len) return error.BufferTooSmall;
-            @memcpy(out_buf[0..raw_slice.len], raw_slice);
-            return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
+            return .{ .bytes = out_buf[0 .. adts.header_size + raw_slice.len], .pts_samples = pts };
+        }
+        return .{ .bytes = out_buf[0..raw_slice.len], .pts_samples = pts };
+    }
+
+    inline fn copyFromRing(ring: []const f32, start: usize, dst: []f32) void {
+        if (dst.len == 0) return;
+        const s = start & Workspace.queue_mask;
+        const first = @min(dst.len, Workspace.queue_cap_per_ch - s);
+        @memcpy(dst[0..first], ring[s .. s + first]);
+        if (first < dst.len) {
+            @memcpy(dst[first..], ring[0 .. dst.len - first]);
         }
     }
 
@@ -485,17 +547,12 @@ pub const Encoder = struct {
             const curr = &self.workspace.curr_hop[c];
             const next = &self.workspace.next_hop[c];
 
-            for (0..consume_samples) |i| {
-                curr[i] = ring[(head + i) & Workspace.queue_mask] * pcm_scale;
-            }
+            copyFromRing(ring, head, curr[0..consume_samples]);
             if (consume_samples < frame_samples_lc) {
                 @memset(curr[consume_samples..frame_samples_lc], 0.0);
             }
 
-            const lookahead_head = head + consume_samples;
-            for (0..lookahead_avail) |i| {
-                next[i] = ring[(lookahead_head + i) & Workspace.queue_mask] * pcm_scale;
-            }
+            copyFromRing(ring, head + consume_samples, next[0..lookahead_avail]);
             if (lookahead_avail < frame_samples_lc) {
                 @memset(next[lookahead_avail..frame_samples_lc], 0.0);
             }
@@ -785,12 +842,13 @@ pub const Encoder = struct {
 
     fn serializeFrame(
         self: *Encoder,
+        dst_buf: []u8,
         seqs: *const [max_channels]mdct.WindowSequence,
         long_tbl: sfb_tables.BandTable,
         short_tbl: sfb_tables.BandTable,
         cpe_ms_info: *const [max_channels / 2]frame.MidSideInfo,
     ) EncodeError![]const u8 {
-        var bw = bit_writer.BitWriter.init(self.workspace.raw_packet_buf);
+        var bw = bit_writer.BitWriter.init(dst_buf);
         var cpe_idx: usize = 0;
         for (self.layout_map.slice()) |elem| {
             switch (elem) {
@@ -828,7 +886,7 @@ pub const Encoder = struct {
                 else
                     max_cfg_raw_bytes;
                 const max_raw_bytes = @min(
-                    self.workspace.raw_packet_buf.len,
+                    dst_buf.len,
                     @min(max_cfg_raw_bytes, max_adts_raw_bytes),
                 );
                 const hard_max_bits = @min(
@@ -951,15 +1009,26 @@ pub const Encoder = struct {
             for (0..max_sfb) |b| {
                 const start: usize = offsets[b];
                 const end: usize = offsets[b + 1];
+                var e_v8: simd.F32x8 = @splat(0.0);
+                var e_v4: simd.F32x4 = @splat(0.0);
                 var e: f32 = 0.0;
                 for (0..g_len) |w| {
                     const base = (win_base + w) * 128;
-                    for (start..end) |k| {
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const v: simd.F32x8 = spec[base + k ..][0..8].*;
+                        e_v8 = @mulAdd(simd.F32x8, v, v, e_v8);
+                    }
+                    while (k + 4 <= end) : (k += 4) {
+                        const v: simd.F32x4 = spec[base + k ..][0..4].*;
+                        e_v4 = @mulAdd(simd.F32x4, v, v, e_v4);
+                    }
+                    while (k < end) : (k += 1) {
                         const v = spec[base + k];
                         e += v * v;
                     }
                 }
-                out_energy[g * max_sfb + b] = e;
+                out_energy[g * max_sfb + b] = e + @reduce(.Add, e_v8) + @reduce(.Add, e_v4);
             }
             win_base += g_len;
         }

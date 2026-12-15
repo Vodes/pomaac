@@ -11,6 +11,7 @@
 const std = @import("std");
 const mdct = @import("../mdct/mdct.zig");
 const frame = @import("../bitstream/frame.zig");
+const simd = @import("../simd/ops.zig");
 
 /// Maximum TNS filter order supported by ISO/IEC 14496-3 bitstream storage.
 pub const max_order: usize = 20;
@@ -435,7 +436,14 @@ fn whitenSpectrum(src: []const f32, dst: []f32, pole: f32) bool {
     }
 
     const env_floor = max_env * whiten_floor_ratio;
-    for (0..n) |k| {
+    const floor_v: simd.F32x8 = @splat(env_floor);
+    var k: usize = 0;
+    while (k + 8 <= n) : (k += 8) {
+        const s_v: simd.F32x8 = src[k..][0..8].*;
+        const e_v: simd.F32x8 = env[k..][0..8].*;
+        dst[k..][0..8].* = s_v / @max(e_v, floor_v);
+    }
+    while (k < n) : (k += 1) {
         const denom = @max(env[k], env_floor);
         dst[k] = src[k] / denom;
     }
@@ -457,10 +465,50 @@ fn computeReflections(
     if (samples.len <= order) return 1.0;
 
     var r: [max_order_long + 1]f64 = @splat(0.0);
-    for (0..order + 1) |lag| {
+    const num_lags = order + 1;
+    var lag: usize = 0;
+    while (lag + 4 <= num_lags) : (lag += 4) {
+        const common_len = samples.len - (lag + 3);
+        var a0: simd.F32x8 = @splat(0.0);
+        var a1: simd.F32x8 = @splat(0.0);
+        var a2: simd.F32x8 = @splat(0.0);
+        var a3: simd.F32x8 = @splat(0.0);
+        var j: usize = 0;
+        while (j + 8 <= common_len) : (j += 8) {
+            const x: simd.F32x8 = samples[j..][0..8].*;
+            const y0: simd.F32x8 = samples[j + lag ..][0..8].*;
+            const y1: simd.F32x8 = samples[j + lag + 1 ..][0..8].*;
+            const y2: simd.F32x8 = samples[j + lag + 2 ..][0..8].*;
+            const y3: simd.F32x8 = samples[j + lag + 3 ..][0..8].*;
+            a0 = @mulAdd(simd.F32x8, x, y0, a0);
+            a1 = @mulAdd(simd.F32x8, x, y1, a1);
+            a2 = @mulAdd(simd.F32x8, x, y2, a2);
+            a3 = @mulAdd(simd.F32x8, x, y3, a3);
+        }
+        var s0: f64 = @reduce(.Add, a0);
+        var s1: f64 = @reduce(.Add, a1);
+        var s2: f64 = @reduce(.Add, a2);
+        var s3: f64 = @reduce(.Add, a3);
+        for (j..samples.len - lag) |t| s0 += @as(f64, samples[t]) * @as(f64, samples[t + lag]);
+        for (j..samples.len - (lag + 1)) |t| s1 += @as(f64, samples[t]) * @as(f64, samples[t + lag + 1]);
+        for (j..samples.len - (lag + 2)) |t| s2 += @as(f64, samples[t]) * @as(f64, samples[t + lag + 2]);
+        for (j..samples.len - (lag + 3)) |t| s3 += @as(f64, samples[t]) * @as(f64, samples[t + lag + 3]);
+        r[lag] = s0 * lag_window[lag];
+        r[lag + 1] = s1 * lag_window[lag + 1];
+        r[lag + 2] = s2 * lag_window[lag + 2];
+        r[lag + 3] = s3 * lag_window[lag + 3];
+    }
+    while (lag < num_lags) : (lag += 1) {
         const overlap = samples.len - lag;
-        var sum: f64 = 0.0;
-        for (0..overlap) |j| {
+        var a0: simd.F32x8 = @splat(0.0);
+        var j: usize = 0;
+        while (j + 8 <= overlap) : (j += 8) {
+            const x: simd.F32x8 = samples[j..][0..8].*;
+            const y: simd.F32x8 = samples[j + lag ..][0..8].*;
+            a0 = @mulAdd(simd.F32x8, x, y, a0);
+        }
+        var sum: f64 = @reduce(.Add, a0);
+        while (j < overlap) : (j += 1) {
             sum += @as(f64, samples[j]) * @as(f64, samples[j + lag]);
         }
         r[lag] = sum * lag_window[lag];
@@ -500,22 +548,92 @@ fn computeReflections(
 }
 
 fn sumEnergy(slice: []const f32) f64 {
-    var acc: f64 = 0.0;
-    for (slice) |v| {
-        const d: f64 = v;
+    var acc_v: simd.F64x4 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 4 <= slice.len) : (i += 4) {
+        const v: simd.F32x4 = slice[i..][0..4].*;
+        const d: simd.F64x4 = @floatCast(v);
+        acc_v = @mulAdd(simd.F64x4, d, d, acc_v);
+    }
+    var acc: f64 = @reduce(.Add, acc_v);
+    while (i < slice.len) : (i += 1) {
+        const d: f64 = slice[i];
         acc += d * d;
     }
     return acc;
+}
+
+/// Out-of-place forward TNS analysis FIR (`y[n] = x[n] + sum(a[i] * x[n - 1 - i])`)
+/// returning filtered output energy in a single vectorized pass without delay-line shifts.
+fn applyAnalysisFirOutOfPlaceAndEnergy(src: []const f32, dst: []f32, lpc: []const f32) f64 {
+    const order = lpc.len;
+    std.debug.assert(src.len == dst.len and order <= max_order);
+    if (order == 0) {
+        @memcpy(dst, src);
+        return sumEnergy(dst);
+    }
+
+    var e_acc: simd.F64x4 = @splat(0.0);
+    var e_scalar: f64 = 0.0;
+
+    const head = @min(order, src.len);
+    for (0..head) |n| {
+        var y = src[n];
+        for (0..n) |i| {
+            y += lpc[i] * src[n - 1 - i];
+        }
+        dst[n] = y;
+        const yd: f64 = y;
+        e_scalar += yd * yd;
+    }
+
+    var n: usize = head;
+    while (n + 8 <= src.len) : (n += 8) {
+        var vy: simd.F32x8 = src[n..][0..8].*;
+        for (0..order) |i| {
+            const tap: simd.F32x8 = @splat(lpc[i]);
+            const x_prev: simd.F32x8 = src[n - 1 - i ..][0..8].*;
+            vy = @mulAdd(simd.F32x8, tap, x_prev, vy);
+        }
+        dst[n..][0..8].* = vy;
+        const lo_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 0, 1, 2, 3 });
+        const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
+        const lo_d: simd.F64x4 = @floatCast(lo_f);
+        const hi_d: simd.F64x4 = @floatCast(hi_f);
+        e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+        e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+    }
+
+    while (n < src.len) : (n += 1) {
+        var y = src[n];
+        for (0..order) |i| {
+            y += lpc[i] * src[n - 1 - i];
+        }
+        dst[n] = y;
+        const yd: f64 = y;
+        e_scalar += yd * yd;
+    }
+
+    return e_scalar + @reduce(.Add, e_acc);
 }
 
 /// Computes the participation ratio `(sum x^2)^2 / sum x^4` (effective number of
 /// active spectral lines) so narrowband stationary sinusoids cannot overfit a
 /// high-order LPC filter and smear ringing into adjacent silent bins.
 fn effectiveSpectralLines(slice: []const f32) f64 {
-    var sum2: f64 = 0.0;
-    var sum4: f64 = 0.0;
-    for (slice) |v| {
-        const d: f64 = v;
+    var acc2: simd.F32x8 = @splat(0.0);
+    var acc4: simd.F32x8 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= slice.len) : (i += 8) {
+        const v: simd.F32x8 = slice[i..][0..8].*;
+        const p2 = v * v;
+        acc2 += p2;
+        acc4 = @mulAdd(simd.F32x8, p2, p2, acc4);
+    }
+    var sum2: f64 = @reduce(.Add, acc2);
+    var sum4: f64 = @reduce(.Add, acc4);
+    while (i < slice.len) : (i += 1) {
+        const d: f64 = slice[i];
         const p2 = d * d;
         sum2 += p2;
         sum4 += p2 * p2;
@@ -629,13 +747,11 @@ fn analyzeAndFilterWindow(
         const span_len = end_line - start_line;
         const src_slice = win_spec[start_line..end_line];
         const dst_slice = candidate_buf[0..span_len];
-        @memcpy(dst_slice, src_slice);
 
         const src_energy = sumEnergy(src_slice);
         if (src_energy <= energy_epsilon) continue;
 
-        applyAnalysisFir(dst_slice, lpc[0..retained], false);
-        const flt_energy = sumEnergy(dst_slice);
+        const flt_energy = applyAnalysisFirOutOfPlaceAndEnergy(src_slice, dst_slice, lpc[0..retained]);
 
         if (src_energy >= flt_energy * min_energy_gain) {
             @memcpy(src_slice, dst_slice);

@@ -6,6 +6,7 @@ const quant_tables = @import("../tables/quant.zig");
 const huffman = @import("../tables/huffman.zig");
 const frame = @import("../bitstream/frame.zig");
 const sections = @import("sections.zig");
+const simd = @import("../simd/ops.zig");
 
 pub const max_grouped_sfb = frame.max_grouped_sfb;
 
@@ -13,8 +14,8 @@ pub const max_grouped_sfb = frame.max_grouped_sfb;
 pub const ChannelQuantScratch = struct {
     /// Precomputed `|X[k]|^(3/4)` for every spectral line.
     abs_pow34: [1024]f32 = @splat(0.0),
-    /// True if `X[k] < 0`.
-    is_neg: [1024]bool = @splat(false),
+    /// Sign mask: `-1` if `X[k] < 0`, `0` otherwise (enables branchless SIMD negation).
+    neg_mask: [1024]i16 = @splat(0),
     /// Per-(group, band) total spectral energy `sum(X[k]^2)`.
     band_energy: [max_grouped_sfb]f32 = @splat(0.0),
     /// Per-(group, band) minimum legal scalefactor preventing `|q| > 8191`.
@@ -48,6 +49,46 @@ fn bandHasNonZero(quantized: *const [1024]i16, win_base: usize, g_len: usize, st
     return false;
 }
 
+inline fn quantizeVec(
+    comptime N: usize,
+    abs_p34: @Vector(N, f32),
+    neg: @Vector(N, i16),
+    inv_gain: f32,
+) struct { q: @Vector(N, i16), mag: @Vector(N, i16) } {
+    const F = @Vector(N, f32);
+    const max_q: F = @splat(@as(f32, @floatFromInt(quant_tables.max_quant_val)));
+    const scaled = @mulAdd(F, abs_p34, @as(F, @splat(inv_gain)), @as(F, @splat(quant_tables.quant_magic)));
+    const clamped = @min(scaled, max_q);
+    const mag_i32: @Vector(N, i32) = @intFromFloat(clamped);
+    const mag: @Vector(N, i16) = @intCast(mag_i32);
+    const q = (mag ^ neg) -% neg;
+    return .{ .q = q, .mag = mag };
+}
+
+inline fn dequantDistortionVec(
+    comptime N: usize,
+    spec: @Vector(N, f32),
+    mag: @Vector(N, i16),
+    neg: @Vector(N, i16),
+    gain: f32,
+) @Vector(N, f32) {
+    const F = @Vector(N, f32);
+    const mag_arr: [N]i16 = mag;
+    var p43_arr: [N]f32 = undefined;
+    inline for (0..N) |j| {
+        p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
+    }
+    const p43: F = p43_arr;
+    const signed_gain = @select(
+        f32,
+        neg < @as(@Vector(N, i16), @splat(0)),
+        @as(F, @splat(-gain)),
+        @as(F, @splat(gain)),
+    );
+    const d = @mulAdd(F, -p43, signed_gain, spec);
+    return d * d;
+}
+
 fn requantizeBand(
     quantized: *[1024]i16,
     scratch: *const ChannelQuantScratch,
@@ -58,16 +99,29 @@ fn requantizeBand(
     sf: u8,
 ) bool {
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
+    var max_mag8: @Vector(8, i16) = @splat(0);
+    var max_mag4: @Vector(4, i16) = @splat(0);
     var any_nz = false;
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.is_neg[base + k], inv_gain);
+        var k: usize = start;
+        while (k + 8 <= end) : (k += 8) {
+            const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain);
+            quantized[base + k ..][0..8].* = res.q;
+            max_mag8 = @max(max_mag8, res.mag);
+        }
+        while (k + 4 <= end) : (k += 4) {
+            const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
+            quantized[base + k ..][0..4].* = res.q;
+            max_mag4 = @max(max_mag4, res.mag);
+        }
+        while (k < end) : (k += 1) {
+            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
             quantized[base + k] = q;
             if (q != 0) any_nz = true;
         }
     }
-    return any_nz;
+    return any_nz or (@reduce(.Max, max_mag8) != 0) or (@reduce(.Max, max_mag4) != 0);
 }
 
 /// Enforces `|sfs[i] - sfs[i-1]| <= 60` by strictly lifting overly-low neighbors
@@ -140,24 +194,68 @@ pub fn prepareChannel(
             const width: usize = end - start;
             scratch.band_lines[idx] = @intCast(width * g_len);
 
+            var energy_v8: simd.F32x8 = @splat(0.0);
+            var sqrt_v8: simd.F32x8 = @splat(0.0);
+            var peak_v8: simd.F32x8 = @splat(0.0);
+            var energy_v4: simd.F32x4 = @splat(0.0);
+            var sqrt_v4: simd.F32x4 = @splat(0.0);
+            var peak_v4: simd.F32x4 = @splat(0.0);
             var energy: f32 = 0.0;
             var sum_sqrt: f32 = 0.0;
             var peak_pow34: f32 = 0.0;
+            const zero8: simd.F32x8 = @splat(0.0);
+            const zero4: simd.F32x4 = @splat(0.0);
 
             for (0..g_len) |w| {
                 const base = (win_base + w) * 128;
-                for (start..end) |k| {
+                var k: usize = start;
+                while (k + 8 <= end) : (k += 8) {
+                    const vx = simd.sanitizeFiniteVector(8, input.spectrum[base + k ..][0..8].*);
+                    const ax = @abs(vx);
+                    const s = @sqrt(ax);
+                    const p34 = s * @sqrt(s);
+                    scratch.neg_mask[base + k ..][0..8].* = @select(
+                        i16,
+                        vx < zero8,
+                        @as(@Vector(8, i16), @splat(-1)),
+                        @as(@Vector(8, i16), @splat(0)),
+                    );
+                    scratch.abs_pow34[base + k ..][0..8].* = p34;
+                    energy_v8 = @mulAdd(simd.F32x8, vx, vx, energy_v8);
+                    sqrt_v8 += s;
+                    peak_v8 = @max(peak_v8, p34);
+                }
+                while (k + 4 <= end) : (k += 4) {
+                    const vx = simd.sanitizeFiniteVector(4, input.spectrum[base + k ..][0..4].*);
+                    const ax = @abs(vx);
+                    const s = @sqrt(ax);
+                    const p34 = s * @sqrt(s);
+                    scratch.neg_mask[base + k ..][0..4].* = @select(
+                        i16,
+                        vx < zero4,
+                        @as(@Vector(4, i16), @splat(-1)),
+                        @as(@Vector(4, i16), @splat(0)),
+                    );
+                    scratch.abs_pow34[base + k ..][0..4].* = p34;
+                    energy_v4 = @mulAdd(simd.F32x4, vx, vx, energy_v4);
+                    sqrt_v4 += s;
+                    peak_v4 = @max(peak_v4, p34);
+                }
+                while (k < end) : (k += 1) {
                     const x = finiteOrZero(input.spectrum[base + k]);
                     const ax = @abs(x);
                     const s = @sqrt(ax);
                     const p34 = s * @sqrt(s);
-                    scratch.is_neg[base + k] = x < 0.0;
+                    scratch.neg_mask[base + k] = if (x < 0.0) -1 else 0;
                     scratch.abs_pow34[base + k] = p34;
                     energy += x * x;
                     sum_sqrt += s;
                     peak_pow34 = @max(peak_pow34, p34);
                 }
             }
+            energy += @reduce(.Add, energy_v8) + @reduce(.Add, energy_v4);
+            sum_sqrt += @reduce(.Add, sqrt_v8) + @reduce(.Add, sqrt_v4);
+            peak_pow34 = @max(peak_pow34, @max(@reduce(.Max, peak_v8), @reduce(.Max, peak_v4)));
 
             if (!std.math.isFinite(energy)) energy = std.math.floatMax(f32);
             if (!std.math.isFinite(sum_sqrt)) sum_sqrt = std.math.floatMax(f32);
@@ -263,13 +361,34 @@ fn evalBandRateDistortion(
     const gain = quant_tables.gain_table[sf];
     var q_buf: [256]i16 = undefined;
     var count: usize = 0;
+    var dist_v8: simd.F32x8 = @splat(0.0);
+    var dist_v4: simd.F32x4 = @splat(0.0);
     var dist: f32 = 0.0;
+    var max_mag8: @Vector(8, i16) = @splat(0);
+    var max_mag4: @Vector(4, i16) = @splat(0);
     var max_abs: u32 = 0;
 
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.is_neg[base + k], inv_gain);
+        var k: usize = start;
+        while (k + 8 <= end) : (k += 8) {
+            const neg: @Vector(8, i16) = scratch.neg_mask[base + k ..][0..8].*;
+            const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, neg, inv_gain);
+            q_buf[count..][0..8].* = res.q;
+            count += 8;
+            max_mag8 = @max(max_mag8, res.mag);
+            dist_v8 += dequantDistortionVec(8, spectrum[base + k ..][0..8].*, res.mag, neg, gain);
+        }
+        while (k + 4 <= end) : (k += 4) {
+            const neg: @Vector(4, i16) = scratch.neg_mask[base + k ..][0..4].*;
+            const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, neg, inv_gain);
+            q_buf[count..][0..4].* = res.q;
+            count += 4;
+            max_mag4 = @max(max_mag4, res.mag);
+            dist_v4 += dequantDistortionVec(4, spectrum[base + k ..][0..4].*, res.mag, neg, gain);
+        }
+        while (k < end) : (k += 1) {
+            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
             q_buf[count] = q;
             count += 1;
             const aq: u32 = @abs(q);
@@ -278,6 +397,10 @@ fn evalBandRateDistortion(
             dist += d * d;
         }
     }
+
+    const vec_max: u32 = @intCast(@max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4)));
+    if (vec_max > max_abs) max_abs = vec_max;
+    dist += @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
 
     const best_bits = huffman.bestSpectralBandBitsNear(fast_cb, q_buf[0..count], max_abs);
     return .{ .dist = dist, .spec_bits = best_bits };
@@ -424,17 +547,30 @@ fn bandDistortion(
 ) f32 {
     const inv_gain = quant_tables.inv_gain_pow34_table[sf];
     const gain = quant_tables.gain_table[sf];
+    var dist_v8: simd.F32x8 = @splat(0.0);
+    var dist_v4: simd.F32x4 = @splat(0.0);
     var dist: f32 = 0.0;
     for (0..g_len) |w| {
         const base = (win_base + w) * 128;
-        for (start..end) |k| {
-            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.is_neg[base + k], inv_gain);
+        var k: usize = start;
+        while (k + 8 <= end) : (k += 8) {
+            const neg: @Vector(8, i16) = scratch.neg_mask[base + k ..][0..8].*;
+            const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, neg, inv_gain);
+            dist_v8 += dequantDistortionVec(8, spectrum[base + k ..][0..8].*, res.mag, neg, gain);
+        }
+        while (k + 4 <= end) : (k += 4) {
+            const neg: @Vector(4, i16) = scratch.neg_mask[base + k ..][0..4].*;
+            const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, neg, inv_gain);
+            dist_v4 += dequantDistortionVec(4, spectrum[base + k ..][0..4].*, res.mag, neg, gain);
+        }
+        while (k < end) : (k += 1) {
+            const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
             const recon = quant_tables.dequantizeLineWithGain(q, gain);
             const d = spectrum[base + k] - recon;
             dist += d * d;
         }
     }
-    return dist;
+    return dist + @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
 }
 
 /// Quantizes `ch` at global offset `delta_sf` applied to `scratch.base_sf`,
@@ -525,51 +661,71 @@ fn quantizeChannelAtOffsetWithModes(
             const start: usize = input.swb_offsets[b];
             const end: usize = input.swb_offsets[b + 1];
 
-            var any_nonzero = false;
-            if (fast_quant) {
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    for (start..end) |k| {
-                        const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.is_neg[base + k], inv_gain);
-                        ch.quantized[base + k] = q;
-                        if (q != 0) any_nonzero = true;
-                    }
+            var max_mag8: @Vector(8, i16) = @splat(0);
+            var max_mag4: @Vector(4, i16) = @splat(0);
+            var max_abs_q: i32 = 0;
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
+                var k: usize = start;
+                while (k + 8 <= end) : (k += 8) {
+                    const res = quantizeVec(8, scratch.abs_pow34[base + k ..][0..8].*, scratch.neg_mask[base + k ..][0..8].*, inv_gain);
+                    ch.quantized[base + k ..][0..8].* = res.q;
+                    max_mag8 = @max(max_mag8, res.mag);
                 }
-            } else {
-                var max_abs_q: i32 = 0;
-                for (0..g_len) |w| {
-                    const base = (win_base + w) * 128;
-                    for (start..end) |k| {
-                        const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.is_neg[base + k], inv_gain);
-                        ch.quantized[base + k] = q;
-                        if (q != 0) {
-                            any_nonzero = true;
-                            const aq: i32 = @abs(q);
-                            if (aq > max_abs_q) max_abs_q = aq;
-                        }
-                    }
+                while (k + 4 <= end) : (k += 4) {
+                    const res = quantizeVec(4, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
+                    ch.quantized[base + k ..][0..4].* = res.q;
+                    max_mag4 = @max(max_mag4, res.mag);
                 }
+                while (k < end) : (k += 1) {
+                    const q = quant_tables.quantizeLineWithInvGain(scratch.abs_pow34[base + k], scratch.neg_mask[base + k] < 0, inv_gain);
+                    ch.quantized[base + k] = q;
+                    const aq: i32 = @abs(q);
+                    if (aq > max_abs_q) max_abs_q = aq;
+                }
+            }
+            const vec_max: i32 = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
+            if (vec_max > max_abs_q) max_abs_q = vec_max;
+            var any_nonzero = max_abs_q != 0;
 
+            if (!fast_quant and max_abs_q == 1) {
                 // Marginal-band zeroing: if a band only produces sparse ±1 lines whose
                 // quantized distortion is >= 95% of the band's total energy (< 0.22 dB SNR),
                 // zeroing saves spectral + scalefactor + section bits without creating HF holes.
-                // Since |q| <= 1 here, |q|^(4/3) == |q| so dequantization needs no pow43 LUT.
-                if (any_nonzero and max_abs_q == 1) {
-                    const gain = quant_tables.gain_table[sf_u8];
-                    var band_dist: f32 = 0.0;
-                    for (0..g_len) |w| {
-                        const base = (win_base + w) * 128;
-                        for (start..end) |k| {
-                            const q = ch.quantized[base + k];
-                            const recon: f32 = if (q > 0) gain else if (q < 0) -gain else 0.0;
-                            const d = input.spectrum[base + k] - recon;
-                            band_dist += d * d;
-                        }
+                // Since |q| <= 1 here, |q|^(4/3) == |q|, so recon = float(q) * gain.
+                const gain = quant_tables.gain_table[sf_u8];
+                const neg_gain8: simd.F32x8 = @splat(-gain);
+                const neg_gain4: simd.F32x4 = @splat(-gain);
+                var dist_v8: simd.F32x8 = @splat(0.0);
+                var dist_v4: simd.F32x4 = @splat(0.0);
+                var band_dist: f32 = 0.0;
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    var k: usize = start;
+                    while (k + 8 <= end) : (k += 8) {
+                        const qv: @Vector(8, i16) = ch.quantized[base + k ..][0..8].*;
+                        const qf: simd.F32x8 = @floatFromInt(qv);
+                        const sv: simd.F32x8 = input.spectrum[base + k ..][0..8].*;
+                        const d = @mulAdd(simd.F32x8, qf, neg_gain8, sv);
+                        dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
                     }
-                    if (band_dist >= 0.95 * scratch.band_energy[idx]) {
-                        zeroBand(&ch.quantized, win_base, g_len, start, end);
-                        any_nonzero = false;
+                    while (k + 4 <= end) : (k += 4) {
+                        const qv: @Vector(4, i16) = ch.quantized[base + k ..][0..4].*;
+                        const qf: simd.F32x4 = @floatFromInt(qv);
+                        const sv: simd.F32x4 = input.spectrum[base + k ..][0..4].*;
+                        const d = @mulAdd(simd.F32x4, qf, neg_gain4, sv);
+                        dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
                     }
+                    while (k < end) : (k += 1) {
+                        const q: f32 = @floatFromInt(ch.quantized[base + k]);
+                        const d = input.spectrum[base + k] - q * gain;
+                        band_dist += d * d;
+                    }
+                }
+                band_dist += @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
+                if (band_dist >= 0.95 * scratch.band_energy[idx]) {
+                    zeroBand(&ch.quantized, win_base, g_len, start, end);
+                    any_nonzero = false;
                 }
             }
 
@@ -1188,7 +1344,7 @@ test "quantizeChannelAtOffset fixed-point loop maintains |delta| <= 60 when lift
 
     var scratch: ChannelQuantScratch = .{};
     for (0..16) |k| {
-        scratch.is_neg[k] = false;
+        scratch.neg_mask[k] = 0;
         scratch.abs_pow34[k] = quant_tables.pow34(spec[k]);
     }
     const base_sfs = [_]i16{ 40, 75, 135, 160 };

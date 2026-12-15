@@ -173,7 +173,7 @@ pub fn runEncode(allocator: std.mem.Allocator, io_ctx: Io, opts: args.EncodeOpti
     var enc = try libpomaac.Encoder.init(allocator, enc_cfg);
     defer enc.deinit();
 
-    const chunk_frames: usize = 1024;
+    const chunk_frames: usize = 4096;
     var maybe_resampler: ?resample.Resampler = null;
     defer if (maybe_resampler) |*r| r.deinit();
     if (src_info.sample_rate != enc_rate) {

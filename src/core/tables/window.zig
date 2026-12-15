@@ -56,10 +56,24 @@ pub fn makeKbdHalfWindow(comptime n: usize, comptime alpha: f64) [n]f32 {
     return out;
 }
 
+fn reverseHalfWindow(comptime n: usize, w: [n]f32) [n]f32 {
+    @setEvalBranchQuota(n * 8);
+    var out: [n]f32 = undefined;
+    for (0..n) |i| {
+        out[i] = w[n - 1 - i];
+    }
+    return out;
+}
+
 pub const sine_long_half: [1024]f32 = makeSineHalfWindow(1024);
 pub const sine_short_half: [128]f32 = makeSineHalfWindow(128);
 pub const kbd_long_half: [1024]f32 = makeKbdHalfWindow(1024, 4.0);
 pub const kbd_short_half: [128]f32 = makeKbdHalfWindow(128, 6.0);
+
+pub const sine_long_half_rev: [1024]f32 = reverseHalfWindow(1024, sine_long_half);
+pub const sine_short_half_rev: [128]f32 = reverseHalfWindow(128, sine_short_half);
+pub const kbd_long_half_rev: [1024]f32 = reverseHalfWindow(1024, kbd_long_half);
+pub const kbd_short_half_rev: [128]f32 = reverseHalfWindow(128, kbd_short_half);
 
 test "comptime sine and KBD windows satisfy Princen-Bradley perfect reconstruction" {
     // For symmetric windows of length 2*N stored as half-window w[0..N]:

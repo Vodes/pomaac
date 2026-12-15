@@ -106,6 +106,38 @@ pub const BlockSwitcher = struct {
         for (&self.states) |*s| s.reset();
     }
 
+    fn runBiquadSubblockSanitized(
+        c: BiquadHpf,
+        samples: *const [samples_per_subblock]f32,
+        z1_io: *f32,
+        z2_io: *f32,
+    ) struct { sub_e: f32, sub_p: f32 } {
+        var z1 = z1_io.*;
+        var z2 = z2_io.*;
+        var sub_e: f32 = 0.0;
+        var sub_p: f32 = 0.0;
+        for (samples) |raw_x| {
+            const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
+            const y = c.b0 * x + z1;
+            z1 = c.b1 * x - c.a1 * y + z2;
+            z2 = c.b2 * x - c.a2 * y;
+            if (!std.math.isFinite(y) or !std.math.isFinite(z1) or !std.math.isFinite(z2)) {
+                z1 = 0.0;
+                z2 = 0.0;
+                continue;
+            }
+            sub_e += y * y;
+            const ay = @abs(y);
+            if (ay > sub_p) sub_p = ay;
+        }
+        z1_io.* = z1;
+        z2_io.* = z2;
+        return .{
+            .sub_e = if (std.math.isFinite(sub_e)) sub_e else 0.0,
+            .sub_p = if (std.math.isFinite(sub_p)) sub_p else 0.0,
+        };
+    }
+
     /// Analyzes the lookahead hop (`next_hop`, scaled to 16-bit PCM domain) for channel `ch`
     /// and returns true if a transient attack was detected in `next_hop`.
     pub fn detectAttack(self: *BlockSwitcher, ch: usize, next_hop: *const [1024]f32) bool {
@@ -120,28 +152,27 @@ pub const BlockSwitcher = struct {
         var attack = false;
 
         for (0..subblocks_per_hop) |sb| {
-            const base = sb * samples_per_subblock;
+            const sub = next_hop[sb * samples_per_subblock ..][0..samples_per_subblock];
+            const z1_saved = z1;
+            const z2_saved = z2;
             var sub_e: f32 = 0.0;
             var sub_p: f32 = 0.0;
 
-            for (0..samples_per_subblock) |i| {
-                const raw_x = next_hop[base + i];
-                const x: f32 = if (std.math.isFinite(raw_x)) raw_x else 0.0;
-                const y = c.b0 * x + z1;
-                z1 = c.b1 * x - c.a1 * y + z2;
+            for (sub) |x| {
+                const y = @mulAdd(f32, c.b0, x, z1);
+                z1 = @mulAdd(f32, c.b1, x, z2) - c.a1 * y;
                 z2 = c.b2 * x - c.a2 * y;
-                if (!std.math.isFinite(y) or !std.math.isFinite(z1) or !std.math.isFinite(z2)) {
-                    z1 = 0.0;
-                    z2 = 0.0;
-                    continue;
-                }
-                sub_e += y * y;
-                const ay = @abs(y);
-                if (ay > sub_p) sub_p = ay;
+                sub_e = @mulAdd(f32, y, y, sub_e);
+                sub_p = @max(sub_p, @abs(y));
             }
 
-            if (!std.math.isFinite(sub_e)) sub_e = 0.0;
-            if (!std.math.isFinite(sub_p)) sub_p = 0.0;
+            if (!std.math.isFinite(sub_e) or !std.math.isFinite(sub_p) or !std.math.isFinite(z1) or !std.math.isFinite(z2)) {
+                z1 = z1_saved;
+                z2 = z2_saved;
+                const clean = runBiquadSubblockSanitized(c, sub, &z1, &z2);
+                sub_e = clean.sub_e;
+                sub_p = clean.sub_p;
+            }
 
             const energy_hit = (sub_e > self.min_energy_gate) and (sub_e > self.energy_ratio * avg_e);
             const peak_hit = (sub_p > self.min_peak_gate) and (sub_p > self.peak_ratio * avg_p) and (sub_e > self.min_energy_gate * 0.5);
@@ -159,6 +190,97 @@ pub const BlockSwitcher = struct {
         st.z2 = z2;
         st.avg_energy = avg_e;
         st.avg_peak = avg_p;
+        return attack;
+    }
+
+    /// Runs transient detection on a paired CPE (`ch_l`, `ch_r`) simultaneously using 2-lane SIMD
+    /// to halve biquad IIR dependency latency.
+    fn detectAttackPair(
+        self: *BlockSwitcher,
+        ch_l: usize,
+        hop_l: *const [1024]f32,
+        ch_r: usize,
+        hop_r: *const [1024]f32,
+    ) bool {
+        if (!self.allow_short) return false;
+        const F2 = @Vector(2, f32);
+        const st_l = &self.states[ch_l];
+        const st_r = &self.states[ch_r];
+        const c = self.hpf;
+        const b0: F2 = @splat(c.b0);
+        const b1: F2 = @splat(c.b1);
+        const b2: F2 = @splat(c.b2);
+        const a1: F2 = @splat(c.a1);
+        const a2: F2 = @splat(c.a2);
+
+        var z1: F2 = .{ st_l.z1, st_r.z1 };
+        var z2: F2 = .{ st_l.z2, st_r.z2 };
+        var avg_e_l = st_l.avg_energy;
+        var avg_p_l = st_l.avg_peak;
+        var avg_e_r = st_r.avg_energy;
+        var avg_p_r = st_r.avg_peak;
+        var attack = false;
+
+        for (0..subblocks_per_hop) |sb| {
+            const sub_l = hop_l[sb * samples_per_subblock ..][0..samples_per_subblock];
+            const sub_r = hop_r[sb * samples_per_subblock ..][0..samples_per_subblock];
+            const z1_saved = z1;
+            const z2_saved = z2;
+            var sub_e: F2 = @splat(0.0);
+            var sub_p: F2 = @splat(0.0);
+
+            for (0..samples_per_subblock) |i| {
+                const x: F2 = .{ sub_l[i], sub_r[i] };
+                const y = @mulAdd(F2, b0, x, z1);
+                z1 = @mulAdd(F2, b1, x, z2) - a1 * y;
+                z2 = b2 * x - a2 * y;
+                sub_e = @mulAdd(F2, y, y, sub_e);
+                sub_p = @max(sub_p, @abs(y));
+            }
+
+            var se_l = sub_e[0];
+            var sp_l = sub_p[0];
+            var se_r = sub_e[1];
+            var sp_r = sub_p[1];
+            if (!std.math.isFinite(se_l) or !std.math.isFinite(sp_l) or !std.math.isFinite(z1[0]) or !std.math.isFinite(z2[0])) {
+                var zl1 = z1_saved[0];
+                var zl2 = z2_saved[0];
+                const clean = runBiquadSubblockSanitized(c, sub_l, &zl1, &zl2);
+                z1[0] = zl1;
+                z2[0] = zl2;
+                se_l = clean.sub_e;
+                sp_l = clean.sub_p;
+            }
+            if (!std.math.isFinite(se_r) or !std.math.isFinite(sp_r) or !std.math.isFinite(z1[1]) or !std.math.isFinite(z2[1])) {
+                var zr1 = z1_saved[1];
+                var zr2 = z2_saved[1];
+                const clean = runBiquadSubblockSanitized(c, sub_r, &zr1, &zr2);
+                z1[1] = zr1;
+                z2[1] = zr2;
+                se_r = clean.sub_e;
+                sp_r = clean.sub_p;
+            }
+
+            const hit_l = ((se_l > self.min_energy_gate) and (se_l > self.energy_ratio * avg_e_l)) or
+                ((sp_l > self.min_peak_gate) and (sp_l > self.peak_ratio * avg_p_l) and (se_l > self.min_energy_gate * 0.5));
+            const hit_r = ((se_r > self.min_energy_gate) and (se_r > self.energy_ratio * avg_e_r)) or
+                ((sp_r > self.min_peak_gate) and (sp_r > self.peak_ratio * avg_p_r) and (se_r > self.min_energy_gate * 0.5));
+            if (hit_l or hit_r) attack = true;
+
+            avg_e_l = followAsymmetric(avg_e_l, se_l, 5e4, 5e5);
+            avg_p_l = followAsymmetric(avg_p_l, sp_l, 80.0, 100.0);
+            avg_e_r = followAsymmetric(avg_e_r, se_r, 5e4, 5e5);
+            avg_p_r = followAsymmetric(avg_p_r, sp_r, 80.0, 100.0);
+        }
+
+        st_l.z1 = z1[0];
+        st_l.z2 = z2[0];
+        st_l.avg_energy = avg_e_l;
+        st_l.avg_peak = avg_p_l;
+        st_r.z1 = z1[1];
+        st_r.z2 = z2[1];
+        st_r.avg_energy = avg_e_r;
+        st_r.avg_peak = avg_p_r;
         return attack;
     }
 
@@ -210,9 +332,7 @@ pub const BlockSwitcher = struct {
                     out_shapes[l.ch] = default_shape;
                 },
                 .cpe => |p| {
-                    const atk_l = self.detectAttack(p.left, &next_hops[p.left]);
-                    const atk_r = self.detectAttack(p.right, &next_hops[p.right]);
-                    const joint_atk = atk_l or atk_r;
+                    const joint_atk = self.detectAttackPair(p.left, &next_hops[p.left], p.right, &next_hops[p.right]);
                     const next_seq = advanceSequence(self.states[p.left].curr_seq, joint_atk);
                     self.states[p.left].curr_seq = next_seq;
                     self.states[p.right].curr_seq = next_seq;
