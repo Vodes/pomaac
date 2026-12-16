@@ -1,7 +1,9 @@
 //! Public root module for `libpomaac` — reusable Zig AAC encoder core.
 
+const build_options = @import("build_options");
 pub const config = @import("config.zig");
 pub const encoder = @import("encoder.zig");
+pub const dispatch = @import("dispatch.zig");
 pub const pool = @import("pool.zig");
 pub const simd = struct {
     pub const dispatch = @import("simd/dispatch.zig");
@@ -37,7 +39,7 @@ pub const OutputFormat = config.OutputFormat;
 pub const ChannelLayout = config.ChannelLayout;
 pub const StreamInfo = config.StreamInfo;
 pub const FinishStats = config.FinishStats;
-pub const Encoder = encoder.Encoder;
+pub const Encoder = if (build_options.v3_dispatch) dispatch.DispatchedEncoder else encoder.Encoder;
 pub const Packet = encoder.Packet;
 pub const PullResult = encoder.PullResult;
 
@@ -45,6 +47,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = config;
     _ = encoder;
+    _ = dispatch;
     _ = pool;
     _ = simd.dispatch;
     _ = simd.ops;

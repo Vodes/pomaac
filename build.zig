@@ -17,10 +17,53 @@ pub fn build(b: *std.Build) void {
         "Build slim CoreFoundation/CoreAudioToolbox compatibility DLLs for qaac (default: true on Windows)",
     ) orelse (target.result.os.tag == .windows);
 
+    // On x86_64 builds without compile-time AVX2+FMA (e.g. portable `-Dcpu=baseline`),
+    // optionally bundle a separately compiled `x86_64_v3` encoder object and dispatch
+    // at runtime via CPUID + XGETBV.
+    const can_dispatch_v3 = target.result.cpu.arch == .x86_64 and
+        !(std.Target.x86.featureSetHas(target.result.cpu.features, .avx2) and
+            std.Target.x86.featureSetHas(target.result.cpu.features, .fma));
+    const runtime_dispatch = b.option(
+        bool,
+        "runtime-dispatch",
+        "Bundle runtime-dispatched x86_64_v3 (AVX2+FMA) encoder backend on non-AVX2 x86_64 targets (default: true)",
+    ) orelse true;
+    const enable_v3_dispatch = runtime_dispatch and can_dispatch_v3;
+
     // -------------------------------------------------------------------------
     // 1. Core library: libpomaac (Zig module + C ABI static/shared libraries)
     // -------------------------------------------------------------------------
     const pffft_lib = deps.pffft.build(b, target, optimize);
+    const core_options = b.addOptions();
+    core_options.addOption(bool, "v3_dispatch", enable_v3_dispatch);
+    core_options.addOption(bool, "v3_export", false);
+
+    const v3_obj: ?*std.Build.Step.Compile = if (enable_v3_dispatch) blk: {
+        var v3_query = target.query;
+        v3_query.cpu_arch = .x86_64;
+        v3_query.cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 };
+        v3_query.cpu_features_add = .empty;
+        v3_query.cpu_features_sub = .empty;
+        const v3_target = b.resolveTargetQuery(v3_query);
+
+        const v3_options = b.addOptions();
+        v3_options.addOption(bool, "v3_dispatch", false);
+        v3_options.addOption(bool, "v3_export", true);
+
+        const v3_mod = b.createModule(.{
+            .root_source_file = b.path("src/core/dispatch.zig"),
+            .target = v3_target,
+            .optimize = optimize,
+            .strip = strip,
+            .link_libc = true,
+            .pic = if (target.result.os.tag != .windows) true else null,
+        });
+        v3_mod.addOptions("build_options", v3_options);
+        break :blk b.addObject(.{
+            .name = "pomaac_v3",
+            .root_module = v3_mod,
+        });
+    } else null;
 
     const libpomaac_mod = b.addModule("libpomaac", .{
         .root_source_file = b.path("src/core/root.zig"),
@@ -29,7 +72,9 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .link_libc = true,
     });
+    libpomaac_mod.addOptions("build_options", core_options);
     libpomaac_mod.linkLibrary(pffft_lib);
+    if (v3_obj) |obj| libpomaac_mod.addObject(obj);
 
     const c_api_static_mod = b.createModule(.{
         .root_source_file = b.path("src/core/c_api.zig"),

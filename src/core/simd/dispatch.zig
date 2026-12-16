@@ -27,6 +27,7 @@ pub const CpuFeatures = struct {
     avx2: bool = false,
     fma: bool = false,
     avx512f: bool = false,
+    x86_64_v3: bool = false,
     neon: bool = false,
 };
 
@@ -46,7 +47,8 @@ pub fn detectCpuFeatures() CpuFeatures {
 fn detectX86_64() CpuFeatures {
     if (builtin.cpu.arch != .x86_64) unreachable;
 
-    // Query leaf 1 (OSXSAVE + AVX + FMA) and leaf 7 (AVX2 + AVX-512F),
+    // Query leaf 1 (CMOV/SSE/SSE2/SSE3..SSE4.2/FMA/CX16/MOVBE/POPCNT/XSAVE/OSXSAVE/AVX/F16C),
+    // leaf 7 (BMI1/AVX2/BMI2/AVX-512F), and extended leaf 0x80000001 (LAHF_LM/LZCNT),
     // verifying OS XCR0 state via XGETBV before claiming AVX/AVX-512 usability.
     const leaf0 = cpuid(0, 0);
     const max_leaf = leaf0.eax;
@@ -55,27 +57,55 @@ fn detectX86_64() CpuFeatures {
     }
 
     const leaf1 = cpuid(1, 0);
+    const has_sse3 = (leaf1.ecx & (1 << 0)) != 0;
+    const has_ssse3 = (leaf1.ecx & (1 << 9)) != 0;
+    const has_fma = (leaf1.ecx & (1 << 12)) != 0;
+    const has_cx16 = (leaf1.ecx & (1 << 13)) != 0;
+    const has_sse41 = (leaf1.ecx & (1 << 19)) != 0;
+    const has_sse42 = (leaf1.ecx & (1 << 20)) != 0;
+    const has_movbe = (leaf1.ecx & (1 << 22)) != 0;
+    const has_popcnt = (leaf1.ecx & (1 << 23)) != 0;
+    const has_xsave = (leaf1.ecx & (1 << 26)) != 0;
     const has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
     const has_avx = (leaf1.ecx & (1 << 28)) != 0;
-    const has_fma = (leaf1.ecx & (1 << 12)) != 0;
+    const has_f16c = (leaf1.ecx & (1 << 29)) != 0;
+    const has_cmov_sse2 = (leaf1.edx & ((1 << 15) | (1 << 25) | (1 << 26))) == ((1 << 15) | (1 << 25) | (1 << 26));
 
     var os_avx = false;
     var os_avx512 = false;
-    if (has_osxsave) {
+    if (has_xsave and has_osxsave) {
         const xcr0 = xgetbv0();
         os_avx = (xcr0 & 0x6) == 0x6;
         os_avx512 = (xcr0 & 0xE6) == 0xE6;
     }
 
+    var has_bmi1 = false;
     var has_avx2 = false;
+    var has_bmi2 = false;
     var has_avx512f = false;
     if (max_leaf >= 7) {
         const leaf7 = cpuid(7, 0);
+        has_bmi1 = (leaf7.ebx & (1 << 3)) != 0;
         has_avx2 = os_avx and has_avx and ((leaf7.ebx & (1 << 5)) != 0);
+        has_bmi2 = (leaf7.ebx & (1 << 8)) != 0;
         has_avx512f = os_avx512 and has_avx2 and ((leaf7.ebx & (1 << 16)) != 0);
     }
 
+    const ext_max = cpuid(0x8000_0000, 0).eax;
+    var has_lahf_lm = false;
+    var has_lzcnt = false;
+    if (ext_max >= 0x8000_0001) {
+        const ext1 = cpuid(0x8000_0001, 0);
+        has_lahf_lm = (ext1.ecx & (1 << 0)) != 0;
+        has_lzcnt = (ext1.ecx & (1 << 5)) != 0;
+    }
+
     const usable_fma = os_avx and has_avx and has_fma;
+    const has_v3 = has_cmov_sse2 and has_sse3 and has_ssse3 and has_cx16 and
+        has_sse41 and has_sse42 and has_popcnt and has_movbe and has_xsave and
+        has_f16c and has_bmi1 and has_bmi2 and has_lahf_lm and has_lzcnt and
+        has_avx2 and usable_fma;
+
     const tier: CpuTier = if (has_avx512f)
         .x86_avx512f
     else if (has_avx2 and usable_fma)
@@ -89,6 +119,7 @@ fn detectX86_64() CpuFeatures {
         .avx2 = has_avx2,
         .fma = usable_fma,
         .avx512f = has_avx512f,
+        .x86_64_v3 = has_v3,
     };
 }
 
