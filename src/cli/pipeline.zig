@@ -1,6 +1,7 @@
 //! Streaming decode -> optional r8brain resample -> libpomaac encode -> L-SMASH/ADTS mux pipeline.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const libpomaac = @import("libpomaac");
 const audio_io = @import("io");
@@ -75,14 +76,13 @@ pub fn computeNoDelayTrim(encoder_delay_samples: u32, frame_size_samples: u32) N
 }
 
 const PushState = struct {
-    allocator: std.mem.Allocator,
     enc: *libpomaac.Encoder,
     sink: *Sink,
     pkt_buf: []u8,
     channels: usize,
-    chunk_frames: usize,
     no_delay: bool,
     no_delay_plan: NoDelayPlan,
+    no_delay_zero_buf: []const f32 = &.{},
     no_delay_primed: bool = false,
     lead_silence_pushed: u64 = 0,
     packets_to_drop: u64 = 0,
@@ -126,14 +126,12 @@ const PushState = struct {
             self.packets_to_drop = self.no_delay_plan.trim_frames;
             if (self.no_delay_plan.lead_silence_frames > 0) {
                 var remaining: usize = @intCast(self.no_delay_plan.lead_silence_frames);
-                const zero_chunk_frames = @min(remaining, self.chunk_frames);
-                const zero_buf = try self.allocator.alloc(f32, zero_chunk_frames * self.channels);
-                defer self.allocator.free(zero_buf);
-                @memset(zero_buf, 0.0);
+                const zero_chunk_frames = self.no_delay_zero_buf.len / self.channels;
+                std.debug.assert(zero_chunk_frames > 0);
 
                 while (remaining > 0) {
                     const n = @min(remaining, zero_chunk_frames);
-                    try self.pushRaw(zero_buf[0 .. n * self.channels]);
+                    try self.pushRaw(self.no_delay_zero_buf[0 .. n * self.channels]);
                     remaining -= n;
                 }
                 self.lead_silence_pushed = self.no_delay_plan.lead_silence_frames;
@@ -181,6 +179,7 @@ pub fn runEncode(
         .bitrate_bps = job.settings.bitrate_bps,
         .vbr_quality = job.settings.vbr_quality,
         .fast = job.settings.fast,
+        .threads = job.settings.threads,
         .output_format = if (job.container == .adts) .adts else .raw,
     };
 
@@ -229,54 +228,54 @@ pub fn runEncode(
             .raw => |*r| r.close(),
         };
 
-        const in_buf = try allocator.alloc(f32, chunk_frames * channels);
-        defer allocator.free(in_buf);
-
-        const rs_buf: ?[]f32 = if (maybe_resampler) |*rs| blk: {
-            const rs_out_cap = @max(rs.maxOutFrames(chunk_frames), 1);
-            break :blk try allocator.alloc(f32, rs_out_cap * channels);
-        } else null;
-        defer if (rs_buf) |buf| allocator.free(buf);
-
         const pkt_buf = try allocator.alloc(u8, stream_info.max_packet_bytes);
         defer allocator.free(pkt_buf);
 
         const no_delay_plan = computeNoDelayTrim(stream_info.encoder_delay_samples, stream_info.frame_size_samples);
+        // Pre-allocate the `--no-delay` leading-silence buffer before spawning the decode
+        // producer thread so the consumer performs zero Zig-allocator calls concurrently.
+        const no_delay_zero_buf: ?[]f32 = if (job.settings.no_delay and no_delay_plan.lead_silence_frames > 0) blk: {
+            const zero_chunk_frames: usize = @min(@as(usize, @intCast(no_delay_plan.lead_silence_frames)), chunk_frames);
+            const buf = try allocator.alloc(f32, zero_chunk_frames * channels);
+            @memset(buf, 0.0);
+            break :blk buf;
+        } else null;
+        defer if (no_delay_zero_buf) |buf| allocator.free(buf);
+
         var push_state: PushState = .{
-            .allocator = allocator,
             .enc = &enc,
             .sink = &sink,
             .pkt_buf = pkt_buf,
             .channels = channels,
-            .chunk_frames = chunk_frames,
             .no_delay = job.settings.no_delay,
             .no_delay_plan = no_delay_plan,
+            .no_delay_zero_buf = no_delay_zero_buf orelse &.{},
         };
 
-        while (true) {
-            const read_frames = try source.readFramesF32(in_buf);
-            if (read_frames == 0) break;
-            src_frames_read += read_frames;
-
-            const pcm_to_push: []const f32 = if (maybe_resampler) |*rs| blk: {
-                const out_buf = rs_buf.?;
-                const out_frames = try rs.processInterleavedF32(in_buf[0 .. read_frames * channels], out_buf);
-                break :blk out_buf[0 .. out_frames * channels];
-            } else in_buf[0 .. read_frames * channels];
-
-            try push_state.push(pcm_to_push);
-            if (progress) |p| {
-                try p.update(src_frames_read, push_state.pkt_stats.audio_bytes);
-            }
-        }
-
-        if (maybe_resampler) |*rs| {
-            const out_buf = rs_buf.?;
-            while (true) {
-                const out_frames = try rs.drainInterleavedF32(out_buf);
-                if (out_frames == 0) break;
-                try push_state.push(out_buf[0 .. out_frames * channels]);
-            }
+        const use_threaded_decode = !builtin.single_threaded and job.settings.threads != 1;
+        if (use_threaded_decode) {
+            try runDecodeEncodeThreaded(
+                allocator,
+                io_ctx,
+                &source,
+                &maybe_resampler,
+                &push_state,
+                progress,
+                chunk_frames,
+                channels,
+                &src_frames_read,
+            );
+        } else {
+            try runDecodeEncodeSync(
+                allocator,
+                &source,
+                &maybe_resampler,
+                &push_state,
+                progress,
+                chunk_frames,
+                channels,
+                &src_frames_read,
+            );
         }
 
         enc.flush();
@@ -347,6 +346,284 @@ pub fn runEncode(
     return summary;
 }
 
+fn runDecodeEncodeSync(
+    allocator: std.mem.Allocator,
+    source: *audio_io.AudioSource,
+    maybe_resampler: *?resample.Resampler,
+    push_state: *PushState,
+    progress: ?*ui.ProgressTracker,
+    chunk_frames: usize,
+    channels: usize,
+    src_frames_read: *u64,
+) !void {
+    const in_buf = try allocator.alloc(f32, chunk_frames * channels);
+    defer allocator.free(in_buf);
+
+    const rs_buf: ?[]f32 = if (maybe_resampler.*) |*rs| blk: {
+        const rs_out_cap = @max(rs.maxOutFrames(chunk_frames), 1);
+        break :blk try allocator.alloc(f32, rs_out_cap * channels);
+    } else null;
+    defer if (rs_buf) |buf| allocator.free(buf);
+
+    while (true) {
+        const read_frames = try source.readFramesF32(in_buf);
+        if (read_frames == 0) break;
+        src_frames_read.* += read_frames;
+
+        const pcm_to_push: []const f32 = if (maybe_resampler.*) |*rs| blk: {
+            const out_buf = rs_buf.?;
+            const out_frames = try rs.processInterleavedF32(in_buf[0 .. read_frames * channels], out_buf);
+            break :blk out_buf[0 .. out_frames * channels];
+        } else in_buf[0 .. read_frames * channels];
+
+        try push_state.push(pcm_to_push);
+        if (progress) |p| {
+            try p.update(src_frames_read.*, push_state.pkt_stats.audio_bytes);
+        }
+    }
+
+    if (maybe_resampler.*) |*rs| {
+        const out_buf = rs_buf.?;
+        while (true) {
+            const out_frames = try rs.drainInterleavedF32(out_buf);
+            if (out_frames == 0) break;
+            try push_state.push(out_buf[0 .. out_frames * channels]);
+        }
+    }
+}
+
+/// Bounded SPSC ring buffer decoupling file/pipe decoding + optional resampling
+/// from AAC encoding and container muxing. Preserves exact FIFO chunk ordering.
+const DecodeQueue = struct {
+    const ring_slots: usize = 4;
+
+    const Slot = struct {
+        pcm: []f32,
+        frames: usize = 0,
+        src_frames_delta: u64 = 0,
+    };
+
+    io: Io,
+    mutex: Io.Mutex = .init,
+    not_empty: Io.Condition = .init,
+    not_full: Io.Condition = .init,
+    slots: [ring_slots]Slot,
+    head: usize = 0,
+    tail: usize = 0,
+    count: usize = 0,
+    eof: bool = false,
+    abort: bool = false,
+    producer_err: ?anyerror = null,
+
+    fn acquireWriteSlot(self: *DecodeQueue) ?*Slot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.count == ring_slots and !self.abort) {
+            self.not_full.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.abort) return null;
+        return &self.slots[self.tail];
+    }
+
+    fn publishWriteSlot(self: *DecodeQueue, frames: usize, src_frames_delta: u64) void {
+        self.mutex.lockUncancelable(self.io);
+        self.slots[self.tail].frames = frames;
+        self.slots[self.tail].src_frames_delta = src_frames_delta;
+        self.tail = (self.tail + 1) % ring_slots;
+        self.count += 1;
+        self.not_empty.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn finishProducer(self: *DecodeQueue, err: ?anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        if (err) |e| self.producer_err = e;
+        self.eof = true;
+        self.not_empty.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn peekReadSlot(self: *DecodeQueue) anyerror!?*const Slot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.count == 0 and !self.eof) {
+            self.not_empty.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.producer_err) |err| return err;
+        if (self.count == 0) return null;
+        return &self.slots[self.head];
+    }
+
+    fn releaseReadSlot(self: *DecodeQueue) void {
+        self.mutex.lockUncancelable(self.io);
+        self.head = (self.head + 1) % ring_slots;
+        self.count -= 1;
+        self.not_full.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn requestAbort(self: *DecodeQueue) void {
+        self.mutex.lockUncancelable(self.io);
+        self.abort = true;
+        self.not_full.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn isAborted(self: *DecodeQueue) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.abort;
+    }
+};
+
+const DecodeProducer = struct {
+    source: *audio_io.AudioSource,
+    maybe_resampler: *?resample.Resampler,
+    in_buf: ?[]f32,
+    channels: usize,
+    queue: *DecodeQueue,
+
+    fn run(self: *DecodeProducer) void {
+        if (self.maybe_resampler.*) |*rs| {
+            const in_pcm = self.in_buf.?;
+            while (true) {
+                if (self.queue.isAborted()) return;
+                const read_frames = self.source.readFramesF32(in_pcm) catch |err| {
+                    self.queue.finishProducer(err);
+                    return;
+                };
+                if (read_frames == 0) break;
+                const slot = self.queue.acquireWriteSlot() orelse return;
+                const out_frames = rs.processInterleavedF32(in_pcm[0 .. read_frames * self.channels], slot.pcm) catch |err| {
+                    self.queue.finishProducer(err);
+                    return;
+                };
+                self.queue.publishWriteSlot(out_frames, read_frames);
+            }
+            while (true) {
+                const slot = self.queue.acquireWriteSlot() orelse return;
+                const out_frames = rs.drainInterleavedF32(slot.pcm) catch |err| {
+                    self.queue.finishProducer(err);
+                    return;
+                };
+                if (out_frames == 0) break;
+                self.queue.publishWriteSlot(out_frames, 0);
+            }
+            self.queue.finishProducer(null);
+        } else {
+            while (true) {
+                const slot = self.queue.acquireWriteSlot() orelse return;
+                const read_frames = self.source.readFramesF32(slot.pcm) catch |err| {
+                    self.queue.finishProducer(err);
+                    return;
+                };
+                if (read_frames == 0) {
+                    self.queue.finishProducer(null);
+                    return;
+                }
+                self.queue.publishWriteSlot(read_frames, read_frames);
+            }
+        }
+    }
+};
+
+fn runDecodeEncodeThreaded(
+    allocator: std.mem.Allocator,
+    io_ctx: Io,
+    source: *audio_io.AudioSource,
+    maybe_resampler: *?resample.Resampler,
+    push_state: *PushState,
+    progress: ?*ui.ProgressTracker,
+    chunk_frames: usize,
+    channels: usize,
+    src_frames_read: *u64,
+) !void {
+    if (builtin.single_threaded) {
+        return runDecodeEncodeSync(
+            allocator,
+            source,
+            maybe_resampler,
+            push_state,
+            progress,
+            chunk_frames,
+            channels,
+            src_frames_read,
+        );
+    }
+
+    const spawned = blk: {
+        const slot_frames: usize = if (maybe_resampler.*) |*rs|
+            @max(rs.maxOutFrames(chunk_frames), 1)
+        else
+            chunk_frames;
+        const slot_samples = slot_frames * channels;
+
+        const ring_storage = try allocator.alloc(f32, DecodeQueue.ring_slots * slot_samples);
+        defer allocator.free(ring_storage);
+
+        const in_buf: ?[]f32 = if (maybe_resampler.* != null)
+            try allocator.alloc(f32, chunk_frames * channels)
+        else
+            null;
+        defer if (in_buf) |buf| allocator.free(buf);
+
+        var slots: [DecodeQueue.ring_slots]DecodeQueue.Slot = undefined;
+        for (0..DecodeQueue.ring_slots) |i| {
+            slots[i] = .{ .pcm = ring_storage[i * slot_samples .. (i + 1) * slot_samples] };
+        }
+
+        var queue: DecodeQueue = .{
+            .io = io_ctx,
+            .slots = slots,
+        };
+
+        var producer: DecodeProducer = .{
+            .source = source,
+            .maybe_resampler = maybe_resampler,
+            .in_buf = in_buf,
+            .channels = channels,
+            .queue = &queue,
+        };
+
+        const thread = std.Thread.spawn(.{}, DecodeProducer.run, .{&producer}) catch break :blk false;
+        // Always signal abort and join before tearing down ring buffers / source / resampler.
+        // Note: if reading from a live stdin pipe, join waits for any in-flight blocking read.
+        defer {
+            queue.requestAbort();
+            thread.join();
+        }
+
+        while (try queue.peekReadSlot()) |slot| {
+            const frames = slot.frames;
+            const src_delta = slot.src_frames_delta;
+            const pcm = slot.pcm[0 .. frames * channels];
+            src_frames_read.* += src_delta;
+            try push_state.push(pcm);
+            if (src_delta > 0) {
+                if (progress) |p| {
+                    try p.update(src_frames_read.*, push_state.pkt_stats.audio_bytes);
+                }
+            }
+            queue.releaseReadSlot();
+        }
+        break :blk true;
+    };
+
+    if (!spawned) {
+        // Ring buffers above are already freed before falling back to synchronous buffers.
+        return runDecodeEncodeSync(
+            allocator,
+            source,
+            maybe_resampler,
+            push_state,
+            progress,
+            chunk_frames,
+            channels,
+            src_frames_read,
+        );
+    }
+}
+
 fn formatEncoderSettings(buf: []u8, settings: args.EncodeSettings, src_rate: u32, enc_rate: u32) []const u8 {
     var fbs: std.Io.Writer = .fixed(buf);
     var q_buf: [16]u8 = undefined;
@@ -405,4 +682,155 @@ test "formatEncoderSettings formats canonical CLI flags for each rate mode" {
             .no_delay = true,
         }, 48000, 44100),
     );
+}
+
+fn writeTestWav(
+    allocator: std.mem.Allocator,
+    io_ctx: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    sample_rate: u32,
+    channels: u16,
+    frames: usize,
+) !void {
+    const bytes_per_sample: usize = 2;
+    const data_bytes: u32 = @intCast(frames * channels * bytes_per_sample);
+    const buf = try allocator.alloc(u8, 44 + data_bytes);
+    defer allocator.free(buf);
+
+    @memcpy(buf[0..4], "RIFF");
+    std.mem.writeInt(u32, buf[4..8], 36 + data_bytes, .little);
+    @memcpy(buf[8..12], "WAVE");
+    @memcpy(buf[12..16], "fmt ");
+    std.mem.writeInt(u32, buf[16..20], 16, .little);
+    std.mem.writeInt(u16, buf[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, buf[22..24], channels, .little);
+    std.mem.writeInt(u32, buf[24..28], sample_rate, .little);
+    std.mem.writeInt(u32, buf[28..32], sample_rate * @as(u32, channels) * @as(u32, bytes_per_sample), .little);
+    std.mem.writeInt(u16, buf[32..34], channels * @as(u16, bytes_per_sample), .little);
+    std.mem.writeInt(u16, buf[34..36], 16, .little);
+    @memcpy(buf[36..40], "data");
+    std.mem.writeInt(u32, buf[40..44], data_bytes, .little);
+
+    var rng = std.Random.DefaultPrng.init(0x504f4d414143);
+    const rand = rng.random();
+    const sr_f: f64 = @floatFromInt(sample_rate);
+    var off: usize = 44;
+    for (0..frames) |n| {
+        const t = @as(f64, @floatFromInt(n)) / sr_f;
+        const burst: f64 = if ((n % 4096) < 256) 0.45 else 0.08;
+        for (0..channels) |c| {
+            const freq = 220.0 + @as(f64, @floatFromInt(c)) * 137.5;
+            const tone = 0.25 * @sin(2.0 * std.math.pi * freq * t);
+            const noise = burst * (rand.float(f64) * 2.0 - 1.0);
+            const s = std.math.clamp(tone + noise, -0.98, 0.98);
+            const q: i16 = @intFromFloat(@round(s * 32767.0));
+            std.mem.writeInt(i16, buf[off..][0..2], q, .little);
+            off += 2;
+        }
+    }
+
+    const f = try dir.createFile(io_ctx, name, .{ .truncate = true });
+    defer f.close(io_ctx);
+    try f.writeStreamingAll(io_ctx, buf);
+}
+
+test "threaded decode/resample CLI pipeline matches --threads 1 bit-for-bit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    // 1) 5.1 surround at 48 kHz (direct decode + multichannel encoder threading)
+    try writeTestWav(alloc, io, tmp.dir, "in_51.wav", 48000, 6, 16384);
+    const in51 = try std.fmt.allocPrint(alloc, "{s}/in_51.wav", .{tmp_path});
+    defer alloc.free(in51);
+    const out51_st = try std.fmt.allocPrint(alloc, "{s}/out_51_st.aac", .{tmp_path});
+    defer alloc.free(out51_st);
+    const out51_mt = try std.fmt.allocPrint(alloc, "{s}/out_51_mt.aac", .{tmp_path});
+    defer alloc.free(out51_mt);
+
+    const sum51_st = try runEncode(alloc, io, .{
+        .input_path = in51,
+        .output_path = out51_st,
+        .container = .adts,
+        .settings = .{ .threads = 1, .vbr_quality = 7.0 },
+    }, null);
+    const sum51_mt = try runEncode(alloc, io, .{
+        .input_path = in51,
+        .output_path = out51_mt,
+        .container = .adts,
+        .settings = .{ .threads = 0, .vbr_quality = 7.0 },
+    }, null);
+    try std.testing.expectEqual(sum51_st.input_frames, sum51_mt.input_frames);
+    try std.testing.expectEqual(sum51_st.src_input_frames, sum51_mt.src_input_frames);
+    try std.testing.expectEqual(sum51_st.packets, sum51_mt.packets);
+    try std.testing.expectEqual(sum51_st.audio_bytes, sum51_mt.audio_bytes);
+
+    const bytes51_st = try tmp.dir.readFileAlloc(io, "out_51_st.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes51_st);
+    const bytes51_mt = try tmp.dir.readFileAlloc(io, "out_51_mt.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes51_mt);
+    try std.testing.expectEqualSlices(u8, bytes51_st, bytes51_mt);
+
+    // 2) Stereo 96 kHz -> 48 kHz (exercises threaded decode + r8brain resampling + drain)
+    try writeTestWav(alloc, io, tmp.dir, "in_96k.wav", 96000, 2, 24000);
+    const in96 = try std.fmt.allocPrint(alloc, "{s}/in_96k.wav", .{tmp_path});
+    defer alloc.free(in96);
+    const out96_st = try std.fmt.allocPrint(alloc, "{s}/out_96_st.aac", .{tmp_path});
+    defer alloc.free(out96_st);
+    const out96_mt = try std.fmt.allocPrint(alloc, "{s}/out_96_mt.aac", .{tmp_path});
+    defer alloc.free(out96_mt);
+
+    const sum96_st = try runEncode(alloc, io, .{
+        .input_path = in96,
+        .output_path = out96_st,
+        .container = .adts,
+        .settings = .{ .threads = 1, .vbr_quality = 7.0 },
+    }, null);
+    const sum96_mt = try runEncode(alloc, io, .{
+        .input_path = in96,
+        .output_path = out96_mt,
+        .container = .adts,
+        .settings = .{ .threads = 0, .vbr_quality = 7.0 },
+    }, null);
+    try std.testing.expectEqual(sum96_st.input_frames, sum96_mt.input_frames);
+    try std.testing.expectEqual(sum96_st.src_input_frames, sum96_mt.src_input_frames);
+    try std.testing.expectEqual(sum96_st.packets, sum96_mt.packets);
+
+    const bytes96_st = try tmp.dir.readFileAlloc(io, "out_96_st.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes96_st);
+    const bytes96_mt = try tmp.dir.readFileAlloc(io, "out_96_mt.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes96_mt);
+    try std.testing.expectEqualSlices(u8, bytes96_st, bytes96_mt);
+
+    // 3) Stereo 96 kHz -> 48 kHz with `--no-delay` (exercises pre-allocated silence priming + resampler)
+    const out96_nd_st = try std.fmt.allocPrint(alloc, "{s}/out_96_nd_st.aac", .{tmp_path});
+    defer alloc.free(out96_nd_st);
+    const out96_nd_mt = try std.fmt.allocPrint(alloc, "{s}/out_96_nd_mt.aac", .{tmp_path});
+    defer alloc.free(out96_nd_mt);
+
+    const sum_nd_st = try runEncode(alloc, io, .{
+        .input_path = in96,
+        .output_path = out96_nd_st,
+        .container = .adts,
+        .settings = .{ .threads = 1, .vbr_quality = 7.0, .no_delay = true },
+    }, null);
+    const sum_nd_mt = try runEncode(alloc, io, .{
+        .input_path = in96,
+        .output_path = out96_nd_mt,
+        .container = .adts,
+        .settings = .{ .threads = 0, .vbr_quality = 7.0, .no_delay = true },
+    }, null);
+    try std.testing.expectEqual(sum_nd_st.encoder_delay_samples, sum_nd_mt.encoder_delay_samples);
+    try std.testing.expectEqual(sum_nd_st.packets, sum_nd_mt.packets);
+    const bytes_nd_st = try tmp.dir.readFileAlloc(io, "out_96_nd_st.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes_nd_st);
+    const bytes_nd_mt = try tmp.dir.readFileAlloc(io, "out_96_nd_mt.aac", alloc, .limited(4 * 1024 * 1024));
+    defer alloc.free(bytes_nd_mt);
+    try std.testing.expectEqualSlices(u8, bytes_nd_st, bytes_nd_mt);
 }

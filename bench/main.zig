@@ -81,24 +81,32 @@ fn benchEncodeThroughput(
     var enc = try libpomaac.Encoder.init(allocator, cfg);
     defer enc.deinit();
 
-    // Synthesize a realistic multi-tone + transient stereo PCM frame (1024 stereo frames).
-    var pcm: [1024 * 2]f32 = undefined;
+    // Synthesize a realistic multi-tone + broadband PCM frame (1024 frames × channels).
+    const ch: usize = cfg.channels;
+    const pcm = try allocator.alloc(f32, 1024 * ch);
+    defer allocator.free(pcm);
+    var rng = std.Random.DefaultPrng.init(0x504f4d414143);
+    const rand = rng.random();
     for (0..1024) |i| {
         const t: f32 = @as(f32, @floatFromInt(i)) / 48000.0;
         const base = 0.25 * @sin(2.0 * std.math.pi * 440.0 * t) +
             0.15 * @sin(2.0 * std.math.pi * 1760.0 * t) +
             0.10 * @sin(2.0 * std.math.pi * 6200.0 * t);
         const side = 0.08 * @cos(2.0 * std.math.pi * 980.0 * t);
-        pcm[i * 2] = base + side;
-        pcm[i * 2 + 1] = base - side;
+        for (0..ch) |c| {
+            const sign: f32 = if ((c & 1) == 0) 1.0 else -1.0;
+            const noise = 0.06 * (rand.float(f32) * 2.0 - 1.0);
+            pcm[i * ch + c] = base + sign * side + noise;
+        }
     }
 
-    var pkt_buf: [4096]u8 = undefined;
+    const pkt_buf = try allocator.alloc(u8, enc.streamInfo().max_packet_bytes);
+    defer allocator.free(pkt_buf);
     // Warmup 32 frames.
     for (0..32) |_| {
-        _ = try enc.pushInterleavedF32(&pcm);
+        _ = try enc.pushInterleavedF32(pcm);
         while (true) {
-            switch (try enc.pullPacket(&pkt_buf)) {
+            switch (try enc.pullPacket(pkt_buf)) {
                 .packet => |p| std.mem.doNotOptimizeAway(p.bytes.len),
                 .need_more_input, .end_of_stream => break,
             }
@@ -109,9 +117,9 @@ fn benchEncodeThroughput(
     var total_bytes: usize = 0;
     var coded_packets: usize = 0;
     for (0..num_frames) |_| {
-        _ = try enc.pushInterleavedF32(&pcm);
+        _ = try enc.pushInterleavedF32(pcm);
         while (true) {
-            switch (try enc.pullPacket(&pkt_buf)) {
+            switch (try enc.pullPacket(pkt_buf)) {
                 .packet => |p| {
                     total_bytes += p.bytes.len;
                     coded_packets += 1;
@@ -220,6 +228,48 @@ pub fn main(init: std.process.Init) !void {
         .bitrate_mode = .cbr,
         .bitrate_bps = 128_000,
         .fast = true,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 5.1 TVBR 7.0 (1T)", .{
+        .sample_rate = 48000,
+        .channels = 6,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+        .threads = 1,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 5.1 TVBR 7.0 (auto)", .{
+        .sample_rate = 48000,
+        .channels = 6,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+        .threads = 0,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 5.1 CBR 384 (1T)", .{
+        .sample_rate = 48000,
+        .channels = 6,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 384_000,
+        .threads = 1,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 5.1 CBR 384 (auto)", .{
+        .sample_rate = 48000,
+        .channels = 6,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 384_000,
+        .threads = 0,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 7.1 TVBR 7.0 (1T)", .{
+        .sample_rate = 48000,
+        .channels = 8,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+        .threads = 1,
+    }, 1000);
+    try benchEncodeThroughput(allocator, io_ctx, out, "encode 48k 7.1 TVBR 7.0 (auto)", .{
+        .sample_rate = 48000,
+        .channels = 8,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+        .threads = 0,
     }, 1000);
 
     try out.flush();

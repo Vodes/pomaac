@@ -46,6 +46,7 @@ pub const EncodeSettings = struct {
     bitrate_bps: u32 = 128_000,
     vbr_quality: f32 = 7.0,
     fast: bool = false,
+    threads: u8 = 0,
     target_rate: ?u32 = null,
     no_delay: bool = false,
     gapless: bool = true,
@@ -95,6 +96,7 @@ pub const params = clap.parseParamsComptime(
     \\    --abr <u32>           Average bitrate in kbps.
     \\    --cvbr <u32>          Constrained VBR in kbps.
     \\    --fast                Faster encoding with slightly reduced quality.
+    \\-t, --threads <u32>       Worker threads: 0=auto, 1=single-threaded, 2..=explicit (default: 0).
     \\    --rate <u32>          Resample to target AAC sample rate (Hz).
     \\    --format <format>     Override container: auto, m4a, adts, raw.
     \\    --no-delay            Minimize encoder delay to 1 frame (1024 samples) for low-delay sync.
@@ -175,6 +177,10 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
     if (res.args.rate) |r| {
         if (!libpomaac.config.isSupportedLcSampleRate(r)) return error.InvalidSampleRate;
     }
+    const threads: u8 = if (res.args.threads) |t| blk: {
+        if (t > std.math.maxInt(u8)) return error.InvalidThreadCount;
+        break :blk @intCast(t);
+    } else 0;
 
     var opts: EncodeOptions = .{
         .inputs = inputs,
@@ -183,6 +189,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
         .format = res.args.format orelse .auto,
         .settings = .{
             .fast = res.args.fast != 0,
+            .threads = threads,
             .target_rate = res.args.rate,
             .no_delay = res.args.@"no-delay" != 0,
             .gapless = res.args.@"no-gapless" == 0,
@@ -349,6 +356,7 @@ test "zig-clap parser handles float TVBR, batch inputs, inspect, display flags, 
         try std.testing.expectEqual(libpomaac.BitrateMode.tvbr, e.settings.bitrate_mode);
         try std.testing.expectEqual(@as(f32, 7.0), e.settings.vbr_quality);
         try std.testing.expect(!e.settings.fast);
+        try std.testing.expectEqual(@as(u8, 0), e.settings.threads);
     }
     {
         // Negative zero normalizes to +0.0
@@ -394,6 +402,8 @@ test "zig-clap parser handles float TVBR, batch inputs, inspect, display flags, 
             "44100",
             "--no-delay",
             "--no-gapless",
+            "-t",
+            "4",
             "-q",
         }, null);
         defer cmd.deinit(alloc);
@@ -403,6 +413,7 @@ test "zig-clap parser handles float TVBR, batch inputs, inspect, display flags, 
         try std.testing.expectEqual(libpomaac.BitrateMode.cbr, e.settings.bitrate_mode);
         try std.testing.expectEqual(@as(u32, 192_000), e.settings.bitrate_bps);
         try std.testing.expectEqual(@as(?u32, 44100), e.settings.target_rate);
+        try std.testing.expectEqual(@as(u8, 4), e.settings.threads);
         try std.testing.expect(e.settings.no_delay);
         try std.testing.expect(!e.settings.gapless);
         try std.testing.expect(cmd.display.quiet);
@@ -454,6 +465,10 @@ test "zig-clap parser rejects invalid TVBR, bitrate, sample rate, empty paths, a
     try std.testing.expectError(
         error.InvalidSampleRate,
         parse(alloc, &.{ "pomaac", "in.wav", "--rate", "12345" }, null),
+    );
+    try std.testing.expectError(
+        error.InvalidThreadCount,
+        parse(alloc, &.{ "pomaac", "in.wav", "--threads", "256" }, null),
     );
     try std.testing.expectError(
         error.InvalidOutputDir,

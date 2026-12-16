@@ -84,7 +84,8 @@ typedef struct pomaac_config {
     float vbr_quality;          /* 0.0..10.0 for TVBR (default: 7.0) */
     uint8_t fast;               /* 0 = max quality (default), 1 = faster encoding */
     uint8_t output_format;      /* pomaac_output_format */
-    uint8_t reserved[2];        /* Must be 0 */
+    uint8_t threads;            /* 0 = auto (default), 1 = single-threaded, 2+ = explicit (clamped to min(channels, 8)) */
+    uint8_t reserved;           /* Must be 0 */
 } pomaac_config;
 
 typedef struct pomaac_stream_info {

@@ -183,6 +183,7 @@ pub const TermUi = struct {
         try printFlagRow(t, "    --abr <kbps>", "Average bitrate in kbps");
         try printFlagRow(t, "    --cvbr <kbps>", "Constrained VBR in kbps");
         try printFlagRow(t, "    --fast", "Faster encoding with slightly reduced quality");
+        try printFlagRow(t, "-t, --threads <n>", "Worker threads: 0=auto, 1=single-threaded, 2..=explicit");
         try writer.writeByte('\n');
 
         try printSectionTitle(t, "Audio & Container:");

@@ -29,7 +29,8 @@ pub const CConfig = extern struct {
     vbr_quality: f32,
     fast: u8,
     output_format: u8,
-    reserved: [2]u8,
+    threads: u8,
+    reserved: u8,
 };
 
 pub const CStreamInfo = extern struct {
@@ -92,7 +93,8 @@ pub export fn pomaac_config_init_default(cfg: ?*CConfig) Status {
         .vbr_quality = def.vbr_quality,
         .fast = @intFromBool(def.fast),
         .output_format = @backingInt(def.output_format),
-        .reserved = .{ 0, 0 },
+        .threads = def.threads,
+        .reserved = 0,
     };
     return .ok;
 }
@@ -106,7 +108,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHa
     const out_ptr = out orelse return .err_invalid_arg;
     out_ptr.* = null;
 
-    if (c_cfg.struct_size != @sizeOf(CConfig) or c_cfg.reserved[0] != 0 or c_cfg.reserved[1] != 0) {
+    if (c_cfg.struct_size != @sizeOf(CConfig) or c_cfg.reserved != 0) {
         return .err_invalid_arg;
     }
 
@@ -126,6 +128,7 @@ pub export fn pomaac_encoder_create(cfg_in: ?*const CConfig, out: ?*?*CEncoderHa
         .vbr_quality = c_cfg.vbr_quality,
         .fast = c_cfg.fast != 0,
         .output_format = format,
+        .threads = c_cfg.threads,
     };
 
     const enc = c_allocator.create(libpomaac.Encoder) catch return .err_out_of_memory;
@@ -442,4 +445,36 @@ test "pomaac_encoder_create validates float vbr_quality bounds (0.0..10.0)" {
         try std.testing.expectEqual(Status.err_unsupported_config, pomaac_encoder_create(&cfg, &handle));
         try std.testing.expect(handle == null);
     }
+}
+
+test "pomaac_encoder_create handles threads field (0, 1, explicit, clamped) and rejects nonzero reserved" {
+    var cfg: CConfig = undefined;
+    try std.testing.expectEqual(Status.ok, pomaac_config_init_default(&cfg));
+    try std.testing.expectEqual(@as(u8, 0), cfg.threads);
+    try std.testing.expectEqual(@as(u8, 0), cfg.reserved);
+
+    // Valid thread values including clamping on mono and large explicit counts.
+    for ([_]struct { ch: u8, threads: u8 }{
+        .{ .ch = 1, .threads = 4 },
+        .{ .ch = 2, .threads = 0 },
+        .{ .ch = 2, .threads = 1 },
+        .{ .ch = 2, .threads = 2 },
+        .{ .ch = 6, .threads = 255 },
+    }) |tc| {
+        cfg.channels = tc.ch;
+        cfg.threads = tc.threads;
+        cfg.reserved = 0;
+        var handle: ?*CEncoderHandle = null;
+        try std.testing.expectEqual(Status.ok, pomaac_encoder_create(&cfg, &handle));
+        try std.testing.expectEqual(tc.threads, fromHandle(handle).?.cfg.threads);
+        pomaac_encoder_destroy(handle);
+    }
+
+    // Non-zero reserved byte must be rejected.
+    cfg.channels = 2;
+    cfg.threads = 0;
+    cfg.reserved = 1;
+    var bad_handle: ?*CEncoderHandle = null;
+    try std.testing.expectEqual(Status.err_invalid_arg, pomaac_encoder_create(&cfg, &bad_handle));
+    try std.testing.expect(bad_handle == null);
 }

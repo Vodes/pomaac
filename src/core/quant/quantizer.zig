@@ -11,6 +11,7 @@ const huffman = @import("../tables/huffman.zig");
 const frame = @import("../bitstream/frame.zig");
 const sections = @import("sections.zig");
 const simd = @import("../simd/ops.zig");
+const pool = @import("../pool.zig");
 
 pub const nmr_trellis = @import("nmr_trellis.zig");
 pub const fast_quant = @import("fast_quant.zig");
@@ -880,6 +881,8 @@ pub const QuantizeHint = struct {
     side_bits_hint: ?i32 = null,
     /// CPE channel pairs for synchronized hard-cap fallback zeroing (PNS/IS).
     pairs: []const pns.PairLink = &.{},
+    /// Optional intra-frame worker pool for per-channel curve building and commit.
+    channel_pool: ?*pool.ChannelPool = null,
 };
 
 /// Post-quantization telemetry fed back to `RateController` for next-frame warm-starting.

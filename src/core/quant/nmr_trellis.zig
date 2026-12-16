@@ -17,6 +17,7 @@ const sections = @import("sections.zig");
 const simd = @import("../simd/ops.zig");
 const quantizer = @import("quantizer.zig");
 const pns = @import("pns.zig");
+const pool = @import("../pool.zig");
 
 const max_grouped_sfb = quantizer.max_grouped_sfb;
 const nmr_max_cand = quantizer.nmr_max_cand;
@@ -1210,7 +1211,49 @@ fn nmrCommitAll(
     step: i32,
     fixed_overhead_bits: u32,
     lam: f32,
+    channel_pool: ?*pool.ChannelPool,
 ) u32 {
+    if (channel_pool) |cp| {
+        const Ctx = struct {
+            channels: []*frame.ChannelStream,
+            inputs: []const ChannelQuantInput,
+            scratches: []const ChannelQuantScratch,
+            include_ics_info: []const bool,
+            slots: []const NmrSlot,
+            step: i32,
+            lam: f32,
+            ch_bits: [8]u32 = @splat(0),
+
+            fn run(self: *@This(), c: usize, _: usize) void {
+                const slot = &self.slots[c];
+                self.ch_bits[c] = if (slot.n_act == 0 and !slot.has_is and !slot.has_pns)
+                    frame.countChannelStreamBits(self.channels[c], self.inputs[c].swb_offsets, self.include_ics_info[c])
+                else
+                    nmrCommitChannel(
+                        self.channels[c],
+                        self.inputs[c],
+                        &self.scratches[c],
+                        slot,
+                        self.step,
+                        self.include_ics_info[c],
+                        self.lam,
+                    );
+            }
+        };
+        var ctx: Ctx = .{
+            .channels = channels,
+            .inputs = inputs,
+            .scratches = scratches,
+            .include_ics_info = include_ics_info,
+            .slots = slots,
+            .step = step,
+            .lam = lam,
+        };
+        cp.parallelFor(channels.len, &ctx, Ctx.run);
+        var total: u32 = fixed_overhead_bits;
+        for (0..channels.len) |c| total += ctx.ch_bits[c];
+        return total;
+    }
     var total: u32 = fixed_overhead_bits;
     for (channels, inputs, scratches, include_ics_info, slots) |ch, inp, *sc, inc, *slot| {
         if (slot.n_act == 0 and !slot.has_is and !slot.has_pns) {
@@ -1293,7 +1336,7 @@ fn runWideCoarseFallback(
     const new_target = upper -| (actual_overhead + 16);
     const lam_hi = @max(hi_base * 1000.0, lam_in * 1000.0);
     const res = nmrSolveSlotsBits(active_slots, scratches, wide_step, new_target, lam_in, lam_hi, 10, 12);
-    return nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, wide_step, fixed_overhead_bits, res.lam);
+    return nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, wide_step, fixed_overhead_bits, res.lam, null);
 }
 
 fn removePnsFromSlot(slot: *NmrSlot, sc: *ChannelQuantScratch, is_pns_slot: *const [max_grouped_sfb]bool) void {
@@ -1604,13 +1647,53 @@ pub fn quantizeChannelsJointNmrWithHints(
     var known_overhead: u32 = fixed_overhead_bits;
     var var_side_heur: u32 = 0;
 
-    for (channels, inputs, scratches, include_ics_info, 0..) |ch, inp, *sc, inc, c| {
-        if (nmrSetupChannel(ch, inp, sc, &slots[c], threshold_scale, has_rate_band, direct_fine, init_step)) {
-            any_active = true;
+    var ch_active: [8]bool = @splat(false);
+    if (hint.channel_pool) |cp| {
+        const SetupCtx = struct {
+            channels: []*frame.ChannelStream,
+            inputs: []const ChannelQuantInput,
+            scratches: []ChannelQuantScratch,
+            slots: *[8]NmrSlot,
+            ch_active: *[8]bool,
+            threshold_scale: f32,
+            has_rate_band: bool,
+            direct_fine: bool,
+            init_step: u8,
+
+            fn run(self: *@This(), c: usize, _: usize) void {
+                self.ch_active[c] = nmrSetupChannel(
+                    self.channels[c],
+                    self.inputs[c],
+                    &self.scratches[c],
+                    &self.slots[c],
+                    self.threshold_scale,
+                    self.has_rate_band,
+                    self.direct_fine,
+                    self.init_step,
+                );
+            }
+        };
+        var sctx: SetupCtx = .{
+            .channels = channels,
+            .inputs = inputs,
+            .scratches = scratches,
+            .slots = &slots,
+            .ch_active = &ch_active,
+            .threshold_scale = threshold_scale,
+            .has_rate_band = has_rate_band,
+            .direct_fine = direct_fine,
+            .init_step = init_step,
+        };
+        cp.parallelFor(channels.len, &sctx, SetupCtx.run);
+    } else {
+        for (channels, inputs, scratches, 0..) |ch, inp, *sc, c| {
+            ch_active[c] = nmrSetupChannel(ch, inp, sc, &slots[c], threshold_scale, has_rate_band, direct_fine, init_step);
         }
-        if (slots[c].n_act > 0) {
-            any_coded_band = true;
-        }
+    }
+
+    for (channels, include_ics_info, 0..) |ch, inc, c| {
+        if (ch_active[c]) any_active = true;
+        if (slots[c].n_act > 0) any_coded_band = true;
         const is_short = ch.isShort();
         known_overhead += 8 + 2 + frame.countTnsBits(&ch.tns, is_short);
         if (inc) known_overhead += frame.countIcsInfoBits(is_short);
@@ -1643,7 +1726,7 @@ pub fn quantizeChannelsJointNmrWithHints(
         &.{};
 
     if (!any_coded_band) {
-        const total = nmrCommitAll(channels, inputs, scratches, include_ics_info, slots[0..channels.len], 1, fixed_overhead_bits, 1.0);
+        const total = nmrCommitAll(channels, inputs, scratches, include_ics_info, slots[0..channels.len], 1, fixed_overhead_bits, 1.0, hint.channel_pool);
         if (total > max_bits) {
             const capped = quantizer.enforceMaxBitsFallback(channels, inputs, include_ics_info, fixed_overhead_bits, max_bits, pairs);
             commitPnsState(channels, pns_ctx);
@@ -1694,7 +1777,7 @@ pub fn quantizeChannelsJointNmrWithHints(
             }
         }
 
-        var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+        var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam, hint.channel_pool);
         var used_fallback = false;
 
         const lam_pre_cap = lam;
@@ -1704,7 +1787,7 @@ pub fn quantizeChannelsJointNmrWithHints(
             const cap_res = nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, lam * 128.0, 6, 8);
             lam = cap_res.lam;
             trellis_bits = cap_res.trellis_bits;
-            total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+            total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam, hint.channel_pool);
         }
         if (total_bits > max_bits) {
             used_fallback = true;
@@ -1872,51 +1955,73 @@ pub fn quantizeChannelsJointNmrWithHints(
     }
 
     // PASS 2: Fine grid refinement (`step = 1`, contiguous coverage of `cstep`).
-    for (active_slots, inputs, scratches) |*slot, inp, *sc| {
-        for (0..slot.n_act) |k| {
-            const b = slot.act[k];
-            const bi = slot.bidx[b];
-            const c_idx = slot.chosen[b];
-            const coarse_sf: u8 = @intCast(@min(@as(u32, slot.blo[b]) + @as(u32, c_idx) * cstep, 255));
-            const coarse_nd = sc.cand_nd[b][c_idx];
-            const coarse_nb = sc.cand_nb[b][c_idx];
+    const Pass2Refiner = struct {
+        active_slots: []NmrSlot,
+        inputs: []const ChannelQuantInput,
+        scratches: []ChannelQuantScratch,
+        cstep: u8,
 
-            const min_sf = sc.band_min_sf[bi];
-            const max_nz_sf: u8 = @intCast(@min(sc.band_zero_sf[bi] - 1, 255));
-            const down_reach: u8 = if (cstep > 6) 4 else 3;
-            const flo: u8 = @max(min_sf, coarse_sf -| down_reach);
-            const up_reach: u32 = if (c_idx + 1 >= slot.bnc[b])
-                @as(u32, cstep - 1)
-            else if (cstep > 6)
-                3
-            else
-                2;
-            const fhi: u8 = @min(max_nz_sf, @as(u8, @intCast(@min(@as(u32, coarse_sf) + up_reach, 255))));
+        fn run(self: *@This(), c: usize, _: usize) void {
+            const slot = &self.active_slots[c];
+            const inp = self.inputs[c];
+            const sc = &self.scratches[c];
+            const step_c = self.cstep;
+            for (0..slot.n_act) |k| {
+                const b = slot.act[k];
+                const bi = slot.bidx[b];
+                const c_idx = slot.chosen[b];
+                const coarse_sf: u8 = @intCast(@min(@as(u32, slot.blo[b]) + @as(u32, c_idx) * step_c, 255));
+                const coarse_nd = sc.cand_nd[b][c_idx];
+                const coarse_nb = sc.cand_nb[b][c_idx];
 
-            const sfb = slot.bsfb[b];
-            const n_cand = buildNmrBandCurve(
-                sc,
-                b,
-                bi,
-                slot.bwin[b],
-                slot.bglen[b],
-                inp.swb_offsets[sfb],
-                inp.swb_offsets[sfb + 1],
-                flo,
-                fhi,
-                1,
-                1.0 / @max(sc.band_thr_eff[bi], 1e-12),
-                coarse_sf,
-                coarse_nd,
-                coarse_nb,
-            );
-            slot.blo[b] = flo;
-            slot.bnc[b] = @max(n_cand, 1);
-            slot.chosen[b] = @min(coarse_sf - flo, slot.bnc[b] - 1);
+                const min_sf = sc.band_min_sf[bi];
+                const max_nz_sf: u8 = @intCast(@min(sc.band_zero_sf[bi] - 1, 255));
+                const down_reach: u8 = if (step_c > 6) 4 else 3;
+                const flo: u8 = @max(min_sf, coarse_sf -| down_reach);
+                const up_reach: u32 = if (c_idx + 1 >= slot.bnc[b])
+                    @as(u32, step_c - 1)
+                else if (step_c > 6)
+                    3
+                else
+                    2;
+                const fhi: u8 = @min(max_nz_sf, @as(u8, @intCast(@min(@as(u32, coarse_sf) + up_reach, 255))));
+
+                const sfb = slot.bsfb[b];
+                const n_cand = buildNmrBandCurve(
+                    sc,
+                    b,
+                    bi,
+                    slot.bwin[b],
+                    slot.bglen[b],
+                    inp.swb_offsets[sfb],
+                    inp.swb_offsets[sfb + 1],
+                    flo,
+                    fhi,
+                    1,
+                    1.0 / @max(sc.band_thr_eff[bi], 1e-12),
+                    coarse_sf,
+                    coarse_nd,
+                    coarse_nb,
+                );
+                slot.blo[b] = flo;
+                slot.bnc[b] = @max(n_cand, 1);
+                slot.chosen[b] = @min(coarse_sf - flo, slot.bnc[b] - 1);
+            }
+            if (slot.n_act > 1) {
+                nmrChainRepair(slot, sc, 1);
+            }
         }
-        if (slot.n_act > 1) {
-            nmrChainRepair(slot, sc, 1);
-        }
+    };
+    var p2_ctx: Pass2Refiner = .{
+        .active_slots = active_slots,
+        .inputs = inputs,
+        .scratches = scratches,
+        .cstep = cstep,
+    };
+    if (hint.channel_pool) |cp| {
+        cp.parallelFor(active_slots.len, &p2_ctx, Pass2Refiner.run);
+    } else {
+        for (0..active_slots.len) |c| p2_ctx.run(c, 0);
     }
 
     const pass2_span: f32 = if (inputs[0].per_ch_bps >= 50000) 12.0 else 8.0;
@@ -1957,7 +2062,7 @@ pub fn quantizeChannelsJointNmrWithHints(
         }
     }
 
-    var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+    var total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam, hint.channel_pool);
     var used_fallback = false;
 
     if (total_bits < lower) {
@@ -1967,7 +2072,7 @@ pub fn quantizeChannelsJointNmrWithHints(
         const res = nmrSolveSlotsBits(active_slots, scratches, 1, nudge_target, lam / 16.0, lam, 4, 8);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
-        total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+        total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam, hint.channel_pool);
     }
 
     const lam_pre_retry = lam;
@@ -1983,7 +2088,7 @@ pub fn quantizeChannelsJointNmrWithHints(
             nmrSolveSlotsBits(active_slots, scratches, 1, new_target, near_hi, lam * 64.0, 5, 8);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
-        total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam);
+        total_bits = nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, 1, fixed_overhead_bits, lam, hint.channel_pool);
     }
 
     if (total_bits > upper) {

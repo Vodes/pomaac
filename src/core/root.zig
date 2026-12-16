@@ -2,6 +2,7 @@
 
 pub const config = @import("config.zig");
 pub const encoder = @import("encoder.zig");
+pub const pool = @import("pool.zig");
 pub const simd = struct {
     pub const dispatch = @import("simd/dispatch.zig");
     pub const ops = @import("simd/ops.zig");
@@ -44,6 +45,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = config;
     _ = encoder;
+    _ = pool;
     _ = simd.dispatch;
     _ = simd.ops;
     _ = fft.pffft;

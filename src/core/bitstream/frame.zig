@@ -649,7 +649,9 @@ pub const ElementSlot = union(enum) {
 };
 
 pub const LayoutMap = struct {
-    elements: [5]ElementSlot = undefined,
+    pub const max_elements: usize = 5;
+
+    elements: [max_elements]ElementSlot = undefined,
     count: usize = 0,
 
     pub fn slice(self: *const LayoutMap) []const ElementSlot {

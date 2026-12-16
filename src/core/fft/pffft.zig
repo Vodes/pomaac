@@ -80,8 +80,21 @@ pub const Plan = struct {
         direction: Direction,
     ) void {
         const expected = self.expectedFloatCount();
-        std.debug.assert(input.len == expected and output.len == expected);
-        pffft_transform_ordered(self.setup, input.ptr, output.ptr, self.work, direction);
+        self.transformOrderedWithWork(input, output, self.work[0..expected], direction);
+    }
+
+    /// Thread-safe ordered FFT using a caller-provided 32-byte aligned `work` scratch buffer
+    /// of length `expectedFloatCount()`. The underlying `PffftSetup` is immutable after `init`.
+    pub fn transformOrderedWithWork(
+        self: *const Plan,
+        input: []align(32) const f32,
+        output: []align(32) f32,
+        work: []align(32) f32,
+        direction: Direction,
+    ) void {
+        const expected = self.expectedFloatCount();
+        std.debug.assert(input.len == expected and output.len == expected and work.len == expected);
+        pffft_transform_ordered(self.setup, input.ptr, output.ptr, work.ptr, direction);
     }
 
     fn floatCount(size: usize, transform_kind: Transform) usize {

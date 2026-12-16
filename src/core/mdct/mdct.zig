@@ -181,11 +181,18 @@ pub fn buildShortAnalysisInputs(
     }
 }
 
+/// Per-worker aligned FFT scratch buffers allowing concurrent MDCT/MDST transforms
+/// to share a single immutable `Filterbank` plan pair with zero heap allocations.
+pub const FilterbankScratch = struct {
+    fft_in: [long_block_len]f32 align(32) = @splat(0.0), // up to 512 complex interleaved floats
+    fft_out: [long_block_len]f32 align(32) = @splat(0.0),
+    fft_work: [long_block_len]f32 align(32) = @splat(0.0),
+};
+
 /// Pre-allocated MDCT/MDST filterbank holding `PFFFT` plans and aligned scratch.
 pub const Filterbank = struct {
     fft_plans: pffft.AacFftPlans,
-    fft_in: [long_block_len]f32 align(32) = @splat(0.0), // up to 512 complex interleaved floats
-    fft_out: [long_block_len]f32 align(32) = @splat(0.0),
+    scratch: FilterbankScratch = .{},
 
     pub fn init() pffft.Error!Filterbank {
         return .{
@@ -205,9 +212,21 @@ pub const Filterbank = struct {
         mdct_out: *[long_block_len]f32,
         mdst_out: ?*[long_block_len]f32,
     ) void {
-        self.transformBlock(
+        self.forwardLongWithScratch(&self.scratch, windowed, mdct_out, mdst_out);
+    }
+
+    /// Thread-safe forward long MDCT/MDST using caller-supplied `scratch`.
+    pub fn forwardLongWithScratch(
+        self: *const Filterbank,
+        scratch: *FilterbankScratch,
+        windowed: *const [long_window_len]f32,
+        mdct_out: *[long_block_len]f32,
+        mdst_out: ?*[long_block_len]f32,
+    ) void {
+        transformBlock(
             long_block_len,
             &self.fft_plans.complex_512,
+            scratch,
             &twiddles_long,
             windowed,
             mdct_out,
@@ -223,9 +242,21 @@ pub const Filterbank = struct {
         mdct_out: *[short_block_len]f32,
         mdst_out: ?*[short_block_len]f32,
     ) void {
-        self.transformBlock(
+        self.forwardShortWithScratch(&self.scratch, windowed, mdct_out, mdst_out);
+    }
+
+    /// Thread-safe forward short MDCT/MDST using caller-supplied `scratch`.
+    pub fn forwardShortWithScratch(
+        self: *const Filterbank,
+        scratch: *FilterbankScratch,
+        windowed: *const [short_window_len]f32,
+        mdct_out: *[short_block_len]f32,
+        mdst_out: ?*[short_block_len]f32,
+    ) void {
+        transformBlock(
             short_block_len,
             &self.fft_plans.complex_64,
+            scratch,
             &twiddles_short,
             windowed,
             mdct_out,
@@ -283,24 +314,24 @@ pub const Filterbank = struct {
     }
 
     fn transformBlock(
-        self: *Filterbank,
         comptime n: usize,
-        plan: *pffft.Plan,
+        plan: *const pffft.Plan,
+        scratch: *FilterbankScratch,
         twiddles: *const TwiddleTable(n),
         input: *const [2 * n]f32,
         mdct_out: *[n]f32,
         mdst_out: ?*[n]f32,
     ) void {
         // 1. Fold 2*N real samples into M = N/2 interleaved complex values for MDCT.
-        foldInput(n, false, twiddles, input, self.fft_in[0..n]);
-        plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
-        postRotate(n, false, twiddles, self.fft_out[0..n], mdct_out);
+        foldInput(n, false, twiddles, input, scratch.fft_in[0..n]);
+        plan.transformOrderedWithWork(scratch.fft_in[0..n], scratch.fft_out[0..n], scratch.fft_work[0..n], .forward);
+        postRotate(n, false, twiddles, scratch.fft_out[0..n], mdct_out);
 
         // 2. Optional MDST via second fold using the same twiddles and FFT plan.
         if (mdst_out) |dst| {
-            foldInput(n, true, twiddles, input, self.fft_in[0..n]);
-            plan.transformOrdered(self.fft_in[0..n], self.fft_out[0..n], .forward);
-            postRotate(n, true, twiddles, self.fft_out[0..n], dst);
+            foldInput(n, true, twiddles, input, scratch.fft_in[0..n]);
+            plan.transformOrderedWithWork(scratch.fft_in[0..n], scratch.fft_out[0..n], scratch.fft_work[0..n], .forward);
+            postRotate(n, true, twiddles, scratch.fft_out[0..n], dst);
         }
     }
 

@@ -857,6 +857,118 @@ pub const BlockSwitcher = struct {
         };
     }
 
+    /// Runs exact 512-sample aligned transient detection for one layout element
+    /// (SCE, LFE, or CPE). Safe to invoke concurrently for distinct elements.
+    pub fn decideElement(
+        self: *BlockSwitcher,
+        elem: frame.ElementSlot,
+        curr_hops: []const [1024]f32,
+        next_hops: []const [1024]f32,
+        prev_leak_boost_db: *const [8]f32,
+        default_shape: mdct.WindowShape,
+        fast: bool,
+        out_sequences: []mdct.WindowSequence,
+        out_shapes: []mdct.WindowShape,
+    ) bool {
+        var la_l: [1024]f32 = undefined;
+        var la_r: [1024]f32 = undefined;
+
+        switch (elem) {
+            .sce => |s| {
+                buildAlignedLookahead(&curr_hops[s.ch], &next_hops[s.ch], &la_l);
+                var atk = false;
+                var max_wr: f32 = 1.0;
+                var min_wr: f32 = 1.0;
+                var tone: ToneInfo = .{};
+                if (fast) {
+                    atk = self.detectAttackFast(s.ch, &la_l);
+                    self.last_tf_estimate[s.ch] = if (atk) 0.5 else 0.0;
+                } else {
+                    tone = detectTone(&la_l, null, self.sample_rate);
+                    const res = self.detectChannelFull(s.ch, &la_l, tone);
+                    atk = res.attack;
+                    max_wr = res.max_win_ratio;
+                    min_wr = res.min_win_ratio;
+                    self.last_tf_estimate[s.ch] = res.tf_estimate;
+                }
+                self.last_toneishness[s.ch] = tone.toneishness;
+                self.last_tone_freq_hz[s.ch] = tone.freq_hz;
+
+                const stepped = stepSequence(self.states[s.ch].next_seq, atk);
+                self.states[s.ch].next_seq = stepped.next;
+                out_sequences[s.ch] = stepped.curr;
+                out_shapes[s.ch] = selectWindowShape(
+                    stepped.curr,
+                    default_shape,
+                    fast,
+                    prev_leak_boost_db[s.ch],
+                    tone.toneishness,
+                    max_wr,
+                    min_wr,
+                );
+                return stepped.curr == .eight_short;
+            },
+            .lfe => |l| {
+                // LFE is purely sub-120 Hz: always stay on long windows.
+                self.states[l.ch].next_seq = .only_long;
+                out_sequences[l.ch] = .only_long;
+                out_shapes[l.ch] = default_shape;
+                self.last_tf_estimate[l.ch] = 0.0;
+                self.last_toneishness[l.ch] = 0.0;
+                self.last_tone_freq_hz[l.ch] = -1.0;
+                return false;
+            },
+            .cpe => |p| {
+                buildAlignedLookahead(&curr_hops[p.left], &next_hops[p.left], &la_l);
+                buildAlignedLookahead(&curr_hops[p.right], &next_hops[p.right], &la_r);
+                var joint_atk = false;
+                var max_wr: f32 = 1.0;
+                var min_wr: f32 = 1.0;
+                var tone: ToneInfo = .{};
+                if (fast) {
+                    joint_atk = self.detectAttackPairFast(p.left, &la_l, p.right, &la_r);
+                    const tf: f32 = if (joint_atk) 0.5 else 0.0;
+                    self.last_tf_estimate[p.left] = tf;
+                    self.last_tf_estimate[p.right] = tf;
+                } else {
+                    tone = detectTone(&la_l, &la_r, self.sample_rate);
+                    const res_l = self.detectChannelFull(p.left, &la_l, tone);
+                    const res_r = self.detectChannelFull(p.right, &la_r, tone);
+                    joint_atk = res_l.attack or res_r.attack;
+                    max_wr = @max(res_l.max_win_ratio, res_r.max_win_ratio);
+                    min_wr = @min(res_l.min_win_ratio, res_r.min_win_ratio);
+                    self.last_tf_estimate[p.left] = res_l.tf_estimate;
+                    self.last_tf_estimate[p.right] = res_r.tf_estimate;
+                }
+                self.last_toneishness[p.left] = tone.toneishness;
+                self.last_toneishness[p.right] = tone.toneishness;
+                self.last_tone_freq_hz[p.left] = tone.freq_hz;
+                self.last_tone_freq_hz[p.right] = tone.freq_hz;
+
+                const stepped = stepSequence(self.states[p.left].next_seq, joint_atk);
+                self.states[p.left].next_seq = stepped.next;
+                self.states[p.right].next_seq = stepped.next;
+                out_sequences[p.left] = stepped.curr;
+                out_sequences[p.right] = stepped.curr;
+
+                // KBD-dominant CPE-synchronized window shape.
+                const pair_leak = @max(prev_leak_boost_db[p.left], prev_leak_boost_db[p.right]);
+                const shape = selectWindowShape(
+                    stepped.curr,
+                    default_shape,
+                    fast,
+                    pair_leak,
+                    tone.toneishness,
+                    max_wr,
+                    min_wr,
+                );
+                out_shapes[p.left] = shape;
+                out_shapes[p.right] = shape;
+                return stepped.curr == .eight_short;
+            },
+        }
+    }
+
     /// Runs exact 512-sample aligned transient detection on `[curr_hop[512..1024], next_hop[0..512]]`
     /// and updates `out_sequences[0..channels]` and `out_shapes[0..channels]`, synchronizing paired
     /// CPE channels so they maintain `common_window = 1` for joint stereo coding.
@@ -872,102 +984,9 @@ pub const BlockSwitcher = struct {
         out_shapes: []mdct.WindowShape,
     ) bool {
         var any_short = false;
-        var la_l: [1024]f32 = undefined;
-        var la_r: [1024]f32 = undefined;
-
         for (layout.slice()) |elem| {
-            switch (elem) {
-                .sce => |s| {
-                    buildAlignedLookahead(&curr_hops[s.ch], &next_hops[s.ch], &la_l);
-                    var atk = false;
-                    var max_wr: f32 = 1.0;
-                    var min_wr: f32 = 1.0;
-                    var tone: ToneInfo = .{};
-                    if (fast) {
-                        atk = self.detectAttackFast(s.ch, &la_l);
-                        self.last_tf_estimate[s.ch] = if (atk) 0.5 else 0.0;
-                    } else {
-                        tone = detectTone(&la_l, null, self.sample_rate);
-                        const res = self.detectChannelFull(s.ch, &la_l, tone);
-                        atk = res.attack;
-                        max_wr = res.max_win_ratio;
-                        min_wr = res.min_win_ratio;
-                        self.last_tf_estimate[s.ch] = res.tf_estimate;
-                    }
-                    self.last_toneishness[s.ch] = tone.toneishness;
-                    self.last_tone_freq_hz[s.ch] = tone.freq_hz;
-
-                    const stepped = stepSequence(self.states[s.ch].next_seq, atk);
-                    self.states[s.ch].next_seq = stepped.next;
-                    out_sequences[s.ch] = stepped.curr;
-                    out_shapes[s.ch] = selectWindowShape(
-                        stepped.curr,
-                        default_shape,
-                        fast,
-                        prev_leak_boost_db[s.ch],
-                        tone.toneishness,
-                        max_wr,
-                        min_wr,
-                    );
-                    if (stepped.curr == .eight_short) any_short = true;
-                },
-                .lfe => |l| {
-                    // LFE is purely sub-120 Hz: always stay on long windows.
-                    self.states[l.ch].next_seq = .only_long;
-                    out_sequences[l.ch] = .only_long;
-                    out_shapes[l.ch] = default_shape;
-                    self.last_tf_estimate[l.ch] = 0.0;
-                    self.last_toneishness[l.ch] = 0.0;
-                    self.last_tone_freq_hz[l.ch] = -1.0;
-                },
-                .cpe => |p| {
-                    buildAlignedLookahead(&curr_hops[p.left], &next_hops[p.left], &la_l);
-                    buildAlignedLookahead(&curr_hops[p.right], &next_hops[p.right], &la_r);
-                    var joint_atk = false;
-                    var max_wr: f32 = 1.0;
-                    var min_wr: f32 = 1.0;
-                    var tone: ToneInfo = .{};
-                    if (fast) {
-                        joint_atk = self.detectAttackPairFast(p.left, &la_l, p.right, &la_r);
-                        const tf: f32 = if (joint_atk) 0.5 else 0.0;
-                        self.last_tf_estimate[p.left] = tf;
-                        self.last_tf_estimate[p.right] = tf;
-                    } else {
-                        tone = detectTone(&la_l, &la_r, self.sample_rate);
-                        const res_l = self.detectChannelFull(p.left, &la_l, tone);
-                        const res_r = self.detectChannelFull(p.right, &la_r, tone);
-                        joint_atk = res_l.attack or res_r.attack;
-                        max_wr = @max(res_l.max_win_ratio, res_r.max_win_ratio);
-                        min_wr = @min(res_l.min_win_ratio, res_r.min_win_ratio);
-                        self.last_tf_estimate[p.left] = res_l.tf_estimate;
-                        self.last_tf_estimate[p.right] = res_r.tf_estimate;
-                    }
-                    self.last_toneishness[p.left] = tone.toneishness;
-                    self.last_toneishness[p.right] = tone.toneishness;
-                    self.last_tone_freq_hz[p.left] = tone.freq_hz;
-                    self.last_tone_freq_hz[p.right] = tone.freq_hz;
-
-                    const stepped = stepSequence(self.states[p.left].next_seq, joint_atk);
-                    self.states[p.left].next_seq = stepped.next;
-                    self.states[p.right].next_seq = stepped.next;
-                    out_sequences[p.left] = stepped.curr;
-                    out_sequences[p.right] = stepped.curr;
-
-                    // KBD-dominant CPE-synchronized window shape.
-                    const pair_leak = @max(prev_leak_boost_db[p.left], prev_leak_boost_db[p.right]);
-                    const shape = selectWindowShape(
-                        stepped.curr,
-                        default_shape,
-                        fast,
-                        pair_leak,
-                        tone.toneishness,
-                        max_wr,
-                        min_wr,
-                    );
-                    out_shapes[p.left] = shape;
-                    out_shapes[p.right] = shape;
-                    if (stepped.curr == .eight_short) any_short = true;
-                },
+            if (self.decideElement(elem, curr_hops, next_hops, prev_leak_boost_db, default_shape, fast, out_sequences, out_shapes)) {
+                any_short = true;
             }
         }
         return any_short;

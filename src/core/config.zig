@@ -151,6 +151,10 @@ pub const Config = struct {
     vbr_quality: f32 = 7.0,
     fast: bool = false,
     output_format: OutputFormat = .raw,
+    /// Intra-frame worker threads: `0` = auto (single-threaded for 1..3 non-LFE ch,
+    /// multichannel parallel for 4+ non-LFE ch), `1` = single-threaded,
+    /// `2+` = explicit thread count (clamped to `min(channels, 8)`).
+    threads: u8 = 0,
 
     pub fn validate(self: Config) ConfigError!ResolvedConfig {
         if (self.profile != .aac_lc) {
@@ -196,6 +200,7 @@ pub const Config = struct {
             .vbr_quality = self.vbr_quality,
             .fast = self.fast,
             .output_format = self.output_format,
+            .threads = self.threads,
         };
     }
 };
@@ -211,6 +216,7 @@ pub const ResolvedConfig = struct {
     vbr_quality: f32,
     fast: bool,
     output_format: OutputFormat,
+    threads: u8,
 
     pub fn frameSizeSamples(self: ResolvedConfig) u32 {
         return switch (self.profile) {
