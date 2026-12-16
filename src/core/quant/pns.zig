@@ -86,7 +86,7 @@ pub const PnsState = struct {
                 var k: usize = start;
                 while (k + 8 <= end) : (k += 8) {
                     const v = simd.sanitizeFiniteVector(8, spectrum[base + k ..][0..8].*);
-                    acc8 = @mulAdd(simd.F32x8, v, v, acc8);
+                    acc8 = simd.mulAdd(simd.F32x8, v, v, acc8);
                 }
                 var win_e: f32 = @reduce(.Add, acc8);
                 if (k + 4 <= end) {
@@ -525,9 +525,9 @@ pub fn finalizePairPns(
                     const rf = simd.sanitizeFiniteVector(4, right_spec[base + k ..][0..4].*);
                     const l: simd.F64x4 = @floatCast(lf);
                     const r: simd.F64x4 = @floatCast(rf);
-                    e_l_v = @mulAdd(simd.F64x4, l, l, e_l_v);
-                    e_r_v = @mulAdd(simd.F64x4, r, r, e_r_v);
-                    dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
+                    e_l_v = simd.mulAdd(simd.F64x4, l, l, e_l_v);
+                    e_r_v = simd.mulAdd(simd.F64x4, r, r, e_r_v);
+                    dot_v = simd.mulAdd(simd.F64x4, l, r, dot_v);
                 }
             }
             const e_l = @reduce(.Add, e_l_v);

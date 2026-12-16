@@ -407,7 +407,7 @@ pub const PsyModel = struct {
                     const r = simd.sanitizeFiniteVector(8, mdct_spec[k..][0..8].*);
                     const im = simd.sanitizeFiniteVector(8, mdst[k..][0..8].*);
                     const m2 = simd.sanitizeFiniteVector(8, r * r);
-                    const p = simd.sanitizeFiniteVector(8, @mulAdd(simd.F32x8, im, im, m2));
+                    const p = simd.sanitizeFiniteVector(8, simd.mulAdd(simd.F32x8, im, im, m2));
                     const mag = @sqrt(p);
                     const pmag: simd.F32x8 = self.prev_long_mag[ch][k..][0..8].*;
                     self.prev_long_mag[ch][k..][0..8].* = mag;
@@ -417,8 +417,8 @@ pub const PsyModel = struct {
                     acc_l8 += simd.fastLnVector(8, p + eps8);
                     acc_c8 += mag;
                     acc_prev8 += pmag;
-                    acc_cp8 = @mulAdd(simd.F32x8, mag, pmag, acc_cp8);
-                    acc_pp8 = @mulAdd(simd.F32x8, pmag, pmag, acc_pp8);
+                    acc_cp8 = simd.mulAdd(simd.F32x8, mag, pmag, acc_cp8);
+                    acc_pp8 = simd.mulAdd(simd.F32x8, pmag, pmag, acc_pp8);
                 }
                 sum_m = @reduce(.Add, acc_m8);
                 sum_p = @reduce(.Add, acc_p8);
@@ -432,7 +432,7 @@ pub const PsyModel = struct {
                     const r = simd.sanitizeFiniteVector(4, mdct_spec[k..][0..4].*);
                     const im = simd.sanitizeFiniteVector(4, mdst[k..][0..4].*);
                     const m2 = simd.sanitizeFiniteVector(4, r * r);
-                    const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
+                    const p = simd.sanitizeFiniteVector(4, simd.mulAdd(simd.F32x4, im, im, m2));
                     const mag = @sqrt(p);
                     const pmag: simd.F32x4 = self.prev_long_mag[ch][k..][0..4].*;
                     self.prev_long_mag[ch][k..][0..4].* = mag;
@@ -606,8 +606,8 @@ pub const PsyModel = struct {
                 const wv: simd.F32x8 = row[src..][0..8].*;
                 const ev: simd.F32x8 = complex_energy[src..][0..8].*;
                 const tv: simd.F32x8 = tonal_energy[src..][0..8].*;
-                acc_e8 = @mulAdd(simd.F32x8, wv, ev, acc_e8);
-                acc_t8 = @mulAdd(simd.F32x8, wv, tv, acc_t8);
+                acc_e8 = simd.mulAdd(simd.F32x8, wv, ev, acc_e8);
+                acc_t8 = simd.mulAdd(simd.F32x8, wv, tv, acc_t8);
             }
             var spread_e: f32 = @reduce(.Add, acc_e8);
             var spread_tonal_num: f32 = @reduce(.Add, acc_t8);
@@ -709,7 +709,7 @@ pub const PsyModel = struct {
             while (b_idx + 8 <= n_sfb) : (b_idx += 8) {
                 const rv: simd.F32x8 = pe_ratio_arr[b_idx..][0..8].*;
                 const wv: simd.F32x8 = pe_weight_arr[b_idx..][0..8].*;
-                pe_v8 = @mulAdd(simd.F32x8, wv, simd.fastLog2Vector(8, rv), pe_v8);
+                pe_v8 = simd.mulAdd(simd.F32x8, wv, simd.fastLog2Vector(8, rv), pe_v8);
             }
             pe = @reduce(.Add, pe_v8);
             if (b_idx + 4 <= n_sfb) {
@@ -814,7 +814,7 @@ pub const PsyModel = struct {
                         const r = simd.sanitizeFiniteVector(4, mdct_spec[base + k ..][0..4].*);
                         const im = simd.sanitizeFiniteVector(4, mdst[base + k ..][0..4].*);
                         const m2 = simd.sanitizeFiniteVector(4, r * r);
-                        const p = simd.sanitizeFiniteVector(4, @mulAdd(simd.F32x4, im, im, m2));
+                        const p = simd.sanitizeFiniteVector(4, simd.mulAdd(simd.F32x4, im, im, m2));
                         acc_m4 += m2;
                         acc_p4 += p;
                     }
@@ -847,7 +847,7 @@ pub const PsyModel = struct {
                 while (src + 8 <= src_end) : (src += 8) {
                     const wv: simd.F32x8 = row[src..][0..8].*;
                     const ev: simd.F32x8 = complex_e[w][src..][0..8].*;
-                    acc8 = @mulAdd(simd.F32x8, wv, ev, acc8);
+                    acc8 = simd.mulAdd(simd.F32x8, wv, ev, acc8);
                 }
                 var spread_e: f32 = @reduce(.Add, acc8);
                 if (src + 4 <= src_end) {

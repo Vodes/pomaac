@@ -104,7 +104,7 @@ pub fn prepareBandSpectrum(
                 @as(@Vector(8, i16), @splat(0)),
             );
             scratch.abs_pow34[base + k ..][0..8].* = p34;
-            energy_v8 = @mulAdd(simd.F32x8, vx, vx, energy_v8);
+            energy_v8 = simd.mulAdd(simd.F32x8, vx, vx, energy_v8);
             sqrt_v8 += s;
             peak_v8 = @max(peak_v8, p34);
         }
@@ -121,7 +121,7 @@ pub fn prepareBandSpectrum(
                 @as(@Vector(4, i16), @splat(0)),
             );
             scratch.abs_pow34[base + k ..][0..4].* = p34;
-            energy_v4 = @mulAdd(simd.F32x4, vx, vx, energy_v4);
+            energy_v4 = simd.mulAdd(simd.F32x4, vx, vx, energy_v4);
             sqrt_v4 += s;
             peak_v4 = @max(peak_v4, p34);
         }
@@ -186,7 +186,7 @@ pub inline fn dequantDistortionAbsVec(
         p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
     }
     const p43: F = p43_arr;
-    const d = @mulAdd(F, -p43, @as(F, @splat(gain)), abs_spec);
+    const d = simd.mulAdd(F, -p43, @as(F, @splat(gain)), abs_spec);
     return d * d;
 }
 
@@ -583,8 +583,8 @@ pub fn bandDistortionAndReconEnergy(
             inline for (0..8) |j| p43_arr[j] = quant_tables.pow43_table[mag_arr[j]];
             const recon = @as(simd.F32x8, p43_arr) * gain8;
             const d = scratch.abs_spec[base + k ..][0..8].* - recon;
-            dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
-            re_v8 = @mulAdd(simd.F32x8, recon, recon, re_v8);
+            dist_v8 = simd.mulAdd(simd.F32x8, d, d, dist_v8);
+            re_v8 = simd.mulAdd(simd.F32x8, recon, recon, re_v8);
         }
         if (k + 4 <= end) {
             const qv: @Vector(4, i16) = quantized[base + k ..][0..4].*;
@@ -593,8 +593,8 @@ pub fn bandDistortionAndReconEnergy(
             inline for (0..4) |j| p43_arr[j] = quant_tables.pow43_table[mag_arr[j]];
             const recon = @as(simd.F32x4, p43_arr) * gain4;
             const d = scratch.abs_spec[base + k ..][0..4].* - recon;
-            dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
-            re_v4 = @mulAdd(simd.F32x4, recon, recon, re_v4);
+            dist_v4 = simd.mulAdd(simd.F32x4, d, d, dist_v4);
+            re_v4 = simd.mulAdd(simd.F32x4, recon, recon, re_v4);
         }
     }
     return .{

@@ -1630,11 +1630,11 @@ pub const Encoder = struct {
                     var k: usize = start;
                     while (k + 8 <= end) : (k += 8) {
                         const v: simd.F32x8 = spec[base + k ..][0..8].*;
-                        e_v8 = @mulAdd(simd.F32x8, v, v, e_v8);
+                        e_v8 = simd.mulAdd(simd.F32x8, v, v, e_v8);
                     }
                     if (k + 4 <= end) {
                         const v: simd.F32x4 = spec[base + k ..][0..4].*;
-                        e_v4 = @mulAdd(simd.F32x4, v, v, e_v4);
+                        e_v4 = simd.mulAdd(simd.F32x4, v, v, e_v4);
                     }
                 }
                 out_energy[g * max_sfb + b] = @reduce(.Add, e_v8) + @reduce(.Add, e_v4);

@@ -303,10 +303,10 @@ pub const Filterbank = struct {
             const x1 = if (is_mdst) -(b + d) else -(vb + vd);
             const y1 = if (is_mdst) vd - vb else b - d;
 
-            const re0 = @mulAdd(simd.F32x8, x0, w18, y0 * w19);
-            const im0 = @mulAdd(simd.F32x8, x0, w19, -(y0 * w18));
-            const re1 = @mulAdd(simd.F32x8, x1, w21, y1 * w17);
-            const im1 = @mulAdd(simd.F32x8, x1, w17, -(y1 * w21));
+            const re0 = simd.mulAdd(simd.F32x8, x0, w18, y0 * w19);
+            const im0 = simd.mulAdd(simd.F32x8, x0, w19, -(y0 * w18));
+            const re1 = simd.mulAdd(simd.F32x8, x1, w21, y1 * w17);
+            const im1 = simd.mulAdd(simd.F32x8, x1, w17, -(y1 * w21));
 
             fft_in[2 * j ..][0..16].* = @shuffle(f32, re0, im0, [16]i32{ 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8 });
             fft_in[2 * (m - 8 - j) ..][0..16].* = @shuffle(f32, re1, im1, [16]i32{ 7, -8, 6, -7, 5, -6, 4, -5, 3, -4, 2, -3, 1, -2, 0, -1 });
@@ -359,10 +359,10 @@ pub const Filterbank = struct {
             const re1: simd.F32x8 = @shuffle(f32, f1, undefined, [8]i32{ 14, 12, 10, 8, 6, 4, 2, 0 });
             const im1: simd.F32x8 = @shuffle(f32, f1, undefined, [8]i32{ 15, 13, 11, 9, 7, 5, 3, 1 });
 
-            var even_lo = @mulAdd(simd.F32x8, p1, im0, p0 * re0);
-            const odd_lo = @mulAdd(simd.F32x8, q1, re1, -(q0 * im1));
-            const odd_hi = @mulAdd(simd.F32x8, p1, re0, -(p0 * im0));
-            var even_hi = @mulAdd(simd.F32x8, q1, im1, q0 * re1);
+            var even_lo = simd.mulAdd(simd.F32x8, p1, im0, p0 * re0);
+            const odd_lo = simd.mulAdd(simd.F32x8, q1, re1, -(q0 * im1));
+            const odd_hi = simd.mulAdd(simd.F32x8, p1, re0, -(p0 * im0));
+            var even_hi = simd.mulAdd(simd.F32x8, q1, im1, q0 * re1);
 
             if (negate_even) {
                 even_lo = -even_lo;

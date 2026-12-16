@@ -438,10 +438,10 @@ fn nmrEvalSlots(
                 const nd_v: simd.F32x8 = sc.cand_nd[b0][o0..][0..8].*;
                 const nb_u16: @Vector(8, u16) = sc.cand_nb[b0][o0..][0..8].*;
                 const nb_f: simd.F32x8 = @floatFromInt(nb_u16);
-                dp_buf[0][o0..][0..8].* = @mulAdd(simd.F32x8, lam8, nb_f, nd_v);
+                dp_buf[0][o0..][0..8].* = simd.mulAdd(simd.F32x8, lam8, nb_f, nd_v);
             }
             while (o0 < nc0) : (o0 += 1) {
-                dp_buf[0][o0] = @mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b0][o0]), sc.cand_nd[b0][o0]);
+                dp_buf[0][o0] = simd.mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b0][o0]), sc.cand_nd[b0][o0]);
             }
         }
 
@@ -457,10 +457,10 @@ fn nmrEvalSlots(
                 const nd_v: simd.F32x8 = sc.cand_nd[b][o_idx..][0..8].*;
                 const nb_u16: @Vector(8, u16) = sc.cand_nb[b][o_idx..][0..8].*;
                 const nb_f: simd.F32x8 = @floatFromInt(nb_u16);
-                node[o_idx..][0..8].* = @mulAdd(simd.F32x8, lam8, nb_f, nd_v);
+                node[o_idx..][0..8].* = simd.mulAdd(simd.F32x8, lam8, nb_f, nd_v);
             }
             while (o_idx < nc) : (o_idx += 1) {
-                node[o_idx] = @mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b][o_idx]), sc.cand_nd[b][o_idx]);
+                node[o_idx] = simd.mulAdd(f32, lam, @floatFromInt(sc.cand_nb[b][o_idx]), sc.cand_nd[b][o_idx]);
             }
             const base: i32 = @as(i32, slot.blo[b]) - @as(i32, slot.blo[pb]);
             if (step == 6) {
@@ -973,8 +973,8 @@ fn nmrCommitChannel(
                         inline for (0..8) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
                         const recon = @as(simd.F32x8, p43_arr) * gain8;
                         const d = scratch.abs_spec[base + k ..][0..8].* - recon;
-                        dist_v8 = @mulAdd(simd.F32x8, d, d, dist_v8);
-                        re_v8 = @mulAdd(simd.F32x8, recon, recon, re_v8);
+                        dist_v8 = simd.mulAdd(simd.F32x8, d, d, dist_v8);
+                        re_v8 = simd.mulAdd(simd.F32x8, recon, recon, re_v8);
                     }
                     if (k + 4 <= end) {
                         const res = quantizer.quantizeVec(4, true, scratch.abs_pow34[base + k ..][0..4].*, scratch.neg_mask[base + k ..][0..4].*, inv_gain);
@@ -985,8 +985,8 @@ fn nmrCommitChannel(
                         inline for (0..4) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
                         const recon = @as(simd.F32x4, p43_arr) * gain4;
                         const d = scratch.abs_spec[base + k ..][0..4].* - recon;
-                        dist_v4 = @mulAdd(simd.F32x4, d, d, dist_v4);
-                        re_v4 = @mulAdd(simd.F32x4, recon, recon, re_v4);
+                        dist_v4 = simd.mulAdd(simd.F32x4, d, d, dist_v4);
+                        re_v4 = simd.mulAdd(simd.F32x4, recon, recon, re_v4);
                     }
                 }
                 max_abs_q = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));

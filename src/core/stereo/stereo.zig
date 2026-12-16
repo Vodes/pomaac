@@ -472,9 +472,9 @@ fn computeBandStats(
             const rf: simd.F32x4 = right_spec[base + k ..][0..4].*;
             const l: simd.F64x4 = @floatCast(lf);
             const r: simd.F64x4 = @floatCast(rf);
-            e_l_v = @mulAdd(simd.F64x4, l, l, e_l_v);
-            e_r_v = @mulAdd(simd.F64x4, r, r, e_r_v);
-            dot_v = @mulAdd(simd.F64x4, l, r, dot_v);
+            e_l_v = simd.mulAdd(simd.F64x4, l, l, e_l_v);
+            e_r_v = simd.mulAdd(simd.F64x4, r, r, e_r_v);
+            dot_v = simd.mulAdd(simd.F64x4, l, r, dot_v);
         }
     }
 
@@ -543,7 +543,7 @@ fn foldIntensityBand(
             const rf: simd.F32x4 = right_spec[base + k ..][0..4].*;
             const l: simd.F64x4 = @floatCast(lf);
             const r: simd.F64x4 = @floatCast(rf);
-            const out_d = @mulAdd(simd.F64x4, wl_v, l, wr_v * r);
+            const out_d = simd.mulAdd(simd.F64x4, wl_v, l, wr_v * r);
             const out_f: simd.F32x4 = @floatCast(out_d);
             left_spec[base + k ..][0..4].* = out_f;
             right_spec[base + k ..][0..4].* = @splat(0.0);

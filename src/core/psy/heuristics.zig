@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const frame = @import("../bitstream/frame.zig");
+const simd = @import("../simd/ops.zig");
 
 pub const max_sfb_long: usize = frame.max_sfb_long; // 51
 
@@ -183,11 +184,11 @@ pub fn computeMicroTransientTightenDb(band_mdct: []const f32) f32 {
         const x2: F4 = band_mdct[i + 2 ..][0..4].*;
         const x3: F4 = band_mdct[i + 3 ..][0..4].*;
         const x4: F4 = band_mdct[i + 4 ..][0..4].*;
-        v0 = @mulAdd(F4, x0, x0, v0);
-        v1 = @mulAdd(F4, x0, x1, v1);
-        v2 = @mulAdd(F4, x0, x2, v2);
-        v3 = @mulAdd(F4, x0, x3, v3);
-        v4 = @mulAdd(F4, x0, x4, v4);
+        v0 = simd.mulAdd(F4, x0, x0, v0);
+        v1 = simd.mulAdd(F4, x0, x1, v1);
+        v2 = simd.mulAdd(F4, x0, x2, v2);
+        v3 = simd.mulAdd(F4, x0, x3, v3);
+        v4 = simd.mulAdd(F4, x0, x4, v4);
     }
     r[0] = @reduce(.Add, v0);
     r[1] = @reduce(.Add, v1);

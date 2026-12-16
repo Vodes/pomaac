@@ -220,9 +220,9 @@ pub const BlockSwitcher = struct {
             const x0: F4 = x[i..][0..4].*;
             const x1: F4 = x[i + delay ..][0..4].*;
             const x2: F4 = x[i + 2 * delay ..][0..4].*;
-            acc00 = @mulAdd(F4, x0, x0, acc00);
-            acc01 = @mulAdd(F4, x0, x1, acc01);
-            acc02 = @mulAdd(F4, x0, x2, acc02);
+            acc00 = simd.mulAdd(F4, x0, x0, acc00);
+            acc01 = simd.mulAdd(F4, x0, x1, acc01);
+            acc02 = simd.mulAdd(F4, x0, x2, acc02);
         }
         var r00: f64 = @reduce(.Add, acc00);
         var r01: f64 = @reduce(.Add, acc01);
@@ -293,7 +293,7 @@ pub const BlockSwitcher = struct {
                 const vl = simd.sanitizeFiniteVector(8, la_l[i..][0..8].*);
                 const vr = simd.sanitizeFiniteVector(8, r[i..][0..8].*);
                 const s = (vl + vr) * half8;
-                energy_acc = @mulAdd(simd.F32x8, s, s, energy_acc);
+                energy_acc = simd.mulAdd(simd.F32x8, s, s, energy_acc);
                 inline for (0..8) |lane| {
                     x[i + lane] = @floatCast(s[lane]);
                 }
@@ -302,7 +302,7 @@ pub const BlockSwitcher = struct {
             var i: usize = 0;
             while (i < 1024) : (i += 8) {
                 const v = simd.sanitizeFiniteVector(8, la_l[i..][0..8].*);
-                energy_acc = @mulAdd(simd.F32x8, v, v, energy_acc);
+                energy_acc = simd.mulAdd(simd.F32x8, v, v, energy_acc);
                 inline for (0..8) |lane| {
                     x[i + lane] = @floatCast(v[lane]);
                 }
@@ -368,7 +368,7 @@ pub const BlockSwitcher = struct {
             }
             hp_out[j] = y;
             h_pk = @max(h_pk, @abs(y));
-            sub_sq = @mulAdd(f32, y, y, sub_sq);
+            sub_sq = simd.mulAdd(f32, y, y, sub_sq);
         }
         mem0_io.* = mem0;
         mem1_io.* = mem1;
@@ -426,11 +426,11 @@ pub const BlockSwitcher = struct {
 
                 const y = mem0 + x;
                 const mem00 = mem0;
-                mem0 = @mulAdd(f32, 0.5, mem1, mem0 - x);
+                mem0 = simd.mulAdd(f32, 0.5, mem1, mem0 - x);
                 mem1 = x - mem00;
                 hp_sub_out[j] = y;
                 h_pk = @max(h_pk, @abs(y));
-                sub_sq = @mulAdd(f32, y, y, sub_sq);
+                sub_sq = simd.mulAdd(f32, y, y, sub_sq);
             }
 
             if (!std.math.isFinite(sub_sq) or !std.math.isFinite(r_pk) or !std.math.isFinite(d_pk) or
@@ -479,9 +479,9 @@ pub const BlockSwitcher = struct {
         for (0..len2) |i| {
             const h0 = hp_buf[2 * i];
             const h1 = hp_buf[2 * i + 1];
-            const x2 = @mulAdd(f32, h0, h0, h1 * h1);
+            const x2 = simd.mulAdd(f32, h0, h0, h1 * h1);
             mean_sum += x2;
-            env_mem = @mulAdd(f32, one_minus_fwd, env_mem, x2);
+            env_mem = simd.mulAdd(f32, one_minus_fwd, env_mem, x2);
             env[i] = fwd * env_mem;
         }
         st.fwd_env_mem = if (std.math.isFinite(env_mem)) env_mem else 0.0;
@@ -712,10 +712,10 @@ pub const BlockSwitcher = struct {
             var sub_p: f32 = 0.0;
 
             for (sub) |x| {
-                const y = @mulAdd(f32, c.b0, x, z1);
-                z1 = @mulAdd(f32, c.b1, x, z2) - c.a1 * y;
+                const y = simd.mulAdd(f32, c.b0, x, z1);
+                z1 = simd.mulAdd(f32, c.b1, x, z2) - c.a1 * y;
                 z2 = c.b2 * x - c.a2 * y;
-                sub_e = @mulAdd(f32, y, y, sub_e);
+                sub_e = simd.mulAdd(f32, y, y, sub_e);
                 sub_p = @max(sub_p, @abs(y));
             }
 
@@ -768,10 +768,10 @@ pub const BlockSwitcher = struct {
 
             for (0..samples_per_subblock) |i| {
                 const x: F2 = .{ sub_l[i], sub_r[i] };
-                const y = @mulAdd(F2, b0, x, z1);
-                z1 = @mulAdd(F2, b1, x, z2) - a1 * y;
+                const y = simd.mulAdd(F2, b0, x, z1);
+                z1 = simd.mulAdd(F2, b1, x, z2) - a1 * y;
                 z2 = b2 * x - a2 * y;
-                sub_e = @mulAdd(F2, y, y, sub_e);
+                sub_e = simd.mulAdd(F2, y, y, sub_e);
                 sub_p = @max(sub_p, @abs(y));
             }
 

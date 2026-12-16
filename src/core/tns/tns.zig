@@ -557,10 +557,10 @@ fn computeReflections(
             const y1: simd.F32x8 = samples[j + lag + 1 ..][0..8].*;
             const y2: simd.F32x8 = samples[j + lag + 2 ..][0..8].*;
             const y3: simd.F32x8 = samples[j + lag + 3 ..][0..8].*;
-            a0 = @mulAdd(simd.F32x8, x, y0, a0);
-            a1 = @mulAdd(simd.F32x8, x, y1, a1);
-            a2 = @mulAdd(simd.F32x8, x, y2, a2);
-            a3 = @mulAdd(simd.F32x8, x, y3, a3);
+            a0 = simd.mulAdd(simd.F32x8, x, y0, a0);
+            a1 = simd.mulAdd(simd.F32x8, x, y1, a1);
+            a2 = simd.mulAdd(simd.F32x8, x, y2, a2);
+            a3 = simd.mulAdd(simd.F32x8, x, y3, a3);
         }
         var s0: f64 = @reduce(.Add, a0);
         var s1: f64 = @reduce(.Add, a1);
@@ -582,7 +582,7 @@ fn computeReflections(
         while (j + 8 <= overlap) : (j += 8) {
             const x: simd.F32x8 = samples[j..][0..8].*;
             const y: simd.F32x8 = samples[j + lag ..][0..8].*;
-            a0 = @mulAdd(simd.F32x8, x, y, a0);
+            a0 = simd.mulAdd(simd.F32x8, x, y, a0);
         }
         var sum: f64 = @reduce(.Add, a0);
         while (j < overlap) : (j += 1) {
@@ -630,7 +630,7 @@ fn sumEnergy(slice: []const f32) f64 {
     while (i + 4 <= slice.len) : (i += 4) {
         const v: simd.F32x4 = slice[i..][0..4].*;
         const d: simd.F64x4 = @floatCast(v);
-        acc_v = @mulAdd(simd.F64x4, d, d, acc_v);
+        acc_v = simd.mulAdd(simd.F64x4, d, d, acc_v);
     }
     var acc: f64 = @reduce(.Add, acc_v);
     while (i < slice.len) : (i += 1) {
@@ -681,7 +681,7 @@ fn applyAnalysisFirOutOfPlace(
             for (0..order) |i| {
                 const tap: simd.F32x8 = @splat(lpc[i]);
                 const x_prev: simd.F32x8 = src[n - 1 - i ..][0..8].*;
-                vy = @mulAdd(simd.F32x8, tap, x_prev, vy);
+                vy = simd.mulAdd(simd.F32x8, tap, x_prev, vy);
             }
             dst[n..][0..8].* = vy;
             if (compute_energy) {
@@ -689,8 +689,8 @@ fn applyAnalysisFirOutOfPlace(
                 const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
                 const lo_d: simd.F64x4 = @floatCast(lo_f);
                 const hi_d: simd.F64x4 = @floatCast(hi_f);
-                e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
-                e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+                e_acc = simd.mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+                e_acc = simd.mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
             }
         }
 
@@ -713,7 +713,7 @@ fn applyAnalysisFirOutOfPlace(
             for (0..order) |i| {
                 const tap: simd.F32x8 = @splat(lpc[i]);
                 const x_next: simd.F32x8 = src[n + 1 + i ..][0..8].*;
-                vy = @mulAdd(simd.F32x8, tap, x_next, vy);
+                vy = simd.mulAdd(simd.F32x8, tap, x_next, vy);
             }
             dst[n..][0..8].* = vy;
             if (compute_energy) {
@@ -721,8 +721,8 @@ fn applyAnalysisFirOutOfPlace(
                 const hi_f: simd.F32x4 = @shuffle(f32, vy, undefined, [4]i32{ 4, 5, 6, 7 });
                 const lo_d: simd.F64x4 = @floatCast(lo_f);
                 const hi_d: simd.F64x4 = @floatCast(hi_f);
-                e_acc = @mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
-                e_acc = @mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
+                e_acc = simd.mulAdd(simd.F64x4, lo_d, lo_d, e_acc);
+                e_acc = simd.mulAdd(simd.F64x4, hi_d, hi_d, e_acc);
             }
         }
 
@@ -763,7 +763,7 @@ fn effectiveSpectralLines(slice: []const f32) f64 {
         const v: simd.F32x8 = slice[i..][0..8].*;
         const p2 = v * v;
         acc2 += p2;
-        acc4 = @mulAdd(simd.F32x8, p2, p2, acc4);
+        acc4 = simd.mulAdd(simd.F32x8, p2, p2, acc4);
     }
     var sum2: f64 = @reduce(.Add, acc2);
     var sum4: f64 = @reduce(.Add, acc4);
@@ -864,11 +864,11 @@ fn computeNormalizedLags4(slice: []const f32, out: *[4]f64) bool {
         const x2: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 2 ..][0..4].*));
         const x3: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 3 ..][0..4].*));
         const x4: simd.F64x4 = @floatCast(@as(simd.F32x4, slice[j + 4 ..][0..4].*));
-        r0_v = @mulAdd(simd.F64x4, x0, x0, r0_v);
-        r1_v = @mulAdd(simd.F64x4, x0, x1, r1_v);
-        r2_v = @mulAdd(simd.F64x4, x0, x2, r2_v);
-        r3_v = @mulAdd(simd.F64x4, x0, x3, r3_v);
-        r4_v = @mulAdd(simd.F64x4, x0, x4, r4_v);
+        r0_v = simd.mulAdd(simd.F64x4, x0, x0, r0_v);
+        r1_v = simd.mulAdd(simd.F64x4, x0, x1, r1_v);
+        r2_v = simd.mulAdd(simd.F64x4, x0, x2, r2_v);
+        r3_v = simd.mulAdd(simd.F64x4, x0, x3, r3_v);
+        r4_v = simd.mulAdd(simd.F64x4, x0, x4, r4_v);
     }
 
     var r0: f64 = @reduce(.Add, r0_v);
@@ -1452,9 +1452,9 @@ fn syncStereoTnsPlans(
         while (k + 4 <= end_line) : (k += 4) {
             const lv: simd.F64x4 = @floatCast(@as(simd.F32x4, sl[k..][0..4].*));
             const rv: simd.F64x4 = @floatCast(@as(simd.F32x4, sr[k..][0..4].*));
-            el_v = @mulAdd(simd.F64x4, lv, lv, el_v);
-            er_v = @mulAdd(simd.F64x4, rv, rv, er_v);
-            dot_v = @mulAdd(simd.F64x4, lv, rv, dot_v);
+            el_v = simd.mulAdd(simd.F64x4, lv, lv, el_v);
+            er_v = simd.mulAdd(simd.F64x4, rv, rv, er_v);
+            dot_v = simd.mulAdd(simd.F64x4, lv, rv, dot_v);
         }
         var el: f64 = @reduce(.Add, el_v);
         var er: f64 = @reduce(.Add, er_v);

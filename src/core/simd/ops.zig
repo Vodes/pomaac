@@ -1,11 +1,32 @@
 //! Portable Zig `@Vector` DSP primitives and scalar reference counterparts.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const vec_len: usize = 8;
 pub const F32x8 = @Vector(vec_len, f32);
 pub const F32x4 = @Vector(4, f32);
 pub const F64x4 = @Vector(4, f64);
+
+/// True when the compile target provides native hardware FMA instructions and
+/// does not scalarize `@mulAdd` into libm `fma()`/`fmaf()` calls.
+pub const has_fast_fma: bool = switch (builtin.cpu.arch) {
+    .x86, .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma) or
+        std.Target.x86.featureSetHas(builtin.cpu.features, .fma4),
+    .aarch64, .aarch64_be => true,
+    .powerpc64, .powerpc64le => true,
+    .riscv64 => std.Target.riscv.featureSetHas(builtin.cpu.features, .d),
+    else => false,
+};
+
+/// Fast multiply-add (`a * b + c`). Uses hardware `@mulAdd` when the compile
+/// target has native FMA instructions, and falls back to `a * b + c` otherwise
+/// so portable targets (e.g. `x86_64` baseline SSE2) never scalarize SIMD loops
+/// into software `fma()`/`fmaf()` libm calls.
+pub inline fn mulAdd(comptime T: type, a: T, b: T, c: T) T {
+    if (has_fast_fma) return @mulAdd(T, a, b, c);
+    return a * b + c;
+}
 
 /// Branchless replacement of NaN/Inf lanes with `0.0` for `@Vector(N, f32)`.
 pub inline fn sanitizeFiniteVector(comptime N: usize, v: @Vector(N, f32)) @Vector(N, f32) {
@@ -36,13 +57,13 @@ pub inline fn fastLnVector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f32
     const u = (m - one) / (m + one);
     const u_sq = u * u;
     var poly: F = @splat(1.0 / 7.0);
-    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 5.0)));
-    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 3.0)));
-    poly = @mulAdd(F, poly, u_sq, one);
+    poly = mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 5.0)));
+    poly = mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 3.0)));
+    poly = mulAdd(F, poly, u_sq, one);
     const ln_m = @as(F, @splat(2.0)) * u * poly;
 
     const exp_f: F = @floatFromInt(exp_i);
-    return @mulAdd(F, exp_f, @as(F, @splat(std.math.ln2)), ln_m);
+    return mulAdd(F, exp_f, @as(F, @splat(std.math.ln2)), ln_m);
 }
 
 /// Portable SIMD base-2 logarithm `log2(x)` for positive finite normal `f32` lanes
@@ -64,9 +85,9 @@ pub inline fn fastLog2Vector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f
     const u = (m - one) / (m + one);
     const u_sq = u * u;
     var poly: F = @splat(1.0 / 7.0);
-    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 5.0)));
-    poly = @mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 3.0)));
-    poly = @mulAdd(F, poly, u_sq, one);
+    poly = mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 5.0)));
+    poly = mulAdd(F, poly, u_sq, @as(F, @splat(1.0 / 3.0)));
+    poly = mulAdd(F, poly, u_sq, one);
     const log2_m = @as(F, @splat(2.0 * std.math.log2e)) * u * poly;
 
     const exp_f: F = @floatFromInt(exp_i);
@@ -81,20 +102,27 @@ pub inline fn fastExp2Vector(comptime N: usize, x: @Vector(N, f32)) @Vector(N, f
     const F = @Vector(N, f32);
 
     const xc = @min(@max(x, @as(F, @splat(-126.0))), @as(F, @splat(127.0)));
-    const kf = @round(xc);
+    // Branchless nearest-integer rounding in [-126, 127] using only baseline
+    // vector bit-ops and float<->int conversions (avoids scalar `roundf` calls
+    // on targets without SSE4.1 `roundps`).
+    const sign_mask: U = @splat(0x8000_0000);
+    const half_bits: U = @splat(@bitCast(@as(f32, 0.5)));
+    const xc_bits: U = @bitCast(xc);
+    const signed_half: F = @bitCast((xc_bits & sign_mask) | half_bits);
+    const ki: I = @intFromFloat(xc + signed_half);
+    const kf: F = @floatFromInt(ki);
     const f = xc - kf; // f in [-0.5, 0.5]
     const u = f * @as(F, @splat(std.math.ln2)); // |u| <= 0.346574
 
     // Degree-6 Taylor polynomial for exp(u): truncation error <= 0.3466^7 / 5040 < 1.2e-7.
     var poly: F = @splat(1.0 / 720.0);
-    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 120.0)));
-    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 24.0)));
-    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0 / 6.0)));
-    poly = @mulAdd(F, poly, u, @as(F, @splat(0.5)));
-    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0)));
-    poly = @mulAdd(F, poly, u, @as(F, @splat(1.0)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(1.0 / 120.0)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(1.0 / 24.0)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(1.0 / 6.0)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(0.5)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(1.0)));
+    poly = mulAdd(F, poly, u, @as(F, @splat(1.0)));
 
-    const ki: I = @intFromFloat(kf);
     const scale_bits: U = @bitCast((ki +% @as(I, @splat(127))) << @splat(23));
     const scale: F = @bitCast(scale_bits);
     return poly * scale;
@@ -159,7 +187,7 @@ pub fn dotProductVector(a: []const f32, b: []const f32) f32 {
     while (i + vec_len <= a.len) : (i += vec_len) {
         const va: F32x8 = a[i..][0..vec_len].*;
         const vb: F32x8 = b[i..][0..vec_len].*;
-        acc = @mulAdd(F32x8, va, vb, acc);
+        acc = mulAdd(F32x8, va, vb, acc);
     }
     var total: f32 = @reduce(.Add, acc);
     while (i < a.len) : (i += 1) {
@@ -181,7 +209,7 @@ pub fn complexPowerVector(dst_power: []f32, re: []const f32, im: []const f32) vo
     while (i + vec_len <= dst_power.len) : (i += vec_len) {
         const vr: F32x8 = re[i..][0..vec_len].*;
         const vi: F32x8 = im[i..][0..vec_len].*;
-        dst_power[i..][0..vec_len].* = @mulAdd(F32x8, vr, vr, vi * vi);
+        dst_power[i..][0..vec_len].* = mulAdd(F32x8, vr, vr, vi * vi);
     }
     while (i < dst_power.len) : (i += 1) {
         dst_power[i] = re[i] * re[i] + im[i] * im[i];
@@ -431,13 +459,25 @@ test "portable @Vector DSP kernels match scalar reference" {
         const expected = @exp2(exp2_inputs[k]);
         try std.testing.expectApproxEqRel(expected, exp2_arr[k], 2e-6);
     }
-    // Exact integer exponents and clamp bounds.
-    const exp2_edges = [4]f32{ -150.0, 0.0, 10.0, 150.0 };
-    const exp2_edge_out: [4]f32 = fastExp2Vector(4, exp2_edges);
-    try std.testing.expectEqual(@as(f32, 1.0), exp2_edge_out[1]);
-    try std.testing.expectEqual(@as(f32, 1024.0), exp2_edge_out[2]);
+    // Exact integer exponents, negative/half-integer rounding, and clamp bounds.
+    const exp2_edges = [8]f32{ -150.0, -126.0, -0.5, -0.0, 0.0, 0.5, 10.0, 150.0 };
+    const exp2_edge_out: [8]f32 = fastExp2Vector(8, exp2_edges);
     try std.testing.expect(std.math.isFinite(exp2_edge_out[0]) and exp2_edge_out[0] > 0.0);
-    try std.testing.expect(std.math.isFinite(exp2_edge_out[3]) and exp2_edge_out[3] > 1e37);
+    try std.testing.expectApproxEqRel(@exp2(@as(f32, -126.0)), exp2_edge_out[1], 1e-6);
+    try std.testing.expectApproxEqRel(@exp2(@as(f32, -0.5)), exp2_edge_out[2], 2e-6);
+    try std.testing.expectEqual(@as(f32, 1.0), exp2_edge_out[3]);
+    try std.testing.expectEqual(@as(f32, 1.0), exp2_edge_out[4]);
+    try std.testing.expectApproxEqRel(@exp2(@as(f32, 0.5)), exp2_edge_out[5], 2e-6);
+    try std.testing.expectEqual(@as(f32, 1024.0), exp2_edge_out[6]);
+    try std.testing.expect(std.math.isFinite(exp2_edge_out[7]) and exp2_edge_out[7] > 1e37);
+
+    // Verify mulAdd for both scalar and SIMD vector types.
+    try std.testing.expectApproxEqAbs(@as(f32, 11.0), mulAdd(f32, 2.5, 4.0, 1.0), 1e-6);
+    const ma_v: [4]f32 = mulAdd(F32x4, .{ 1.5, -2.0, 3.0, 0.5 }, .{ 2.0, 3.0, -4.0, 8.0 }, .{ 0.25, 1.0, 2.0, -1.0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 3.25), ma_v[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -5.0), ma_v[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -10.0), ma_v[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), ma_v[3], 1e-6);
 
     const i16_vals = [_]i16{ -12, 34, -500, 123, 0, -42, 8191, -7, 19, -8192, 5, 3, -1 };
     try std.testing.expectEqual(@as(u16, 8192), absMaxI16(&i16_vals));
