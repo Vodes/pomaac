@@ -11,9 +11,9 @@ pub const max_bits_per_channel: u32 = 6144;
 
 /// TVBR nominal per-channel rate buckets (bps) across the 15 quality classes (0..14).
 const tvbr_per_ch_rate_48k = [15]u32{
-    16000, 20000, 24000,  28000,  32000,
-    40000, 48000, 56000,  64000,  72000,
-    80000, 96000, 112000, 128000, 160000,
+    24000, 28000,  32000,  36000,  40000,
+    48000, 56000,  64000,  72000,  80000,
+    96000, 112000, 128000, 144000, 160000,
 };
 
 pub const BandwidthPolicy = struct {
@@ -550,6 +550,29 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     const pol_tvbr = bandwidthPolicyForConfig(cfg_tvbr);
     try std.testing.expectEqual(@as(u8, 48), pol_tvbr.long_max_sfb);
     try std.testing.expectEqual(@as(u8, 14), pol_tvbr.short_max_sfb);
+
+    // TVBR 5.0 (~128-140 kbps stereo) crosses the 64 kbps/ch bandwidth class just like 128k CBR.
+    const cfg_tvbr5_44 = try (config.Config{
+        .sample_rate = 44100,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 5.0,
+    }).validate();
+    const pol_tvbr5_44 = bandwidthPolicyForConfig(cfg_tvbr5_44);
+    try std.testing.expect(pol_tvbr5_44.effective_per_ch_bps >= 64_000);
+    try std.testing.expectEqual(@as(u8, 48), pol_tvbr5_44.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 14), pol_tvbr5_44.short_max_sfb);
+
+    const cfg_tvbr5_48 = try (config.Config{
+        .sample_rate = 48000,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 5.0,
+    }).validate();
+    const pol_tvbr5_48 = bandwidthPolicyForConfig(cfg_tvbr5_48);
+    try std.testing.expect(pol_tvbr5_48.effective_per_ch_bps >= 64_000);
+    try std.testing.expectEqual(@as(u8, 46), pol_tvbr5_48.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_tvbr5_48.short_max_sfb);
 }
 
 test "tvbrQualityToNormalized anchors 0.0, 5.0, 7.0, 10.0 cleanly and increases monotonically" {
