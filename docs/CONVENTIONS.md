@@ -1,11 +1,10 @@
 # Development Conventions
 
-## Toolchain & Formatting
+## Getting started
 
-- **Zig**: Pinned to **`0.17.1`** (`build.zig.zon` `.minimum_zig_version = "0.17.1"`).
-- **ZLS**: **`0.17.0`**, configured via `zls.json`.
-- **Formatting**: Enforced with `zig build fmt-check` (`zig fmt --check`). Run `zig build fmt` before validating. Never hand-format against `zig fmt`.
-- **Licensing**: Repository-wide MPL-2.0 is declared in the top-level `LICENSE` file; do not add per-file SPDX header boilerplate.
+Use Zig **0.17.1** and, if you're using a language server, ZLS **0.17.0**. The editor settings are in [zls.json](../zls.json).
+
+Run `zig build fmt` to format your changes and `zig build fmt-check` to check them. The top-level `LICENSE` covers the project, so omit per-file SPDX headers.
 
 ## Idiomatic Zig `0.17` Style
 
@@ -15,30 +14,30 @@
 - **Executables**: Use `pub fn main(init: std.process.Init) !void` with `init.gpa`, `init.arena`, `init.io`, and `init.minimal.args`.
 - **Explicit error sets & RAII**: Prefer `init` / `deinit` pairs with `errdefer` cleanup on every fallible initialization path.
 
-## Allocator & Hot-Path Discipline
+## Memory and the encode loop
 
-- `libpomaac` never uses hidden global allocators. All heap memory is owned via the `std.mem.Allocator` passed to `Encoder.init` (or `std.heap.c_allocator` behind the C ABI).
-- **Zero hot-path allocations**: Once `Encoder.init` succeeds, `pushPcm*`, `pullPacket`, and `finish` must allocate **0 bytes**. Every new DSP stage must place its scratch buffers inside `Encoder`'s pre-allocated `Workspace`, verified by a `std.testing.FailingAllocator` unit test.
-- Align FFT and SIMD-critical scratch buffers to **32 bytes** (`align(32)`).
+Allocate scratch space up front in `Encoder.init` and release it in `deinit`. Use the caller's allocator for Zig allocations. The C API passes `std.heap.c_allocator` and PFFFT manages its own plans and aligned work buffers.
 
-## Numerical & Perceptual Contract
+After initialization, `pushInterleavedF32`, `pushPlanarF32`, `pullPacket`, `flush` and `finishStats` must run without allocating. Put new DSP scratch buffers in `Workspace`, keep FFT and SIMD scratch aligned to 32 bytes and check the hot path with `std.testing.FailingAllocator`. Give concurrent jobs separate scratch space.
 
-- **Perceptual quality over bit-exact cloning**:
-  - `pomaac` draws heavy inspiration from how Apple's AAC encoder behaves perceptually (masking curves, tonality cues, rate-control heuristics, and TVBR quality scaling), alongside select techniques from Opus, Exhale, and NMR Viterbi trellis quantization.
-  - Write clean, idiomatic Zig floating-point math rather than chasing bit-exact parity with any third-party binary (no platform CRT math workarounds, artificial FMA splitting, heap-alignment quirks, or opaque struct offsets).
-  - Simplify psychoacoustic formulas and lookup tables wherever perceptual metrics (`Zimtohrli`, Bark LSD, SegSNR, bitrate) remain equivalent or better.
-  - Prefer `comptime` table generation over large hand-maintained static blobs when formulas are deterministic and exact.
-- **TVBR quality scale (`0.0..10.0`)**:
-  - `libpomaac` and the `pomaac` CLI use a continuous `f32` TVBR quality scale from `0.0` to `10.0` (default **`7.0`**), mapped piecewise-linearly onto the normalized `0..127` CoreAudio / `qaac -V` scale (`<= 7.0 ? q * 13 : 91 + (q - 7) * 12`, divided by `127`).
-  - Key anchor equivalences: **`7.0` = `91` (default)**, **`10.0` = `127` (max)**, `5.0` = `65`, `0.0` = `0`. When comparing against Apple/`qaac` `-V` settings, pair `--vbr 7.0` with `-V 91` and `--vbr 10.0` with `-V 127`. The Windows compat DLL (`src/compat/at/root.zig`) applies the exact inverse mapping for `0..127`.
+## Comparing encodes
 
-## SIMD & Performance Policy
+When tuning the encoder, compare perceptual quality and bitrate using the [evaluation scripts](TESTING.md). Simplify the math where the measurements show equivalent or better results. Prefer `comptime` for tables you can generate from a formula.
 
-- Start with portable `@Vector` kernels in `src/core/simd/ops.zig` wired through `src/core/simd/dispatch.zig`.
-- Benchmark kernels with `zig build bench -Doptimize=ReleaseFast` and inspect generated assembly (`objdump` / LLVM disasm) **before** introducing target-specific SIMD paths or evaluating external libraries (Highway, SLEEF).
+With the same backend and encoder settings, changing the thread count must produce identical packets. Keep reductions in a fixed order so the result doesn't depend on which worker finishes first.
+
+### TVBR quality
+
+For a quality value `q` from 0 to 7, the equivalent qaac setting is `q * 13`. Above 7, use `91 + (q - 7) * 12`. Divide by 127 for the normalized value. The [Windows wrapper](../src/compat/at/root.zig) does the inverse. See the [comparison table](TESTING.md#matching-tvbr-settings) for common settings.
+
+## SIMD and performance
+
+Start with portable `@Vector` kernels in [ops.zig](../src/core/simd/ops.zig). Use `mulAdd` there to avoid software FMA calls on targets without hardware support.
+
+Before adding architecture-specific code or another math library, run `zig build bench -Doptimize=ReleaseFast` and check the generated assembly.
 
 ## C ABI Stability (`include/pomaac.h`)
 
 - Prefix all exported C symbols with `pomaac_` and enum/macro constants with `POMAAC_`.
-- Use opaque handles (`pomaac_encoder *`), fixed-width `<stdint.h>` types, explicit struct versioning/sizing (`pomaac_config_init_default`), and negative integer status codes (`pomaac_status_t`).
+- Use opaque handles (`pomaac_encoder *`), fixed-width `<stdint.h>` types, and initialize `struct_size` via `pomaac_config_init_default`. In `pomaac_status`, zero means success, positive values signal that the encoder needs more input or has reached the end of the stream, and errors are negative.
 - Keep `include/pomaac.h` strictly valid C99 (verified by `tests/c_abi_smoke.c` compiled with `-std=c99 -Wall -Wextra -Werror`).

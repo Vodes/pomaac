@@ -1,6 +1,8 @@
-# Testing, Benchmarks & Perceptual Quality Evaluation
+# Testing and benchmarks
 
-## 1. Automated Build, Unit, C ABI & Cross-Compilation Checks
+## Building and running the tests
+
+For local development, start with `zig build fmt-check` and `zig build test` from the repository root. For releases and build changes, check the cross-compilation targets below as well.
 
 ```powershell
 # Format check
@@ -24,40 +26,38 @@ zig build cli -Dtarget=x86_64-linux-musl -Doptimize=ReleaseFast
 zig build compat -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast
 ```
 
-### What `zig build test` Covers
+### What gets tested?
 
-- **`libpomaac-tests`**: Config validation, streaming push/pull + 2112-sample priming & trailing EOF padding math, **zero hot-path allocations** via `std.testing.FailingAllocator`, `PFFFT` 64-pt & 512-pt complex transforms verified against pure-Zig DFT, `comptime` AAC tables (SFB, sine/KBD windows, quant LUTs), `BitWriter` / `AudioSpecificConfig` / ADTS headers, portable `@Vector` SIMD kernels vs scalar, and runtime CPU feature detection.
-- **`c_abi_smoke`**: Standalone C99 (`-std=c99 -Wall -Wextra -Werror`) program compiling `include/pomaac.h`, linking static `libpomaac`, pushing PCM, pulling packets, and draining EOF.
-- **`meta-tests`, `io-tests`, `resample-tests`, `mux-tests`, `cli-tests`**: Tag management, `dr_wav` WAV round-trip, `libFLAC` decoder init, `r8brain` 44.1 kHz -> 48 kHz resampling sanity, `L-SMASH` M4A creation with gapless metadata, and CLI argument parsing.
-- **`compat-cf-tests`, `compat-at-tests`**: `CoreFoundation` ref-counted primitives and `CoreAudioToolbox` `AudioConverterNew` -> `FillComplexBuffer` -> `Dispose` lifecycle delegating to `libpomaac`.
+- The core tests cover streaming, priming and padding, FFTs against a reference DFT, SIMD against scalar math, AAC tables and bitstream syntax. They also check that multichannel encoding gives the same packets with and without threading and that the encode loop doesn't allocate.
+- `pomaac-c-api-tests` exercises the C wrapper. [c_abi_smoke.c](../tests/c_abi_smoke.c) also compiles as C99 and runs a full push, pull and drain cycle against the static library.
+- The media and CLI tests cover file and pipe input, FLAC tags, resampling, M4A gapless metadata and argument parsing. The pipeline tests compare auto threading with `--threads 1`, including resampling with `--no-delay`.
+- On Windows the compat tests cover CoreFoundation objects and the AudioConverter lifecycle.
 
-## 2. DSP Microbenchmarks
+## Benchmarking the encoder
 
 ```powershell
 zig build bench -Doptimize=ReleaseFast
 ```
 
-Measures `PFFFT` 64-pt and 512-pt forward complex transforms alongside scalar vs `@Vector(8, f32)` implementations of `mulWindow`, `dotProduct`, and `complexPower`, reporting detected CPU SIMD tier and `ns/op`.
+[bench/main.zig](../bench/main.zig) times the FFTs and compares scalar and vector versions of `mulWindow`, `dotProduct` and `complexPower`. The 48 kHz benchmarks measure end-to-end encoder throughput.
 
-## 3. Perceptual Quality Equivalence Evaluation (`scripts/eval/`)
+| Input | Modes | Comparison |
+| --- | --- | --- |
+| Stereo | TVBR 7.0 and CBR 128 kbps | Default vs. fast |
+| 5.1 | TVBR 7.0 and CBR 384 kbps | Single thread vs. auto |
+| 7.1 | TVBR 7.0 | Single thread vs. auto |
 
-Because `pomaac` targets **perceptual transparency and quality parity** (not bit-exact packet identity) against reference AAC encoders such as Apple's encoder (`qaac`), quality regressions and psychoacoustic simplifications are judged quantitatively using a multi-metric evaluation suite managed with `uv`:
+On x86-64 you can also run the benchmark with `-Dcpu=baseline`, then repeat it with `-Dcpu=baseline -Druntime-dispatch=false` to see what [runtime dispatch](ARCHITECTURE.md#cpu-dispatch) does on your machine.
 
-### Metrics
+## Comparing audio quality
 
-1. **Google Zimtohrli** (primary perceptual metric): Full-reference psychoacoustic distance and MOS at 48 kHz (`zimtohrli` Python package, optional extra `--extra zimtohrli`).
-2. **Multi-resolution Bark-band Log-Spectral Distance (LSD)**:
-   - Long window (`2048`-pt STFT) — tracks tonal fidelity, spectral envelope, and bandwidth preservation.
-   - Short window (`256`-pt STFT) — tracks transient crispness and pre-echo suppression.
-3. **Cross-correlation Delay-Aligned Segmental SNR (SegSNR)** & **Sample-Offset Check**: Verifies gapless delay alignment (±1 sample) and waveform distortion without phase/delay skew.
-4. **Bitrate & File-Size Tracking**: Checks TVBR bitrate consistency (±5% of reference) and CBR/ABR rate accuracy (±2%).
-5. **Optional PEAQ Basic ODG Hook**: Automatically runs if `peaq` (`gstpeaq`) is available on `PATH`.
+Use [uv](https://docs.astral.sh/uv/) for the Python scripts. The self-test generates its own audio. For M4A or AAC decoding, put FFmpeg on your PATH or pass `--ffmpeg` to `evaluate.py`. Add `--extra zimtohrli` just before `python` in the commands below if you want to include Zimtohrli.
 
-### Reference Corpus Policy
+Keep the original clips outside the repo. Both scripts accept `--corpus-dir`. Only `evaluate.py` also picks up `POMAAC_CORPUS_DIR`.
 
-Copyrighted test audio samples are **never committed into `pomaac`**. Keep your local evaluation corpus outside the repository and point `evaluate.py` (or `benchmark_encoders.py`) to it via `--corpus-dir` or the `POMAAC_CORPUS_DIR` environment variable.
+### Comparing existing encodes
 
-### Running the Evaluation Harness
+For batch comparisons, keep the same basename in each directory. For example, `song.flac` in the corpus would match `song.m4a` in each output directory.
 
 ```powershell
 # Self-test on synthetic harmonic + transient signals (no external corpus needed)
@@ -77,14 +77,36 @@ uv run --project scripts/eval python scripts/eval/evaluate.py `
   --json-out scratch\eval_report.json
 ```
 
-### Bitrate & TVBR Scale Equivalence Note
+### Encoding and comparing in one run
 
-`pomaac` uses a continuous `0.0..10.0` TVBR quality scale (default **`7.0`**) instead of Apple/`qaac`'s integer `0..127` scale. When running side-by-side perceptual comparisons:
-- `pomaac --vbr 7.0` (default) corresponds directly to `-V 91` (`91/127`).
-- `pomaac --vbr 10.0` (max) corresponds directly to `-V 127` (`127/127`).
-- `pomaac --vbr 5.0` corresponds to `-V 65`, and `0.0` to `0` (piecewise-linear: `q * 13` on `[0, 7]`, `91 + (q - 7) * 12` on `[7, 10]`).
+```powershell
+uv run --project scripts/eval python scripts/eval/benchmark_encoders.py `
+  --pomaac-bin zig-out/bin/pomaac.exe --out-dir scratch/encodes `
+  --corpus-dir path\to\corpus --modes tvbr:7.0 --include-fast --no-ffmpeg-nmr
+```
 
-### Target Equivalence Thresholds
+Add `--qaac-bin path\to\qaac.exe` to include qaac. You can also use `--synthetic` in place of a corpus.
+
+### Matching TVBR settings
+
+| pomaac `--vbr` | qaac `-V` |
+| --- | --- |
+| 0.0 | 0 |
+| 5.0 | 65 |
+| 7.0 (default) | 91 |
+| 10.0 | 127 |
+
+### Reading the results
+
+The scripts report the measurements without applying the thresholds below.
+
+- **Zimtohrli** measures perceptual distance and MOS at 48 kHz when available.
+- **Bark LSD** uses a 2048-point window for tonal detail and bandwidth and a 256-point window for transients and pre-echo.
+- **SegSNR** measures waveform error after alignment. Check the reported offset as well, since aligning the signals can hide a delay issue.
+- **Bitrate** is estimated from file size and duration, so container overhead counts.
+- **PEAQ Basic** runs if the `peaq` executable is on your PATH.
+
+### Quality and bitrate targets
 
 - **Zimtohrli MOS delta** (`cand - ref`): ≥ `-0.05` MOS mean across the 7-clip corpus, no individual clip worse than `-0.10` MOS.
 - **Bark LSD (2048-pt & 256-pt)**: Within `+0.15 dB` of reference across the corpus.
