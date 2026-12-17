@@ -47,6 +47,7 @@ pub const EncodeSettings = struct {
     vbr_quality: f32 = 7.0,
     fast: bool = false,
     threads: u8 = 0,
+    cutoff_hz: u32 = 0,
     target_rate: ?u32 = null,
     no_delay: bool = false,
     gapless: bool = true,
@@ -97,6 +98,7 @@ pub const params = clap.parseParamsComptime(
     \\    --cvbr <u32>          Constrained VBR in kbps.
     \\    --fast                Faster encoding with slightly reduced quality.
     \\-t, --threads <u32>       Worker threads: 0=auto, 1=single-threaded, 2..=explicit (default: 0).
+    \\    --cutoff <u32>        Lowpass cutoff frequency in Hz (0=auto, >=1000).
     \\    --rate <u32>          Resample to target AAC sample rate (Hz).
     \\    --format <format>     Override container: auto, m4a, adts, raw.
     \\    --no-delay            Minimize encoder delay to 1 frame (1024 samples) for low-delay sync.
@@ -181,6 +183,10 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
         if (t > std.math.maxInt(u8)) return error.InvalidThreadCount;
         break :blk @intCast(t);
     } else 0;
+    const cutoff_hz: u32 = if (res.args.cutoff) |c| blk: {
+        if (c != 0 and c < 1000) return error.InvalidCutoff;
+        break :blk c;
+    } else 0;
 
     var opts: EncodeOptions = .{
         .inputs = inputs,
@@ -190,6 +196,7 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8, diag: ?*cla
         .settings = .{
             .fast = res.args.fast != 0,
             .threads = threads,
+            .cutoff_hz = cutoff_hz,
             .target_rate = res.args.rate,
             .no_delay = res.args.@"no-delay" != 0,
             .gapless = res.args.@"no-gapless" == 0,
@@ -582,4 +589,24 @@ test "resolveOutputPath defaults to input directory, honors -d/-o/--format, and 
     try std.testing.expectEqualStrings("7.0", formatVbrQuality(&qbuf, 7.0));
     try std.testing.expectEqualStrings("0.0", formatVbrQuality(&qbuf, -0.0));
     try std.testing.expectEqualStrings("7.25", formatVbrQuality(&qbuf, 7.25));
+}
+
+test "parse accepts --cutoff 0 or >=1000 and rejects values below 1000" {
+    const alloc = std.testing.allocator;
+    {
+        const argv = [_][]const u8{ "pomaac", "in.wav", "--cutoff", "18000" };
+        const cmd = try parse(alloc, &argv, null);
+        defer cmd.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 18000), cmd.action.encode.settings.cutoff_hz);
+    }
+    {
+        const argv = [_][]const u8{ "pomaac", "in.wav", "--cutoff", "0" };
+        const cmd = try parse(alloc, &argv, null);
+        defer cmd.deinit(alloc);
+        try std.testing.expectEqual(@as(u32, 0), cmd.action.encode.settings.cutoff_hz);
+    }
+    {
+        const argv = [_][]const u8{ "pomaac", "in.wav", "--cutoff", "500" };
+        try std.testing.expectError(error.InvalidCutoff, parse(alloc, &argv, null));
+    }
 }

@@ -139,6 +139,7 @@ pub const ConfigError = error{
     ChannelLayoutMismatch,
     InvalidBitrate,
     InvalidVbrQuality,
+    InvalidCutoff,
 };
 
 pub const Config = struct {
@@ -149,6 +150,9 @@ pub const Config = struct {
     bitrate_mode: BitrateMode = .tvbr,
     bitrate_bps: u32 = 128_000,
     vbr_quality: f32 = 7.0,
+    /// Optional lowpass cutoff frequency in Hz (`0` = automatic bitrate-based policy;
+    /// non-zero values must be `>= 1000` and are clamped to Nyquist).
+    cutoff_hz: u32 = 0,
     fast: bool = false,
     output_format: OutputFormat = .raw,
     /// Intra-frame worker threads: `0` = auto (single-threaded for 1..3 non-LFE ch,
@@ -189,6 +193,10 @@ pub const Config = struct {
             }
         }
 
+        if (self.cutoff_hz != 0 and self.cutoff_hz < 1000) {
+            return error.InvalidCutoff;
+        }
+
         return .{
             .sample_rate = self.sample_rate,
             .sample_rate_index = sampleRateIndex(self.sample_rate).?,
@@ -198,6 +206,7 @@ pub const Config = struct {
             .bitrate_mode = self.bitrate_mode,
             .bitrate_bps = self.bitrate_bps,
             .vbr_quality = self.vbr_quality,
+            .cutoff_hz = self.cutoff_hz,
             .fast = self.fast,
             .output_format = self.output_format,
             .threads = self.threads,
@@ -214,6 +223,7 @@ pub const ResolvedConfig = struct {
     bitrate_mode: BitrateMode,
     bitrate_bps: u32,
     vbr_quality: f32,
+    cutoff_hz: u32,
     fast: bool,
     output_format: OutputFormat,
     threads: u8,
@@ -281,6 +291,10 @@ test "config validates all 9 canonical AAC-LC rates and rejects unsupported prof
     try std.testing.expectEqual(@as(f32, 0.0), (try (Config{ .bitrate_mode = .tvbr, .vbr_quality = 0.0 }).validate()).vbr_quality);
     try std.testing.expectEqual(@as(f32, 7.0), (try (Config{ .bitrate_mode = .tvbr }).validate()).vbr_quality);
     try std.testing.expectEqual(@as(f32, 10.0), (try (Config{ .bitrate_mode = .tvbr, .vbr_quality = 10.0 }).validate()).vbr_quality);
+    try std.testing.expectError(error.InvalidCutoff, (Config{ .cutoff_hz = 1 }).validate());
+    try std.testing.expectError(error.InvalidCutoff, (Config{ .cutoff_hz = 999 }).validate());
+    try std.testing.expectEqual(@as(u32, 0), (try (Config{ .cutoff_hz = 0 }).validate()).cutoff_hz);
+    try std.testing.expectEqual(@as(u32, 18000), (try (Config{ .cutoff_hz = 18000 }).validate()).cutoff_hz);
 }
 
 test "config validates all MPEG channel configs and rejects non-MPEG layouts" {

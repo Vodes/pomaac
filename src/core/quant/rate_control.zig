@@ -66,21 +66,37 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
     const short_tbl = sfb_tables.shortTableForRate(cfg.sample_rate);
 
     const max_sfb_pair: struct { long: u8, short: u8 } = blk: {
+        // Explicit user cutoff override (`cutoff_hz > 0`, clamped to Nyquist).
+        if (cfg.cutoff_hz != 0) {
+            const nyquist: f32 = @as(f32, @floatFromInt(cfg.sample_rate)) * 0.5;
+            const cutoff_hz = @min(@as(f32, @floatFromInt(cfg.cutoff_hz)), nyquist);
+            break :blk .{
+                .long = sfbCountForCutoff(long_tbl, cfg.sample_rate, 1024, cutoff_hz),
+                .short = sfbCountForCutoff(short_tbl, cfg.sample_rate, 128, cutoff_hz),
+            };
+        }
+
         // Stereo and multichannel layouts achieve wider usable bandwidth than mono
         // at the same per-channel bitrate thanks to M/S joint stereo coding.
+        // Anchors: ~18 kHz at 64k/ch (128k stereo / TVBR 5.0), ~20 kHz at 80–96k/ch
+        // (160–192k stereo / TVBR 7.0), and Nyquist at archival rates.
         if (eff_ch >= 2 and cfg.sample_rate == 48000 and eff_per_ch >= 32000) {
             if (eff_per_ch >= 128000) break :blk .{ .long = 49, .short = 14 };
             if (eff_per_ch >= 112000) break :blk .{ .long = 47, .short = 13 };
-            if (eff_per_ch >= 64000) break :blk .{ .long = 46, .short = 13 };
-            if (eff_per_ch >= 56000) break :blk .{ .long = 41, .short = 12 };
+            if (eff_per_ch >= 80000) break :blk .{ .long = 46, .short = 13 };
+            if (eff_per_ch >= 72000) break :blk .{ .long = 44, .short = 13 };
+            if (eff_per_ch >= 64000) break :blk .{ .long = 43, .short = 12 };
+            if (eff_per_ch >= 56000) break :blk .{ .long = 42, .short = 12 };
             if (eff_per_ch >= 48000) break :blk .{ .long = 40, .short = 12 };
             if (eff_per_ch >= 40000) break :blk .{ .long = 39, .short = 11 };
             break :blk .{ .long = 38, .short = 11 };
         }
         if (eff_ch >= 2 and cfg.sample_rate == 44100 and eff_per_ch >= 32000) {
             if (eff_per_ch >= 112000) break :blk .{ .long = 49, .short = 14 };
-            if (eff_per_ch >= 64000) break :blk .{ .long = 48, .short = 14 };
-            if (eff_per_ch >= 56000) break :blk .{ .long = 43, .short = 12 };
+            if (eff_per_ch >= 80000) break :blk .{ .long = 48, .short = 14 };
+            if (eff_per_ch >= 72000) break :blk .{ .long = 46, .short = 13 };
+            if (eff_per_ch >= 64000) break :blk .{ .long = 45, .short = 13 };
+            if (eff_per_ch >= 56000) break :blk .{ .long = 44, .short = 12 };
             if (eff_per_ch >= 48000) break :blk .{ .long = 42, .short = 12 };
             if (eff_per_ch >= 40000) break :blk .{ .long = 41, .short = 12 };
             break :blk .{ .long = 39, .short = 11 };
@@ -128,13 +144,16 @@ fn sfbCountForCutoff(tbl: sfb_tables.BandTable, sample_rate: u32, num_lines: u32
         return @intCast(tbl.num_sfb);
     }
     const target_line: f32 = (cutoff_hz / nyquist) * @as(f32, @floatFromInt(num_lines));
-    var count: usize = 1;
-    while (count < tbl.num_sfb) : (count += 1) {
-        if (@as(f32, @floatFromInt(tbl.offsets[count])) >= target_line) {
-            break;
+    var best_count: usize = 1;
+    var best_diff: f32 = @abs(@as(f32, @floatFromInt(tbl.offsets[1])) - target_line);
+    for (2..tbl.num_sfb + 1) |count| {
+        const diff: f32 = @abs(@as(f32, @floatFromInt(tbl.offsets[count])) - target_line);
+        if (diff <= best_diff) {
+            best_diff = diff;
+            best_count = count;
         }
     }
-    return @intCast(std.math.clamp(count, 1, tbl.num_sfb));
+    return @intCast(std.math.clamp(best_count, 1, tbl.num_sfb));
 }
 
 /// Per-frame psychoacoustic and coding complexity features fed to `RateController`.
@@ -506,8 +525,8 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .bitrate_bps = 128_000,
     }).validate();
     const pol_48k_128 = bandwidthPolicyForConfig(cfg_48k_128);
-    try std.testing.expectEqual(@as(u8, 46), pol_48k_128.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 13), pol_48k_128.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 43), pol_48k_128.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 12), pol_48k_128.short_max_sfb);
     try std.testing.expect(!pol_48k_128.prefer_kbd);
 
     const cfg_44k_128 = try (config.Config{
@@ -517,8 +536,8 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .bitrate_bps = 128_000,
     }).validate();
     const pol_44k_128 = bandwidthPolicyForConfig(cfg_44k_128);
-    try std.testing.expectEqual(@as(u8, 48), pol_44k_128.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 14), pol_44k_128.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 45), pol_44k_128.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_44k_128.short_max_sfb);
     try std.testing.expect(!pol_44k_128.prefer_kbd);
 
     const cfg_64 = try (config.Config{
@@ -539,7 +558,7 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .bitrate_bps = 64_000,
     }).validate();
     const pol_mono_64 = bandwidthPolicyForConfig(cfg_mono_64);
-    try std.testing.expect(pol_mono_64.long_max_sfb < pol_48k_128.long_max_sfb);
+    try std.testing.expect(pol_mono_64.long_max_sfb <= pol_48k_128.long_max_sfb);
 
     const cfg_tvbr = try (config.Config{
         .sample_rate = 44100,
@@ -551,7 +570,7 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     try std.testing.expectEqual(@as(u8, 48), pol_tvbr.long_max_sfb);
     try std.testing.expectEqual(@as(u8, 14), pol_tvbr.short_max_sfb);
 
-    // TVBR 5.0 (~128-140 kbps stereo) crosses the 64 kbps/ch bandwidth class just like 128k CBR.
+    // TVBR 5.0 (~128-140 kbps stereo) targets ~18 kHz just like 128k CBR.
     const cfg_tvbr5_44 = try (config.Config{
         .sample_rate = 44100,
         .channels = 2,
@@ -560,8 +579,8 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     }).validate();
     const pol_tvbr5_44 = bandwidthPolicyForConfig(cfg_tvbr5_44);
     try std.testing.expect(pol_tvbr5_44.effective_per_ch_bps >= 64_000);
-    try std.testing.expectEqual(@as(u8, 48), pol_tvbr5_44.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 14), pol_tvbr5_44.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 45), pol_tvbr5_44.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_tvbr5_44.short_max_sfb);
 
     const cfg_tvbr5_48 = try (config.Config{
         .sample_rate = 48000,
@@ -571,8 +590,41 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     }).validate();
     const pol_tvbr5_48 = bandwidthPolicyForConfig(cfg_tvbr5_48);
     try std.testing.expect(pol_tvbr5_48.effective_per_ch_bps >= 64_000);
-    try std.testing.expectEqual(@as(u8, 46), pol_tvbr5_48.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 13), pol_tvbr5_48.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 43), pol_tvbr5_48.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 12), pol_tvbr5_48.short_max_sfb);
+
+    // Explicit cutoff override snaps to nearest SFB boundary and clamps above Nyquist.
+    const cfg_cut_18k_44 = try (config.Config{
+        .sample_rate = 44100,
+        .channels = 2,
+        .bitrate_mode = .tvbr,
+        .vbr_quality = 7.0,
+        .cutoff_hz = 18_000,
+    }).validate();
+    const pol_cut_18k_44 = bandwidthPolicyForConfig(cfg_cut_18k_44);
+    try std.testing.expectEqual(@as(u8, 45), pol_cut_18k_44.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_cut_18k_44.short_max_sfb);
+
+    const cfg_cut_20k_44 = try (config.Config{
+        .sample_rate = 44100,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 96_000,
+        .cutoff_hz = 20_000,
+    }).validate();
+    const pol_cut_20k_44 = bandwidthPolicyForConfig(cfg_cut_20k_44);
+    try std.testing.expectEqual(@as(u8, 48), pol_cut_20k_44.long_max_sfb);
+
+    const cfg_cut_nyq = try (config.Config{
+        .sample_rate = 44100,
+        .channels = 2,
+        .bitrate_mode = .cbr,
+        .bitrate_bps = 96_000,
+        .cutoff_hz = 30_000,
+    }).validate();
+    const pol_cut_nyq = bandwidthPolicyForConfig(cfg_cut_nyq);
+    try std.testing.expectEqual(@as(u8, 49), pol_cut_nyq.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 14), pol_cut_nyq.short_max_sfb);
 }
 
 test "tvbrQualityToNormalized anchors 0.0, 5.0, 7.0, 10.0 cleanly and increases monotonically" {
@@ -606,8 +658,8 @@ test "RateController excludes LFE from effective channels and ISO max_frame_bits
     try std.testing.expectEqual(@as(u32, 64_000), rc.policy.effective_per_ch_bps);
     try std.testing.expect(rc.max_frame_bits <= 5 * max_bits_per_channel);
     try std.testing.expectEqual(@as(u32, 5 * max_bits_per_channel - 32), rc.max_frame_bits);
-    try std.testing.expectEqual(@as(u8, 46), rc.policy.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 13), rc.policy.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 43), rc.policy.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 12), rc.policy.short_max_sfb);
 }
 
 test "RateController tracks bit reservoir acceptance band and converges average bitrate in CBR/ABR" {

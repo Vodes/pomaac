@@ -190,6 +190,7 @@ pub const TermUi = struct {
         try printFlagRow(t, "-o, --output <path>", "Output file path (single input; default: next to input)");
         try printFlagRow(t, "-d, --output-dir <dir>", "Write encoded file(s) into directory");
         try printFlagRow(t, "    --rate <hz>", "Resample to target AAC sample rate (8000..48000)");
+        try printFlagRow(t, "    --cutoff <hz>", "Lowpass cutoff frequency in Hz (0=auto, >=1000)");
         try printFlagRow(t, "    --format <fmt>", "Container format: auto, m4a, adts, raw (default: auto)");
         try printFlagRow(t, "    --no-delay", "Minimize encoder delay to 1 frame (1024 samples) for low-delay sync");
         try printFlagRow(t, "    --no-gapless", "Omit gapless delay/padding metadata");
@@ -407,6 +408,9 @@ pub const ProgressTracker = struct {
         const mode_str = formatRateMode(&mode_buf, hdr.settings.bitrate_mode, hdr.settings.bitrate_bps, hdr.settings.vbr_quality);
         try self.writer.print("  |  AAC-LC {s} {s}", .{ dot, mode_str });
         if (hdr.settings.fast) try self.writer.writeAll(" [fast]");
+        if (hdr.settings.cutoff_hz != 0) {
+            try self.writer.print(" [cutoff {d} Hz]", .{hdr.settings.cutoff_hz});
+        }
         if (hdr.settings.no_delay) try self.writer.writeAll(" [no-delay]");
         try self.writer.print(" {s} {s}\n", .{ dot, hdr.container.label() });
         try setColorSafe(t, .reset);

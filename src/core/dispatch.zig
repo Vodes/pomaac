@@ -102,13 +102,14 @@ const CConfig = extern struct {
     bitrate_mode: u8,
     bitrate_bps: u32,
     vbr_quality: f32,
+    cutoff_hz: u32,
     fast: u8,
     output_format: u8,
     threads: u8,
     _pad: u8 = 0,
 
     comptime {
-        std.debug.assert(@typeInfo(config.Config).@"struct".field_names.len == 10);
+        std.debug.assert(@typeInfo(config.Config).@"struct".field_names.len == 11);
     }
 
     fn from(cfg: config.Config) CConfig {
@@ -120,6 +121,7 @@ const CConfig = extern struct {
             .bitrate_mode = @backingInt(cfg.bitrate_mode),
             .bitrate_bps = cfg.bitrate_bps,
             .vbr_quality = cfg.vbr_quality,
+            .cutoff_hz = cfg.cutoff_hz,
             .fast = @intFromBool(cfg.fast),
             .output_format = @backingInt(cfg.output_format),
             .threads = cfg.threads,
@@ -135,6 +137,7 @@ const CConfig = extern struct {
             .bitrate_mode = @fromBackingInt(self.bitrate_mode),
             .bitrate_bps = self.bitrate_bps,
             .vbr_quality = self.vbr_quality,
+            .cutoff_hz = self.cutoff_hz,
             .fast = self.fast != 0,
             .output_format = @fromBackingInt(self.output_format),
             .threads = self.threads,
@@ -154,6 +157,7 @@ fn encodeInitErr(err: encoder.InitError) i32 {
         error.InvalidVbrQuality => -7,
         error.OutOfMemory => -8,
         error.InvalidSize => -9,
+        error.InvalidCutoff => -10,
     };
 }
 
@@ -168,6 +172,7 @@ fn decodeInitErr(code: i32) encoder.InitError {
         -7 => error.InvalidVbrQuality,
         -8 => error.OutOfMemory,
         -9 => error.InvalidSize,
+        -10 => error.InvalidCutoff,
         else => error.OutOfMemory,
     };
 }

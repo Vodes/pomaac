@@ -46,6 +46,7 @@ Piped input requires a WAV or FLAC header. The CLI doesn't support headerless PC
 ### Additional options
 
 - `--fast` trades some quality for speed.
+- `--cutoff <hz>` overrides the automatic lowpass cutoff frequency in Hz (`0` = auto, `>= 1000`, clamped to Nyquist).
 - `--threads` defaults to automatic selection (`0`). Even for stereo, decoding and resampling can run in parallel with encoding. Use `--threads 1` to disable both pipeline and multichannel threading.
 - `--no-delay` reduces priming from 2112 samples to one frame (1024 samples). The decoder still needs that frame for overlap at the start of the stream.
 - `--no-gapless` disables delay and padding metadata. For gapless M4A playback, the defaults are sufficient.

@@ -192,6 +192,7 @@ fn describeParseError(err: anyerror) struct { []const u8, ?[]const u8 } {
         error.InvalidBitrate => .{ "invalid bitrate value", "expected a bitrate between 8 and 1536 kbps" },
         error.InvalidSampleRate => .{ "unsupported --rate sample rate", "expected a canonical AAC-LC rate (8000..48000 Hz, e.g. 44100 or 48000)" },
         error.InvalidThreadCount => .{ "invalid --threads count", "expected an integer between 0 (auto) and 255" },
+        error.InvalidCutoff => .{ "invalid --cutoff frequency", "expected 0 (auto) or a frequency >= 1000 Hz" },
         error.InvalidOutputPath => .{ "empty -o/--output path", "pass a non-empty file path" },
         error.InvalidOutputDir => .{ "empty -d/--output-dir path", "pass a non-empty directory path" },
         error.InvalidValue => .{ "invalid option value", "run `pomaac --help` for valid ranges" },

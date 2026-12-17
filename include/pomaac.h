@@ -86,6 +86,7 @@ typedef struct pomaac_config {
     uint8_t output_format;      /* pomaac_output_format */
     uint8_t threads;            /* 0 = auto (default), 1 = single-threaded, 2+ = explicit (clamped to min(channels, 8)) */
     uint8_t reserved;           /* Must be 0 */
+    uint32_t cutoff_hz;         /* 0 = auto (default), or lowpass cutoff in Hz (>= 1000, clamped to Nyquist) */
 } pomaac_config;
 
 typedef struct pomaac_stream_info {

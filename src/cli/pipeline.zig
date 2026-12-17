@@ -178,6 +178,7 @@ pub fn runEncode(
         .bitrate_mode = job.settings.bitrate_mode,
         .bitrate_bps = job.settings.bitrate_bps,
         .vbr_quality = job.settings.vbr_quality,
+        .cutoff_hz = job.settings.cutoff_hz,
         .fast = job.settings.fast,
         .threads = job.settings.threads,
         .output_format = if (job.container == .adts) .adts else .raw,

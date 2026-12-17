@@ -20,6 +20,7 @@ int main(void) {
     CHECK(pomaac_config_init_default(&cfg) == POMAAC_OK);
     CHECK(cfg.vbr_quality == 7.0f);
     CHECK(cfg.threads == 0);
+    CHECK(cfg.cutoff_hz == 0);
     cfg.sample_rate = 48000;
     cfg.channels = 2;
     cfg.output_format = POMAAC_OUTPUT_RAW;
