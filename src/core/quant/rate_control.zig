@@ -88,7 +88,7 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
             if (eff_per_ch >= 64000) break :blk .{ .long = 43, .short = 12 };
             if (eff_per_ch >= 56000) break :blk .{ .long = 42, .short = 12 };
             if (eff_per_ch >= 48000) break :blk .{ .long = 40, .short = 12 };
-            if (eff_per_ch >= 40000) break :blk .{ .long = 39, .short = 11 };
+            if (eff_per_ch >= 36000) break :blk .{ .long = 39, .short = 11 };
             break :blk .{ .long = 38, .short = 11 };
         }
         if (eff_ch >= 2 and cfg.sample_rate == 44100 and eff_per_ch >= 32000) {
@@ -98,7 +98,7 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
             if (eff_per_ch >= 64000) break :blk .{ .long = 45, .short = 13 };
             if (eff_per_ch >= 56000) break :blk .{ .long = 44, .short = 12 };
             if (eff_per_ch >= 48000) break :blk .{ .long = 42, .short = 12 };
-            if (eff_per_ch >= 40000) break :blk .{ .long = 41, .short = 12 };
+            if (eff_per_ch >= 36000) break :blk .{ .long = 41, .short = 12 };
             break :blk .{ .long = 39, .short = 11 };
         }
 

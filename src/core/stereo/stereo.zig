@@ -143,10 +143,22 @@ pub fn applyJointStereoWithState(
     var band_cost_is: [frame.max_grouped_sfb]f32 = @splat(0.0);
 
     const is_allowed_rate = effective_per_ch_bps <= is_max_bitrate_per_ch_bps;
-    const is_pressure_rate = effective_per_ch_bps <= 36_000;
+    const is_pressure_rate = effective_per_ch_bps <= 42_000;
     const nyquist_bins: u64 = if (is_short) 256 else 2048;
     const is_freq_limit: u64 = @as(u64, is_min_freq_hz) * nyquist_bins;
-    const is_hf_freq_limit: u64 = @as(u64, 8_000) * nyquist_bins;
+    // Opus-inspired rate-adaptive unconditional Intensity Stereo crossover:
+    // above this frequency at constrained bitrates, interaural level difference (ILD,
+    // preserved by `is_pos`) dominates over interaural phase, so folding HF Side into
+    // IS halves HF coding cost and funds Mid clarity without stereo-image collapse.
+    const is_uncond_hz: u64 = if (effective_per_ch_bps <= 41_000)
+        8_500
+    else if (effective_per_ch_bps <= 44_000)
+        9_600
+    else if (effective_per_ch_bps <= 48_000)
+        12_000
+    else
+        96_000;
+    const is_uncond_freq_limit: u64 = is_uncond_hz * nyquist_bins;
     const bmld_freq_limit: u64 = 2_000 * nyquist_bins;
 
     // Per-band IS activity flags for updating persistent StereoState once per frame.
@@ -198,7 +210,11 @@ pub fn applyJointStereoWithState(
             //    with sticky hysteresis, stereo image-error gating, and MRC amplitude-weighted downmix.
             const band_freq_num = @as(u64, start) * @as(u64, sample_rate);
             const band_above_is_freq = band_freq_num >= is_freq_limit;
-            if (is_allowed_rate and band_above_is_freq and is_audible and
+            const band_above_uncond_is = band_freq_num >= is_uncond_freq_limit;
+            const is_audible_for_is = is_audible or
+                (band_above_uncond_is and
+                    ((stats.e_l > @as(f64, thr_l_eff) * 0.55) or (stats.e_r > @as(f64, thr_r_eff) * 0.55)));
+            if (is_allowed_rate and band_above_is_freq and is_audible_for_is and
                 stats.e_l > min_energy and stats.e_r > min_energy and
                 tnsCompatibleForBand(
                     &left_ch.tns,
@@ -216,25 +232,26 @@ pub fn applyJointStereoWithState(
                     (if (is_short) st.is_active_short[b] else st.is_active_long[b])
                 else
                     false;
-                const band_above_8k = band_freq_num >= is_hf_freq_limit;
+                const band_uncond_is = band_freq_num >= is_uncond_freq_limit and (stats.e_r <= 32.0 * stats.e_l);
 
-                // Pressure-gated IS (<= 36 kbps/ch) vs perceptual HF IS (36..48 kbps/ch).
-                const enter_corr: f32 = if (is_pressure_rate)
+                // Below the unconditional HF crossover, keep strict correlation + orthogonal-error
+                // gating with sticky hysteresis to preserve mid/upper-mid stereo phase cues.
+                const enter_corr: f32 = if (effective_per_ch_bps <= 36_000)
                     0.78
-                else if (band_above_8k)
+                else if (is_pressure_rate)
                     0.84
                 else
                     0.92;
-                const stay_corr: f32 = if (is_pressure_rate)
+                const stay_corr: f32 = if (effective_per_ch_bps <= 36_000)
                     is_min_correlation
-                else if (band_above_8k)
+                else if (is_pressure_rate)
                     0.78
                 else
                     0.86;
-                const max_err_frac: f64 = if (is_pressure_rate)
+                const max_err_frac: f64 = if (effective_per_ch_bps <= 36_000)
                     0.30
-                else if (band_above_8k)
-                    0.16
+                else if (is_pressure_rate)
+                    0.18
                 else
                     0.08;
 
@@ -244,8 +261,11 @@ pub fn applyJointStereoWithState(
                 const err_frac = @max(0.0, 1.0 - @as(f64, corr) * @as(f64, corr)) *
                     (@min(stats.e_l, stats.e_r) / @max(stats.e_l + stats.e_r, min_energy));
 
-                if (corr >= corr_thr and err_frac <= max_err_frac) {
-                    const in_phase = stats.dot >= 0.0;
+                if (band_uncond_is or (corr >= corr_thr and err_frac <= max_err_frac)) {
+                    // Default to in-phase (`cb 15`) on uncorrelated HF bands to prevent random
+                    // frame-to-frame `+1/-1` phase flips and allow adjacent IS sections to merge;
+                    // invert (`cb 14`) only when genuinely anti-correlated (`corr < -0.25`).
+                    const in_phase = stats.dot >= -0.25 * denom;
                     const invert: f64 = if (in_phase) 1.0 else -1.0;
 
                     // ISO/IEC 14496-3 §4.6.8.2:
@@ -282,9 +302,16 @@ pub fn applyJointStereoWithState(
                         a_r * fold_scale,
                     );
 
-                    // Protect both channels from quantization noise amplification when scale > 1.
-                    const is_scale_sq: f32 = @exp2(-0.5 * @as(f32, @floatFromInt(is_pos)));
-                    const is_thr_l = @max(@min(thr_l, thr_r / @max(is_scale_sq, min_threshold)), min_threshold);
+                    // Exact Lagrangian perceptual distortion weight for Intensity Stereo:
+                    // quantization error `e` on `L_is` induces `e` on L and `s * e` on R
+                    // (`s^2 = is_scale_sq`), so total normalized NMR distortion is
+                    // `|e|^2 * (1/T_L + s^2/T_R)` -> `T_eff = 1 / (1/T_L + s^2/T_R)`.
+                    // On centered stereo (`T_L = T_R, s = 1`), this tightens `L_is` by -3.01 dB,
+                    // automatically reinvesting saved Side bits into sharper Mid reconstruction
+                    // while approaching `T_L` on left-panned and `T_R/s^2` on right-panned bands.
+                    const is_scale_sq: f64 = @exp2(-0.5 * @as(f64, @floatFromInt(is_pos)));
+                    const inv_is_thr: f64 = (1.0 / @as(f64, thr_l)) + (is_scale_sq / @as(f64, thr_r));
+                    const is_thr_l: f32 = @max(@as(f32, @floatCast(1.0 / inv_is_thr)), min_threshold);
                     left_thr[idx] = is_thr_l;
                     right_thr[idx] = 1.0;
 
@@ -842,8 +869,6 @@ test "uncorrelated stereo stays pure L/R (mask_present == 0)" {
         }
     }
 
-    var left_spec = left_orig;
-    var right_spec = right_orig;
     var left_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     var right_thr: [frame.max_grouped_sfb]f32 = @splat(1.0);
     for (0..max_sfb) |b| {
@@ -852,27 +877,72 @@ test "uncorrelated stereo stays pure L/R (mask_present == 0)" {
         right_thr[b] = @max(@as(f32, @floatCast(stats.e_r * 0.005)), 1.0);
     }
 
-    var left_ch: frame.ChannelStream = .{};
-    var right_ch: frame.ChannelStream = .{};
-    const ms = applyJointStereo(
-        &left_spec,
-        &right_spec,
-        &left_thr,
-        &right_thr,
-        &left_ch,
-        &right_ch,
-        long_tbl.offsets,
-        max_sfb,
-        48_000,
-        32_000,
-        1.0,
-    );
+    // At >= 64 kbps/ch (transparent stereo): uncorrelated stereo stays pure L/R everywhere.
+    {
+        var left_spec = left_orig;
+        var right_spec = right_orig;
+        var lt = left_thr;
+        var rt = right_thr;
+        var left_ch: frame.ChannelStream = .{};
+        var right_ch: frame.ChannelStream = .{};
+        const ms = applyJointStereo(
+            &left_spec,
+            &right_spec,
+            &lt,
+            &rt,
+            &left_ch,
+            &right_ch,
+            long_tbl.offsets,
+            max_sfb,
+            48_000,
+            64_000,
+            1.0,
+        );
 
-    try std.testing.expectEqual(@as(u2, 0), ms.mask_present);
-    try std.testing.expectEqualSlices(f32, &left_orig, &left_spec);
-    try std.testing.expectEqualSlices(f32, &right_orig, &right_spec);
-    for (0..max_sfb) |b| {
-        try std.testing.expect(right_ch.codebooks[b] != 14 and right_ch.codebooks[b] != 15);
+        try std.testing.expectEqual(@as(u2, 0), ms.mask_present);
+        try std.testing.expectEqualSlices(f32, &left_orig, &left_spec);
+        try std.testing.expectEqualSlices(f32, &right_orig, &right_spec);
+        for (0..max_sfb) |b| {
+            try std.testing.expect(right_ch.codebooks[b] != 14 and right_ch.codebooks[b] != 15);
+        }
+    }
+
+    // At 32 kbps/ch (constrained low-rate stereo): stays pure L/R below the 8.5 kHz
+    // unconditional IS crossover and folds uncorrelated HF bands into in-phase IS (cb 15).
+    {
+        var left_spec = left_orig;
+        var right_spec = right_orig;
+        var lt = left_thr;
+        var rt = right_thr;
+        var left_ch: frame.ChannelStream = .{};
+        var right_ch: frame.ChannelStream = .{};
+        const ms = applyJointStereo(
+            &left_spec,
+            &right_spec,
+            &lt,
+            &rt,
+            &left_ch,
+            &right_ch,
+            long_tbl.offsets,
+            max_sfb,
+            48_000,
+            32_000,
+            1.0,
+        );
+
+        try std.testing.expectEqual(@as(u2, 0), ms.mask_present);
+        for (0..max_sfb) |b| {
+            const start: usize = long_tbl.offsets[b];
+            const end: usize = long_tbl.offsets[b + 1];
+            const band_hz = @as(u64, start) * 48_000;
+            if (band_hz < 8_500 * 2048) {
+                try std.testing.expect(right_ch.codebooks[b] != 14 and right_ch.codebooks[b] != 15);
+                try std.testing.expectEqualSlices(f32, left_orig[start..end], left_spec[start..end]);
+                try std.testing.expectEqualSlices(f32, right_orig[start..end], right_spec[start..end]);
+            } else {
+                try std.testing.expectEqual(@as(u4, 15), right_ch.codebooks[b]);
+            }
+        }
     }
 }
 
@@ -1327,10 +1397,11 @@ test "StereoState sticky IS hysteresis, MRC amplitude weighting, and hard-panned
         try std.testing.expect(state.last_stereo_saving > 0.15);
     }
 
-    // 2. Sticky IS hysteresis keeps borderline corr ~0.72 active after entering at corr ~0.95.
+    // 2. Sticky IS hysteresis keeps borderline corr ~0.765 active after entering at corr ~0.99
+    //    on correlation-gated bands (6–8.5 kHz, below the unconditional HF IS crossover).
     {
         var state: StereoState = .{};
-        const b_hf: usize = 34; // > 8 kHz at 48 kHz
+        const b_hf: usize = 30; // ~6.75 kHz at 48 kHz (inside 6..8.5 kHz hysteresis zone)
         const start = long_tbl.offsets[b_hf];
         const end = long_tbl.offsets[b_hf + 1];
 
@@ -1437,5 +1508,61 @@ test "intensity stereo clamps extreme energy ratios to [-100, +100]" {
         try std.testing.expectEqual(@as(u4, 15), rc.codebooks[b_hf]);
         try std.testing.expect(rc.intensity_positions[b_prev] <= -45 and rc.intensity_positions[b_prev] >= -55);
         try std.testing.expectEqual(@as(i8, -100), rc.intensity_positions[b_hf]);
+    }
+}
+
+test "unconditional HF intensity stereo uses harmonic-sum threshold and stable phase selection" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48_000);
+    const max_sfb: u8 = 40;
+    const b_uncond: usize = 35; // > 10 kHz at 48 kHz
+    const b_inv: usize = 36;
+
+    // 1. At 40 kbps/ch (80k stereo): uncorrelated/mildly negative band stays in-phase (cb 15),
+    //    strongly anti-correlated band inverts (cb 14), and centered stereo halves T_eff (-3 dB).
+    {
+        var l: [1024]f32 = @splat(0.0);
+        var r: [1024]f32 = @splat(0.0);
+        var tl: [frame.max_grouped_sfb]f32 = @splat(100.0);
+        var tr: [frame.max_grouped_sfb]f32 = @splat(100.0);
+
+        for (long_tbl.offsets[b_uncond]..long_tbl.offsets[b_uncond + 1]) |k| {
+            const pos = k - long_tbl.offsets[b_uncond];
+            const s_l: f32 = if ((pos & 2) == 0) 4000.0 else -4000.0;
+            const s_orth: f32 = if ((pos & 1) == 0) 4000.0 else -4000.0;
+            l[k] = s_l;
+            // Mildly negative correlation (-0.10): must stay in-phase (cb 15) to avoid phase flips.
+            r[k] = -0.10 * s_l + 0.995 * s_orth;
+        }
+        for (long_tbl.offsets[b_inv]..long_tbl.offsets[b_inv + 1]) |k| {
+            const s = 4000.0 * @sin(@as(f32, @floatFromInt(k)) * 0.41);
+            l[k] = s;
+            r[k] = -0.95 * s; // Strongly anti-correlated -> out-of-phase IS (cb 14).
+        }
+
+        var lc: frame.ChannelStream = .{};
+        var rc: frame.ChannelStream = .{};
+        _ = applyJointStereo(&l, &r, &tl, &tr, &lc, &rc, long_tbl.offsets, max_sfb, 48_000, 40_000, 1.0);
+        try std.testing.expectEqual(@as(u4, 15), rc.codebooks[b_uncond]);
+        try std.testing.expectEqual(@as(u4, 14), rc.codebooks[b_inv]);
+        // Harmonic-sum Lagrangian threshold: 1 / (1/100 + 1/100) = 50.0.
+        try std.testing.expectApproxEqAbs(@as(f32, 50.0), tl[b_uncond], 1.0);
+    }
+
+    // 2. At 64 kbps/ch (128k stereo): IS remains completely disabled.
+    {
+        var l: [1024]f32 = @splat(0.0);
+        var r: [1024]f32 = @splat(0.0);
+        var tl: [frame.max_grouped_sfb]f32 = @splat(100.0);
+        var tr: [frame.max_grouped_sfb]f32 = @splat(100.0);
+        for (long_tbl.offsets[b_uncond]..long_tbl.offsets[b_uncond + 1]) |k| {
+            const s = 4000.0 * @sin(@as(f32, @floatFromInt(k)) * 0.37);
+            l[k] = s;
+            r[k] = s;
+        }
+        var lc: frame.ChannelStream = .{};
+        var rc: frame.ChannelStream = .{};
+        _ = applyJointStereo(&l, &r, &tl, &tr, &lc, &rc, long_tbl.offsets, max_sfb, 48_000, 64_000, 1.0);
+        try std.testing.expect(rc.codebooks[b_uncond] != 14 and rc.codebooks[b_uncond] != 15);
     }
 }

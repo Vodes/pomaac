@@ -206,6 +206,16 @@ pub const PsyModel = struct {
         var width_long: [max_sfb_long]f64 = @splat(1.0);
         const long_bin_hz = fs / 2048.0;
 
+        // Smooth low-rate spectral tilt (`0.0` at >= 56k/ch, `1.0` at <= 24k/ch):
+        // At constrained bitrates (< 112 kbps stereo), flatten the steep LF-to-HF
+        // TMN/NMT slope so excess low-frequency precision funds midrange/treble clarity
+        // while keeping TVBR bitrate neutral (and leaving >= 128 kbps untouched).
+        const low_rate_tilt_t: f64 = std.math.clamp(
+            (56_000.0 - @as(f64, @floatFromInt(effective_per_ch_bps))) / 32_000.0,
+            0.0,
+            1.0,
+        );
+
         for (0..long_tbl.num_sfb) |b| {
             const start: usize = long_tbl.offsets[b];
             const end: usize = long_tbl.offsets[b + 1];
@@ -233,6 +243,12 @@ pub const PsyModel = struct {
             model.ath_long[b] = @floatCast(ath_val);
             model.long_ath_db[b] = @floatCast(10.0 * std.math.log10(@max(ath_val, 1.0)));
 
+            const tilt_db = low_rate_tilt_t * piecewiseLinear(
+                f_mid,
+                &.{ 0.0, 500.0, 1000.0, 2000.0, 3500.0, 6000.0, 10000.0, 14000.0, 20000.0 },
+                &.{ -10.5, -10.0, -7.8, -4.0, -0.5, 1.5, 0.5, 0.5, 0.5 },
+            );
+
             // Frequency-dependent tone-masking-noise (TMN) and noise-masking-tone (NMT) offsets:
             // High precision on narrow low/mid auditory filters (0..1 kHz), smoothly relaxing
             // above 3 kHz where critical bands widen and broadband masking dominates.
@@ -240,12 +256,12 @@ pub const PsyModel = struct {
                 f_mid,
                 &.{ 0.0, 250.0, 1000.0, 3000.0, 6000.0, 12000.0, 16000.0, 20000.0 },
                 &.{ 32.5, 32.0, 26.0, 19.0, 14.5, 11.8, 9.5, 5.5 },
-            ));
+            ) + tilt_db);
             model.long_nmt_db[b] = @floatCast(piecewiseLinear(
                 f_mid,
                 &.{ 0.0, 250.0, 1000.0, 3000.0, 6000.0, 12000.0, 16000.0, 20000.0 },
                 &.{ 25.5, 25.0, 18.5, 11.5, 8.0, 6.2, 4.8, 2.5 },
-            ));
+            ) + tilt_db);
         }
 
         buildSpreadMatrix(
@@ -286,11 +302,16 @@ pub const PsyModel = struct {
             model.ath_short[b] = @floatCast(std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz);
 
             // Frequency-weighted short-block masking offset (+ 3.01 dB complex-to-MDCT conversion).
+            const short_tilt_db = low_rate_tilt_t * piecewiseLinear(
+                f_mid,
+                &.{ 0.0, 500.0, 2000.0, 4000.0, 8000.0, 14000.0, 20000.0 },
+                &.{ -6.0, -5.5, -2.5, 0.0, 1.0, 1.2, 1.0 },
+            );
             const short_db = piecewiseLinear(
                 f_mid,
                 &.{ 0.0, 500.0, 2000.0, 6000.0, 12000.0, 20000.0 },
                 &.{ 22.0, 20.0, 15.0, 11.5, 9.0, 6.0 },
-            ) + 3.0103;
+            ) + short_tilt_db + 3.0103;
             model.short_offset_lin[b] = @floatCast(std.math.pow(f64, 10.0, -short_db * 0.1));
 
             // Map short SFB to its exact overlapping long SFB range `[l_start, l_end)`
@@ -584,7 +605,8 @@ pub const PsyModel = struct {
             std.math.clamp((@as(f32, @floatFromInt(self.effective_per_ch_bps)) - 110_000.0) / 50_000.0, 0.0, 1.0)
         else
             0.0;
-        const low_rate_starved = self.effective_per_ch_bps < 40_000;
+        const low_rate_starved = self.effective_per_ch_bps < 28_000;
+        const mid_low_rate = self.effective_per_ch_bps < 40_000;
 
         // 2. Convolve complex band energies with sparse Bark spreading matrix, then batch-
         //    evaluate masking exponentials & PE logs with portable SIMD `fastExp2Vector`/`fastLog2Vector`.
@@ -680,8 +702,12 @@ pub const PsyModel = struct {
             // an active band below its own local SNR floor (disabled when bit-starved).
             const e_m = mdct_energy[dst];
             if (is_full_mode and !low_rate_starved and e_m > self.ath_long[dst]) {
-                // -5 dB (`10^-0.5`) below 8 kHz, -3 dB (`10^-0.3`) above 8 kHz.
-                const rel_mul: f32 = if (self.long_freq_hz[dst] < 8000.0) 0.316227766 else 0.501187234;
+                // -5 dB (`10^-0.5`) below 8 kHz, -3 dB (`10^-0.3`) above 8 kHz at >= 40k/ch;
+                // gently relaxed (-4 dB / -2.5 dB) at 28..40k/ch instead of turning off abruptly.
+                const rel_mul: f32 = if (mid_low_rate)
+                    (if (self.long_freq_hz[dst] < 8000.0) 0.39810717 else 0.56234132)
+                else
+                    (if (self.long_freq_hz[dst] < 8000.0) 0.316227766 else 0.501187234);
                 const rel_cap = @max(self.ath_long[dst], e_m * rel_mul);
                 thr = @min(thr, rel_cap);
             }
@@ -896,10 +922,11 @@ pub const PsyModel = struct {
                     thr = @max(thr, 0.12 * self.short_win_thr[ch][w - 1][dst]);
                 }
 
-                // Signal-relative short floor (-6 dB) on active short bands (disabled when bit-starved).
+                // Signal-relative short floor (-6 dB at >=40k/ch, -5 dB at 28..40k/ch).
                 const e_m = self.short_band_energy[ch][w][dst];
-                if (is_full_mode and self.effective_per_ch_bps >= 40_000 and e_m > self.ath_short[dst]) {
-                    thr = @min(thr, @max(self.ath_short[dst], e_m * 0.25));
+                if (is_full_mode and self.effective_per_ch_bps >= 28_000 and e_m > self.ath_short[dst]) {
+                    const s_rel_mul: f32 = if (self.effective_per_ch_bps >= 40_000) 0.25 else 0.316227766;
+                    thr = @min(thr, @max(self.ath_short[dst], e_m * s_rel_mul));
                 }
 
                 thr = if (std.math.isFinite(thr)) @max(thr, self.ath_short[dst]) else self.ath_short[dst];

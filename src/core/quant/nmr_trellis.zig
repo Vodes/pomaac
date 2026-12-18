@@ -666,6 +666,8 @@ fn refineCommittedBandRdo(
     end: usize,
     sf: u8,
     max_abs_in: i16,
+    band_orig_e: f32,
+    band_recon_e: f32,
     inv_thr_eff: f32,
     lam: f32,
 ) struct { max_abs: i16, modified: bool, delta_dist: f32, delta_recon_e: f32 } {
@@ -779,17 +781,22 @@ fn refineCommittedBandRdo(
         }
 
         if (n_pruned > 0 and n_remaining_nz > 0) {
-            const old_bits = huffman.bestSpectralBandBitsNear(true, q_buf[0..count], @intCast(max_abs));
-            const new_bits = huffman.bestSpectralBandBitsNear(true, q_try[0..count], @intCast(max_abs));
-            if (new_bits < old_bits) {
-                const saved: f32 = @floatFromInt(old_bits - new_bits);
-                if (delta_dist * inv_thr_eff < lam * saved) {
-                    modified = true;
-                    total_delta_dist += delta_dist;
-                    total_delta_recon_e -= @as(f32, @floatFromInt(n_pruned)) * (gain * gain);
-                    for (0..g_len) |w| {
-                        const base = (win_base + w) * 128;
-                        @memcpy(quantized[base + start .. base + end], q_try[w * width .. (w + 1) * width]);
+            const pruned_e = @as(f32, @floatFromInt(n_pruned)) * (gain * gain);
+            const post_recon_e = band_recon_e + total_delta_recon_e - pruned_e;
+            // Never strip ±1 lines if doing so leaves the band's RMS energy under-represented.
+            if (band_orig_e <= 0.0 or post_recon_e >= 0.85 * band_orig_e) {
+                const old_bits = huffman.bestSpectralBandBitsNear(true, q_buf[0..count], @intCast(max_abs));
+                const new_bits = huffman.bestSpectralBandBitsNear(true, q_try[0..count], @intCast(max_abs));
+                if (new_bits < old_bits) {
+                    const saved: f32 = @floatFromInt(old_bits - new_bits);
+                    if (delta_dist * inv_thr_eff < lam * saved) {
+                        modified = true;
+                        total_delta_dist += delta_dist;
+                        total_delta_recon_e -= pruned_e;
+                        for (0..g_len) |w| {
+                            const base = (win_base + w) * 128;
+                            @memcpy(quantized[base + start .. base + end], q_try[w * width .. (w + 1) * width]);
+                        }
                     }
                 }
             }
@@ -1004,6 +1011,8 @@ fn nmrCommitChannel(
                     end,
                     sf_u8,
                     max_abs_q,
+                    scratch.band_energy[idx],
+                    band_re,
                     inv_thr_eff,
                     lam,
                 );
@@ -1088,23 +1097,45 @@ fn nmrCommitChannel(
         const two_cross = orig_e + cur_r - cur_d;
         const inv_thr_eff = 1.0 / @max(scratch.band_thr_eff[idx], 1e-12);
 
-        if (sf < 255 and orig_e > 0.0 and cur_r < 0.7071 * orig_e) {
-            const cand_sf = sf + 1;
-            const ok_prev = (k == 0) or (@abs(cand_sf - nonzero_sfs[k - 1]) <= 60);
-            const ok_next = (k + 1 == nonzero_count) or (@abs(nonzero_sfs[k + 1] - cand_sf) <= 60);
-            if (ok_prev and ok_next) {
+        if (orig_e > 0.0 and cur_r > 0.0 and cur_r < 0.78 * orig_e) {
+            // Gain-only RMS energy restoration (zero extra spectral bits):
+            // Under MSE quantization, deadzone shrinkage at low SNR makes `cur_r < orig_e`,
+            // causing audible HF dulling/droop. Stepping `sf += 1` (up to 2 steps, +1.5 dB/step)
+            // restores band loudness toward `orig_e` while keeping distortion tightly bounded.
+            var cur_sf_rms = sf;
+            var cur_d_rms = cur_d;
+            var cur_r_rms = cur_r;
+            var cur_tc_rms = two_cross;
+            var rms_improved = false;
+            var step_i: usize = 0;
+            while (step_i < 2 and cur_sf_rms < 255 and cur_r_rms < 0.78 * orig_e) : (step_i += 1) {
+                const cand_sf = cur_sf_rms + 1;
+                const ok_prev = (k == 0) or (@abs(cand_sf - nonzero_sfs[k - 1]) <= 60);
+                const ok_next = (k + 1 == nonzero_count) or (@abs(nonzero_sfs[k + 1] - cand_sf) <= 60);
+                if (!ok_prev or !ok_next) break;
                 const alpha: f32 = 1.189207115; // 2^(+1/4)
                 const alpha2: f32 = 1.414213562; // 2^(+1/2)
-                const nxt_dist = @max(0.0, orig_e - alpha * two_cross + alpha2 * cur_r);
-                const d_bits: f32 = @floatFromInt(sfDeltaBitDiff(nonzero_sfs[0..nonzero_count], k, sf, cand_sf));
-                if (nxt_dist < cur_d and ((nxt_dist - cur_d) * inv_thr_eff + lam * d_bits) < 0.0) {
+                const nxt_r = alpha2 * cur_r_rms;
+                if (nxt_r > 1.15 * orig_e) break;
+                const nxt_dist = @max(0.0, orig_e - alpha * cur_tc_rms + nxt_r);
+                const d_bits = sfDeltaBitDiff(nonzero_sfs[0..nonzero_count], k, cur_sf_rms, cand_sf);
+                const max_d_bits: i32 = if (cur_r_rms < 0.65 * orig_e) 3 else 2;
+                const dist_limit = @max(cur_d_rms * 1.22, scratch.band_thr_real[idx] * 1.25);
+                if (d_bits <= max_d_bits and nxt_dist <= dist_limit) {
+                    cur_sf_rms = cand_sf;
+                    cur_d_rms = nxt_dist;
+                    cur_r_rms = nxt_r;
+                    cur_tc_rms = orig_e + cur_r_rms - cur_d_rms;
                     nonzero_sfs[k] = cand_sf;
                     nonzero_dist[k] = nxt_dist;
-                    nonzero_recon_e[k] = alpha2 * cur_r;
+                    nonzero_recon_e[k] = nxt_r;
                     ch.scalefactors[idx] = @intCast(cand_sf);
-                    continue;
+                    rms_improved = true;
+                } else {
+                    break;
                 }
             }
+            if (rms_improved) continue;
         }
 
         if (nonzero_count >= 2) {

@@ -399,10 +399,12 @@ pub fn analyzeChannelPns(
                     break;
                 }
 
-                // Outlier-trimmed per-window energy (exhale): drop single largest spectral line.
+                // Mildly outlier-trimmed per-window energy: blend full and trimmed energy so
+                // flat noise bands don't systematically lose 0.5–1.0 dB of loudness.
                 const trim_e = @max(win_e - win_max_e, 0.0) * (width_f / @as(f32, @floatFromInt(width - 1)));
-                sum_trim_e += trim_e;
-                if (trim_e < min_trim_e) min_trim_e = trim_e;
+                const eff_trim = 0.5 * (win_e + trim_e);
+                sum_trim_e += eff_trim;
+                if (eff_trim < min_trim_e) min_trim_e = eff_trim;
 
                 // Opus 3-point CDF sparsity + log-energy for spectral flatness (vectorized).
                 const inv_win_e = width_f / win_e;
@@ -462,9 +464,9 @@ pub fn analyzeChannelPns(
             // Short-group "Robots fix" (exhale): damp grouped short-window noise energy
             // toward the quietest window in the group so transient valleys aren't over-pumped.
             const e_win_eff = if (g_len > 1) @sqrt(@max(mean_trim * min_trim_e, 0.0)) else mean_trim;
-            // Mild -0.5 dB conservative bias (`0.89`) preserves perceptual loudness without
-            // over-attenuating real-world noise textures.
-            const weighted_e = e_win_eff * 0.89;
+            // Near-unity energy calibration (`0.96`, -0.18 dB) preserves treble loudness
+            // without over-pumping noise bursts.
+            const weighted_e = e_win_eff * 0.96;
             if (weighted_e <= 1e-8) continue;
 
             out.can_pns[idx] = true;

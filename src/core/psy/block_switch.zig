@@ -142,7 +142,7 @@ pub const BlockSwitcher = struct {
     pub fn init(sample_rate: u32, effective_per_ch_bps: u32) BlockSwitcher {
         const fs_u = @max(sample_rate, 8000);
         const fs: f64 = @floatFromInt(fs_u);
-        const allow_weak = effective_per_ch_bps < 40_000;
+        const allow_weak = effective_per_ch_bps < 32_000;
 
         // Match Opus's exact 48 kHz temporal masking time constants across all sample rates:
         //   normal forward post-masking: 6.7 dB/ms (`0.0625` at 48 kHz)
