@@ -151,6 +151,8 @@ pub const PsyModel = struct {
     num_long_sfb: usize,
     num_short_sfb: usize,
     effective_per_ch_bps: u32,
+    /// Sample-rate-scaled phase-acceleration sensitivity (`20.0` at 48 kHz, scales as `(fs/48k)^4`).
+    phase_err_scale: f32 = 20.0,
 
     /// Per-band geometry, TMN/NMT offsets (dB), and ATH floor (MDCT power units).
     long_bark: [max_sfb_long]f32 = @splat(0.0),
@@ -160,6 +162,8 @@ pub const PsyModel = struct {
     long_nmt_db: [max_sfb_long]f32 = @splat(11.0),
     short_offset_lin: [max_sfb_short]f32 = @splat(0.03),
     ath_long: [max_sfb_long]f32 = @splat(1e5),
+    /// Standard (<= 128k stereo) ATH floor capping high-rate `hi_dr_floor` so midband ATH is never elevated.
+    base_ath_long: [max_sfb_long]f32 = @splat(1e5),
     ath_short: [max_sfb_short]f32 = @splat(1e3),
 
     /// Overlapping long-SFB index range `[start, end)` and long MDCT bin range for each short SFB,
@@ -212,11 +216,15 @@ pub const PsyModel = struct {
         const short_tbl = sfb_tables.shortTableForRate(sample_rate);
         const stereo_equiv_bps: u32 = effective_per_ch_bps *| 2;
 
+        const sr_ratio: f32 = @min(@as(f32, @floatFromInt(sample_rate)) / 48_000.0, 1.0);
+        const phase_err_scale: f32 = std.math.clamp(20.0 * std.math.pow(f32, sr_ratio, 4.0), 0.5, 20.0);
+
         var model: PsyModel = .{
             .sample_rate = sample_rate,
             .num_long_sfb = long_tbl.num_sfb,
             .num_short_sfb = short_tbl.num_sfb,
             .effective_per_ch_bps = effective_per_ch_bps,
+            .phase_err_scale = phase_err_scale,
         };
 
         const fs: f64 = @floatFromInt(sample_rate);
@@ -236,7 +244,7 @@ pub const PsyModel = struct {
             1.0,
         );
         // Smooth high-rate sub-bass protection (`0.0` at <= 64k/ch, `1.0` at >= 128k/ch):
-        // Extra precision below 250 Hz at high/archival bitrates where low-frequency
+        // Extra precision below 200 Hz at high/archival bitrates where low-frequency
         // quantization haze is audible on full-range headphones and subwoofers.
         const hi_rate_bass_t: f64 = std.math.clamp(
             (@as(f64, @floatFromInt(effective_per_ch_bps)) - 64_000.0) / 64_000.0,
@@ -262,13 +270,19 @@ pub const PsyModel = struct {
 
             // Minimum ATH across lines in this SFB (matching psychoacoustic floor convention).
             var min_ath_db: f64 = 250.0;
+            var min_base_ath_db: f64 = 250.0;
+            const base_stereo_bps: u32 = @min(stereo_equiv_bps, 128_000);
             for (start..end) |line| {
                 const freq = (@as(f64, @floatFromInt(line)) + 0.5) * long_bin_hz;
                 min_ath_db = @min(min_ath_db, athFloorDbSpl(freq, sample_rate, stereo_equiv_bps));
+                min_base_ath_db = @min(min_base_ath_db, athFloorDbSpl(freq, sample_rate, base_stereo_bps));
             }
             const ath_power_db = zero_spl_long_db + min_ath_db - ath_headroom_db;
             const ath_val = std.math.pow(f64, 10.0, ath_power_db * 0.1) * dz;
+            const base_ath_power_db = zero_spl_long_db + min_base_ath_db - ath_headroom_db;
+            const base_ath_val = std.math.pow(f64, 10.0, base_ath_power_db * 0.1) * dz;
             model.ath_long[b] = @floatCast(ath_val);
+            model.base_ath_long[b] = @floatCast(base_ath_val);
             model.long_ath_db[b] = @floatCast(10.0 * std.math.log10(@max(ath_val, 1.0)));
 
             const tilt_db = low_rate_tilt_t * piecewiseLinear(
@@ -485,6 +499,7 @@ pub const PsyModel = struct {
                     const phase_t = updatePhasePredictabilityVec(
                         8,
                         long_run,
+                        self.phase_err_scale,
                         r,
                         im,
                         mag,
@@ -526,6 +541,7 @@ pub const PsyModel = struct {
                     const phase_t = updatePhasePredictabilityVec(
                         4,
                         long_run,
+                        self.phase_err_scale,
                         r,
                         im,
                         mag,
@@ -725,7 +741,7 @@ pub const PsyModel = struct {
         // SFB and immediate sidelobe skirts without affecting broadband music).
         const has_pure_tone = is_full_mode and tone.toneishness > 0.98 and tone.freq_hz > 0.0;
         const tone_line: f32 = if (has_pure_tone)
-            tone.freq_hz * (2048.0 / @as(f32, @floatFromInt(self.sample_rate)))
+            tone.freq_hz * (2048.0 / @as(f32, @floatFromInt(self.sample_rate))) - 0.5
         else
             -1000.0;
         const tone_strength: f32 = if (has_pure_tone)
@@ -734,13 +750,15 @@ pub const PsyModel = struct {
             0.0;
 
         // Dynamic-range-aware floor for high-bitrate deepened ATH (> 64k/ch):
-        // Loud frames cap floor at `-80..-88 dB` below frame peak (avoiding bits wasted on
-        // inaudible dither), while quiet 24-bit passages drop cleanly to the deepened ATH.
+        // Loud frames cap deepened sub-500 Hz / >10 kHz ATH at `-80..-88 dB` below peak
+        // (never exceeding `base_ath_long` so midband ATH stays untouched), while quiet
+        // 24-bit passages drop cleanly to the deepened ATH.
         const hi_dr_floor: f32 = if (is_full_mode and self.effective_per_ch_bps > 64_000 and frame_peak_e > 1.0) blk: {
             const dr_t = std.math.clamp((@as(f32, @floatFromInt(self.effective_per_ch_bps)) - 64_000.0) / 64_000.0, 0.0, 1.0);
             const dr_db = 80.0 + 8.0 * dr_t; // -80 dB at 64k/ch -> -88 dB at 128k+/ch
-            // Convert complex peak power to MDCT power scale (`* 0.5`) and apply `-dr_db`.
-            break :blk 0.5 * frame_peak_e * @exp2(-dr_db * 0.33219280948873623);
+            // Cap complex peak power at `2 * E_FS_long` so overdriven inputs cannot lift floor unboundedly.
+            const capped_peak_e = @min(frame_peak_e, 2.0 * 1.1258999e15);
+            break :blk 0.5 * capped_peak_e * @exp2(-dr_db * 0.33219280948873623);
         } else 0.0;
 
         // 2. Convolve complex band energies with sparse Bark spreading matrix, then batch-
@@ -793,7 +811,7 @@ pub const PsyModel = struct {
                 const e_f: f32 = @floatFromInt(end);
                 const dist: f32 = if (tone_line < s_f)
                     s_f - tone_line
-                else if (tone_line >= e_f)
+                else if (tone_line > e_f - 1.0)
                     tone_line - (e_f - 1.0)
                 else
                     0.0;
@@ -807,9 +825,9 @@ pub const PsyModel = struct {
             }
 
             const raw_boost_db = 0.65 * leak_boost_db[dst] + 0.70 * peak_prom_db[dst] + 0.65 * micro_db;
-            // Re-center baseline by -0.16 dB once 2nd-order phase tonality is active so
-            // extra precision on phase-coherent harmonics is funded bitrate-neutrally from noise.
-            const phase_recenter_db: f32 = if (long_run >= 2) -0.16 else 0.0;
+            // Re-center baseline by -0.16 dB (scaled by `detail_scale`) once 2nd-order phase tonality
+            // is active so extra precision on phase-coherent harmonics is funded bitrate-neutrally.
+            const phase_recenter_db: f32 = if (long_run >= 2) -0.16 * detail_scale else 0.0;
             const extra_db: f32 = if (is_full_mode)
                 (@min(4.5, raw_boost_db) + tone_boost_db - 0.60) * detail_scale + phase_recenter_db + hi_rate_t * 0.55
             else
@@ -855,7 +873,7 @@ pub const PsyModel = struct {
                 thr = @max(thr * 0.125, @min(thr, 2.0 * self.prev_long_thr[ch][dst]));
             }
 
-            const eff_ath = @max(self.ath_long[dst], hi_dr_floor);
+            const eff_ath = @min(self.base_ath_long[dst], @max(self.ath_long[dst], hi_dr_floor));
 
             // Signal-relative mask floor: prevents excessive upward spreading from masking
             // an active band below its own local SNR floor (disabled when bit-starved).
@@ -914,10 +932,19 @@ pub const PsyModel = struct {
             self.prev_long_energy[ch][dst] = 0.0;
             self.last_long_mdct_energy[ch][dst] = 0.0;
             self.prev_long_thr[ch][dst] = self.ath_long[dst];
+            self.prev_band_tonality[ch][dst] = 0.0;
             if (is_full_mode) {
                 self.energy_hist_sqrt[ch][dst][hist_pos] = 0.0;
                 self.last_phase_tonality[ch][dst] = 0.0;
             }
+        }
+        const tail_bin: usize = swb_offsets[n_sfb];
+        if (tail_bin < 1024) {
+            @memset(self.prev_long_mag[ch][tail_bin..1024], 0.0);
+            @memset(self.prev_u_r[ch][tail_bin..1024], 0);
+            @memset(self.prev_u_i[ch][tail_bin..1024], 0);
+            @memset(self.prev_d1_r[ch][tail_bin..1024], 0);
+            @memset(self.prev_d1_i[ch][tail_bin..1024], 0);
         }
         self.prev_was_long[ch] = true;
         if (is_full_mode) {
@@ -1169,11 +1196,12 @@ inline fn storeQ15Vec(comptime n: usize, dst: *[n]i16, v: @Vector(n, f32)) void 
     dst.* = iv;
 }
 
-/// Branchless SIMD 2nd-order complex unit-phasor predictability (`1 / (1 + 160 * (1 - cos(d2))^2)`).
+/// Branchless SIMD 2nd-order complex unit-phasor predictability (`1 / (1 + phase_err_scale * (1 - cos(d2))^2)`).
 /// Updates `prev_u` and `prev_d1` in place and returns raw per-bin predictability in `(0, 1]`.
 inline fn updatePhasePredictabilityVec(
     comptime n: usize,
     long_run: u8,
+    phase_err_scale: f32,
     r: @Vector(n, f32),
     im: @Vector(n, f32),
     mag: @Vector(n, f32),
@@ -1184,9 +1212,11 @@ inline fn updatePhasePredictabilityVec(
 ) @Vector(n, f32) {
     const Vec = @Vector(n, f32);
     const ones: Vec = @splat(1.0);
+    const zeros: Vec = @splat(0.0);
+    const valid_mag = mag > @as(Vec, @splat(1e-6));
     const inv_mag = ones / @max(mag, @as(Vec, @splat(1e-6)));
-    const u_r = r * inv_mag;
-    const u_i = im * inv_mag;
+    const u_r = @select(f32, valid_mag, r * inv_mag, zeros);
+    const u_i = @select(f32, valid_mag, im * inv_mag, zeros);
 
     if (long_run == 0) {
         storeQ15Vec(n, prev_u_r, u_r);
@@ -1215,12 +1245,11 @@ inline fn updatePhasePredictabilityVec(
     storeQ15Vec(n, prev_d1_i, d1_i);
 
     // cos(d2) = Re(d1 * conj(prev_d1)), err2 = max(0, 1 - cos(d2)) ≈ 0.5 * d2^2.
-    // Scaled (`20 * err2^2`) for AAC-LC's 21.3 ms hop where second-order phase error
-    // from natural vibrato scales quadratically with hop duration vs. 10 ms frames.
+    // Scaled (`phase_err_scale * err2^2`, 20.0 at 48 kHz) for AAC-LC's hop duration.
     const cos_d2 = simd.mulAdd(Vec, d1_r, pd1_r, d1_i * pd1_i);
-    const err2 = @max(@as(Vec, @splat(0.0)), ones - cos_d2);
+    const err2 = @max(zeros, ones - cos_d2);
     const err4 = err2 * err2;
-    return ones / simd.mulAdd(Vec, @as(Vec, @splat(20.0)), err4, ones);
+    return ones / simd.mulAdd(Vec, @as(Vec, @splat(phase_err_scale)), err4, ones);
 }
 
 inline fn computeBandSfm(sum_energy: f32, sum_log: f32, count: f32, eps: f32) f32 {
@@ -1458,6 +1487,37 @@ test "PsyModel pure-tone boost is frequency-localized and high-rate sub-bass / D
     // Deepened high-rate ATH on quiet frames (sub-bass / high air; midband stays at -100 dBFS).
     try std.testing.expect(psy_128.ath_long[0] < psy_64.ath_long[0] * 0.65);
     try std.testing.expect(psy_128.ath_long[45] < psy_64.ath_long[45] * 0.65);
+
+    // 3. Loud 0 dBFS frame at >64k/ch must NOT elevate midband ATH above base_ath_long
+    //    and must remain continuous across 64_000 -> 64_001 bps/ch.
+    {
+        var psy_lo = PsyModel.init(48000, 64_000);
+        var psy_hi = PsyModel.init(48000, 64_001);
+        var psy_arch = PsyModel.init(48000, 128_000);
+
+        // Single loud 100 Hz peak (~0 dBFS) and complete silence in midband (SFB 20 ~ 2.4 kHz).
+        var loud_mdct: [1024]f32 = @splat(0.0);
+        var loud_mdst: [1024]f32 = @splat(0.0);
+        loud_mdct[4] = 3.0e7;
+        loud_mdst[4] = 3.0e7;
+
+        var thr_lo: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        var thr_hi: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        var thr_arch: [frame.max_grouped_sfb]f32 = @splat(0.0);
+        _ = psy_lo.analyzeLong(0, &loud_mdct, &loud_mdst, long_tbl.offsets, 46, .{}, &thr_lo);
+        _ = psy_hi.analyzeLong(0, &loud_mdct, &loud_mdst, long_tbl.offsets, 46, .{}, &thr_hi);
+        _ = psy_arch.analyzeLong(0, &loud_mdct, &loud_mdst, long_tbl.offsets, 46, .{}, &thr_arch);
+
+        // Silent midband SFB 25 (~4 kHz): threshold must stay at base_ath_long (not lifted by +15..25 dB).
+        try std.testing.expectApproxEqRel(psy_lo.ath_long[25], thr_lo[25], 1e-4);
+        try std.testing.expectApproxEqRel(thr_lo[25], thr_hi[25], 1e-3);
+        try std.testing.expect(thr_arch[25] <= psy_arch.base_ath_long[25] * 1.001);
+
+        // phase_err_scale is 20.0 at 48 kHz and scales down smoothly at lower sample rates.
+        const psy_16k = PsyModel.init(16_000, 48_000);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), psy_lo.phase_err_scale, 1e-6);
+        try std.testing.expect(psy_16k.phase_err_scale < 2.0);
+    }
 }
 
 test {

@@ -635,6 +635,7 @@ fn formatEncoderSettings(buf: []u8, settings: args.EncodeSettings, src_rate: u32
         .cvbr => fbs.print("--cvbr {d}", .{settings.bitrate_bps / 1000}) catch {},
     }
     if (settings.fast) fbs.writeAll(" --fast") catch {};
+    if (settings.cutoff_hz != 0) fbs.print(" --cutoff {d}", .{settings.cutoff_hz}) catch {};
     if (enc_rate != src_rate) fbs.print(" --rate {d}", .{enc_rate}) catch {};
     if (settings.no_delay) fbs.writeAll(" --no-delay") catch {};
     return fbs.buffered();

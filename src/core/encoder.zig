@@ -813,12 +813,12 @@ pub const Encoder = struct {
                     }
                 } else {
                     const tone_l: psy.block_switch.ToneInfo = .{
-                        .toneishness = self.block_switcher.last_toneishness[p.left],
-                        .freq_hz = self.block_switcher.last_tone_freq_hz[p.left],
+                        .toneishness = self.block_switcher.curr_toneishness[p.left],
+                        .freq_hz = self.block_switcher.curr_tone_freq_hz[p.left],
                     };
                     const tone_r: psy.block_switch.ToneInfo = .{
-                        .toneishness = self.block_switcher.last_toneishness[p.right],
-                        .freq_hz = self.block_switcher.last_tone_freq_hz[p.right],
+                        .toneishness = self.block_switcher.curr_toneishness[p.right],
+                        .freq_hz = self.block_switcher.curr_tone_freq_hz[p.right],
                     };
                     const pe_l = self.psy_model.analyzeLong(
                         p.left,
@@ -1030,7 +1030,7 @@ pub const Encoder = struct {
         for (0..self.cfg.channels) |c| {
             if (self.is_lfe[c]) continue;
             max_tf = @max(max_tf, self.block_switcher.last_tf_estimate[c]);
-            max_tone = @max(max_tone, self.block_switcher.last_toneishness[c]);
+            max_tone = @max(max_tone, self.block_switcher.curr_toneishness[c]);
             const n_sfb: usize = active_max_sfb[c];
             if (seqs[c] != .eight_short) {
                 for (0..n_sfb) |b| {
@@ -1354,6 +1354,11 @@ pub const Encoder = struct {
                     const is_short = seqs[p.left] == .eight_short;
                     const num_swb = if (is_short) short_tbl.num_sfb else long_tbl.num_sfb;
                     const old_max = left.max_sfb;
+                    _ = quantizer.pruneOrphanedIntensityBands(
+                        left,
+                        right,
+                        if (is_short) short_tbl.offsets else long_tbl.offsets,
+                    );
                     sections.trimTrailingZeroBandsPair(left, right);
                     if (left.max_sfb == 0) {
                         cpe_ms_info[cpe_idx] = .{};
@@ -1492,8 +1497,8 @@ pub const Encoder = struct {
             );
         } else {
             const tone: psy.block_switch.ToneInfo = .{
-                .toneishness = self.block_switcher.last_toneishness[c],
-                .freq_hz = self.block_switcher.last_tone_freq_hz[c],
+                .toneishness = self.block_switcher.curr_toneishness[c],
+                .freq_hz = self.block_switcher.curr_tone_freq_hz[c],
             };
             return self.psy_model.analyzeLong(
                 c,

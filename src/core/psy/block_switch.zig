@@ -134,10 +134,14 @@ pub const BlockSwitcher = struct {
 
     states: [8]ChannelSwitchState = @splat(.{}),
 
-    /// Diagnostics / rate-control side outputs from the latest frame.
+    /// Diagnostics / rate-control side outputs.
+    /// `last_*` holds the lookahead (`Frame t+1`) estimate; `curr_*` holds the 1-frame-delayed
+    /// estimate aligned to the current frame (`Frame t` MDCT center).
     last_tf_estimate: [8]f32 = @splat(0.0),
     last_toneishness: [8]f32 = @splat(0.0),
     last_tone_freq_hz: [8]f32 = @splat(-1.0),
+    curr_toneishness: [8]f32 = @splat(0.0),
+    curr_tone_freq_hz: [8]f32 = @splat(-1.0),
 
     pub fn init(sample_rate: u32, effective_per_ch_bps: u32) BlockSwitcher {
         const fs_u = @max(sample_rate, 8000);
@@ -192,6 +196,8 @@ pub const BlockSwitcher = struct {
         @memset(&self.last_tf_estimate, 0.0);
         @memset(&self.last_toneishness, 0.0);
         @memset(&self.last_tone_freq_hz, -1.0);
+        @memset(&self.curr_toneishness, 0.0);
+        @memset(&self.curr_tone_freq_hz, -1.0);
     }
 
     /// Assembles the exact 512-sample aligned lookahead hop `[curr_hop[512..1024], next_hop[0..512]]`
@@ -612,7 +618,7 @@ pub const BlockSwitcher = struct {
             mask_metric = 0;
         }
 
-        // At low bitrates (< 40 kbps/ch), keep mild transients on long blocks (TNS + Sine)
+        // At low bitrates (< 32 kbps/ch), keep mild transients on long blocks (TNS + Sine)
         // while letting strong attacks (`mask_metric >= 450` or strong gap-onset) switch short.
         if (self.allow_weak_transients and is_transient and !gap_attack and mask_metric < 450) {
             is_transient = false;
@@ -875,6 +881,10 @@ pub const BlockSwitcher = struct {
 
         switch (elem) {
             .sce => |s| {
+                // Shift prior lookahead tone estimate so `curr_tone*` aligns with Frame `t`.
+                self.curr_toneishness[s.ch] = self.last_toneishness[s.ch];
+                self.curr_tone_freq_hz[s.ch] = self.last_tone_freq_hz[s.ch];
+
                 buildAlignedLookahead(&curr_hops[s.ch], &next_hops[s.ch], &la_l);
                 var atk = false;
                 var max_wr: f32 = 1.0;
@@ -902,7 +912,7 @@ pub const BlockSwitcher = struct {
                     default_shape,
                     fast,
                     prev_leak_boost_db[s.ch],
-                    tone.toneishness,
+                    @max(self.curr_toneishness[s.ch], tone.toneishness),
                     max_wr,
                     min_wr,
                 );
@@ -916,34 +926,46 @@ pub const BlockSwitcher = struct {
                 self.last_tf_estimate[l.ch] = 0.0;
                 self.last_toneishness[l.ch] = 0.0;
                 self.last_tone_freq_hz[l.ch] = -1.0;
+                self.curr_toneishness[l.ch] = 0.0;
+                self.curr_tone_freq_hz[l.ch] = -1.0;
                 return false;
             },
             .cpe => |p| {
+                // Shift prior lookahead tone estimates so `curr_tone*` aligns with Frame `t`.
+                self.curr_toneishness[p.left] = self.last_toneishness[p.left];
+                self.curr_tone_freq_hz[p.left] = self.last_tone_freq_hz[p.left];
+                self.curr_toneishness[p.right] = self.last_toneishness[p.right];
+                self.curr_tone_freq_hz[p.right] = self.last_tone_freq_hz[p.right];
+
                 buildAlignedLookahead(&curr_hops[p.left], &next_hops[p.left], &la_l);
                 buildAlignedLookahead(&curr_hops[p.right], &next_hops[p.right], &la_r);
                 var joint_atk = false;
                 var max_wr: f32 = 1.0;
                 var min_wr: f32 = 1.0;
-                var tone: ToneInfo = .{};
+                var tone_l: ToneInfo = .{};
+                var tone_r: ToneInfo = .{};
                 if (fast) {
                     joint_atk = self.detectAttackPairFast(p.left, &la_l, p.right, &la_r);
                     const tf: f32 = if (joint_atk) 0.5 else 0.0;
                     self.last_tf_estimate[p.left] = tf;
                     self.last_tf_estimate[p.right] = tf;
                 } else {
-                    tone = detectTone(&la_l, &la_r, self.sample_rate);
-                    const res_l = self.detectChannelFull(p.left, &la_l, tone);
-                    const res_r = self.detectChannelFull(p.right, &la_r, tone);
+                    // Run per-channel tone detection independently so anti-phase stereo tones
+                    // do not cancel in `(L + R) * 0.5` and asymmetric tone+noise pairs stay isolated.
+                    tone_l = detectTone(&la_l, null, self.sample_rate);
+                    tone_r = detectTone(&la_r, null, self.sample_rate);
+                    const res_l = self.detectChannelFull(p.left, &la_l, tone_l);
+                    const res_r = self.detectChannelFull(p.right, &la_r, tone_r);
                     joint_atk = res_l.attack or res_r.attack;
                     max_wr = @max(res_l.max_win_ratio, res_r.max_win_ratio);
                     min_wr = @min(res_l.min_win_ratio, res_r.min_win_ratio);
                     self.last_tf_estimate[p.left] = res_l.tf_estimate;
                     self.last_tf_estimate[p.right] = res_r.tf_estimate;
                 }
-                self.last_toneishness[p.left] = tone.toneishness;
-                self.last_toneishness[p.right] = tone.toneishness;
-                self.last_tone_freq_hz[p.left] = tone.freq_hz;
-                self.last_tone_freq_hz[p.right] = tone.freq_hz;
+                self.last_toneishness[p.left] = tone_l.toneishness;
+                self.last_toneishness[p.right] = tone_r.toneishness;
+                self.last_tone_freq_hz[p.left] = tone_l.freq_hz;
+                self.last_tone_freq_hz[p.right] = tone_r.freq_hz;
 
                 const stepped = stepSequence(self.states[p.left].next_seq, joint_atk);
                 self.states[p.left].next_seq = stepped.next;
@@ -953,12 +975,16 @@ pub const BlockSwitcher = struct {
 
                 // KBD-dominant CPE-synchronized window shape.
                 const pair_leak = @max(prev_leak_boost_db[p.left], prev_leak_boost_db[p.right]);
+                const pair_tone = @max(
+                    @max(self.curr_toneishness[p.left], self.curr_toneishness[p.right]),
+                    @max(tone_l.toneishness, tone_r.toneishness),
+                );
                 const shape = selectWindowShape(
                     stepped.curr,
                     default_shape,
                     fast,
                     pair_leak,
-                    tone.toneishness,
+                    pair_tone,
                     max_wr,
                     min_wr,
                 );
@@ -1316,4 +1342,73 @@ test "groupShortWindows merges steady windows, isolates onset, and caps groups a
     }
     const g_low = groupShortWindows(&wild, 13, 32_000);
     try std.testing.expect(g_low.num_groups <= 3);
+}
+
+test "BlockSwitcher delays curr_toneishness by 1 frame and detects CPE channels independently" {
+    const fs: f32 = 48_000.0;
+    const freq: f32 = 1000.0;
+    const layout = frame.layoutForChannelLayout(.stereo);
+
+    var tone_hop_a: [1024]f32 = undefined;
+    var tone_hop_b: [1024]f32 = undefined;
+    var inv_hop_a: [1024]f32 = undefined;
+    var inv_hop_b: [1024]f32 = undefined;
+    var noise_hop_a: [1024]f32 = undefined;
+    var noise_hop_b: [1024]f32 = undefined;
+    const silence: [1024]f32 = @splat(0.0);
+
+    var prng = std.Random.DefaultPrng.init(0x5EED1234);
+    const rng = prng.random();
+    for (0..1024) |i| {
+        const s0 = 12000.0 * @sin(2.0 * std.math.pi * freq * @as(f32, @floatFromInt(i)) / fs);
+        const s1 = 12000.0 * @sin(2.0 * std.math.pi * freq * @as(f32, @floatFromInt(i + 1024)) / fs);
+        tone_hop_a[i] = s0;
+        tone_hop_b[i] = s1;
+        inv_hop_a[i] = -s0;
+        inv_hop_b[i] = -s1;
+        noise_hop_a[i] = (rng.float(f32) * 2.0 - 1.0) * 12000.0;
+        noise_hop_b[i] = (rng.float(f32) * 2.0 - 1.0) * 12000.0;
+    }
+
+    // 1. Anti-phase stereo pure tone (`R = -L`): both channels must detect the tone (no L+R cancellation)
+    //    and `curr_toneishness` must trail `last_toneishness` by 1 frame.
+    {
+        var bs = BlockSwitcher.init(48_000, 64_000);
+        const prev_leak: [8]f32 = @splat(0.0);
+        var seqs: [2]mdct.WindowSequence = undefined;
+        var shapes: [2]mdct.WindowShape = undefined;
+
+        const curr0 = [2][1024]f32{ tone_hop_a, inv_hop_a };
+        const next0 = [2][1024]f32{ tone_hop_b, inv_hop_b };
+        _ = bs.decideFrame(layout, &curr0, &next0, &prev_leak, .sine, false, &seqs, &shapes);
+        // Frame 0: lookahead (`last_*`) sees the tone, current (`curr_*`) is still 0 (prior silence).
+        try std.testing.expect(bs.last_toneishness[0] > 0.98);
+        try std.testing.expect(bs.last_toneishness[1] > 0.98);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), bs.curr_toneishness[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), bs.curr_toneishness[1], 1e-6);
+
+        // Frame 1 (lookahead is now silence): `curr_*` now carries Frame 0's lookahead tone!
+        const curr1 = [2][1024]f32{ silence, silence };
+        const next1 = [2][1024]f32{ silence, silence };
+        _ = bs.decideFrame(layout, &curr1, &next1, &prev_leak, .sine, false, &seqs, &shapes);
+        try std.testing.expect(bs.curr_toneishness[0] > 0.98);
+        try std.testing.expect(bs.curr_toneishness[1] > 0.98);
+        try std.testing.expectApproxEqAbs(freq, bs.curr_tone_freq_hz[0], 35.0);
+        try std.testing.expectApproxEqAbs(freq, bs.curr_tone_freq_hz[1], 35.0);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), bs.last_toneishness[0], 1e-6);
+    }
+
+    // 2. Asymmetric tone (Left) + broadband noise (Right): tone stays isolated to Left channel.
+    {
+        var bs = BlockSwitcher.init(48_000, 64_000);
+        const prev_leak: [8]f32 = @splat(0.0);
+        var seqs: [2]mdct.WindowSequence = undefined;
+        var shapes: [2]mdct.WindowShape = undefined;
+
+        const curr = [2][1024]f32{ tone_hop_a, noise_hop_a };
+        const next = [2][1024]f32{ tone_hop_b, noise_hop_b };
+        _ = bs.decideFrame(layout, &curr, &next, &prev_leak, .sine, false, &seqs, &shapes);
+        try std.testing.expect(bs.last_toneishness[0] > 0.98);
+        try std.testing.expect(bs.last_toneishness[1] < 0.50);
+    }
 }

@@ -103,23 +103,23 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
         }
 
         // Smooth frequency-based cutoff for mono (all rates), low bitrates (< 32k/ch),
-        // and canonical rates <= 32 kHz (with a +10% stereo/mch boost around 56–96k/ch).
+        // and canonical rates <= 32 kHz. Thresholds align with the 44.1/48 kHz stereo
+        // anchor steps above so both mono and stereo cutoffs are monotonically
+        // non-decreasing with bitrate and never invert (`mono <= stereo`).
         const nyquist: f32 = @as(f32, @floatFromInt(cfg.sample_rate)) * 0.5;
-        var raw_cutoff_hz: f32 = cutoff: {
+        const raw_cutoff_hz: f32 = cutoff: {
             if (eff_per_ch <= 16000) break :cutoff 8500.0;
             if (eff_per_ch <= 24000) break :cutoff 11500.0;
-            if (eff_per_ch <= 32000) break :cutoff 14250.0;
-            if (eff_per_ch <= 40000) break :cutoff 15200.0;
-            if (eff_per_ch <= 48000) break :cutoff 15800.0;
-            if (eff_per_ch <= 56000) break :cutoff 16400.0;
-            if (eff_per_ch <= 68000) break :cutoff 17000.0;
-            if (eff_per_ch <= 84000) break :cutoff 18500.0;
-            if (eff_per_ch <= 112000) break :cutoff 19400.0;
+            if (eff_per_ch < 36000) break :cutoff 13750.0;
+            if (eff_per_ch < 48000) break :cutoff 15200.0;
+            if (eff_per_ch < 56000) break :cutoff 15800.0;
+            if (eff_per_ch < 64000) break :cutoff 16400.0;
+            if (eff_per_ch < 72000) break :cutoff 17000.0;
+            if (eff_per_ch < 80000) break :cutoff 18200.0;
+            if (eff_per_ch < 112000) break :cutoff 19200.0;
+            if (eff_per_ch < 128000) break :cutoff 21000.0;
             break :cutoff nyquist;
         };
-        if (eff_ch >= 2 and eff_per_ch >= 56000 and eff_per_ch <= 96000) {
-            raw_cutoff_hz *= 1.10;
-        }
         const cutoff_hz = @min(raw_cutoff_hz, nyquist);
         break :blk .{
             .long = sfbCountForCutoff(long_tbl, cfg.sample_rate, 1024, cutoff_hz),
@@ -625,6 +625,68 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
     const pol_cut_nyq = bandwidthPolicyForConfig(cfg_cut_nyq);
     try std.testing.expectEqual(@as(u8, 49), pol_cut_nyq.long_max_sfb);
     try std.testing.expectEqual(@as(u8, 14), pol_cut_nyq.short_max_sfb);
+}
+
+test "bandwidthPolicyForConfig is monotonic with bitrate and satisfies mono <= stereo across all canonical rates" {
+    const rates = [_]u32{ 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 };
+    const per_ch_bps = [_]u32{
+        12_000, 16_000, 20_000, 24_000,  28_000,  31_999,  32_000,  35_999,  36_000,
+        40_000, 47_999, 48_000, 55_999,  56_000,  63_999,  64_000,  71_999,  72_000,
+        79_999, 80_000, 96_000, 111_999, 112_000, 127_999, 128_000, 160_000,
+    };
+
+    for (rates) |sr| {
+        var prev_mono_long: u8 = 0;
+        var prev_mono_short: u8 = 0;
+        var prev_st_long: u8 = 0;
+        var prev_st_short: u8 = 0;
+
+        for (per_ch_bps) |bps| {
+            const sr_idx = config.sampleRateIndex(sr).?;
+            const mono_cfg: config.ResolvedConfig = .{
+                .sample_rate = sr,
+                .sample_rate_index = sr_idx,
+                .channels = 1,
+                .channel_layout = .mono,
+                .profile = .aac_lc,
+                .bitrate_mode = .cbr,
+                .bitrate_bps = bps,
+                .vbr_quality = 7.0,
+                .cutoff_hz = 0,
+                .fast = false,
+                .output_format = .raw,
+                .threads = 1,
+            };
+            const st_cfg: config.ResolvedConfig = .{
+                .sample_rate = sr,
+                .sample_rate_index = sr_idx,
+                .channels = 2,
+                .channel_layout = .stereo,
+                .profile = .aac_lc,
+                .bitrate_mode = .cbr,
+                .bitrate_bps = bps * 2,
+                .vbr_quality = 7.0,
+                .cutoff_hz = 0,
+                .fast = false,
+                .output_format = .raw,
+                .threads = 1,
+            };
+            const pm = bandwidthPolicyForConfig(mono_cfg);
+            const ps = bandwidthPolicyForConfig(st_cfg);
+
+            try std.testing.expect(pm.long_max_sfb >= prev_mono_long);
+            try std.testing.expect(pm.short_max_sfb >= prev_mono_short);
+            try std.testing.expect(ps.long_max_sfb >= prev_st_long);
+            try std.testing.expect(ps.short_max_sfb >= prev_st_short);
+            try std.testing.expect(pm.long_max_sfb <= ps.long_max_sfb);
+            try std.testing.expect(pm.short_max_sfb <= ps.short_max_sfb);
+
+            prev_mono_long = pm.long_max_sfb;
+            prev_mono_short = pm.short_max_sfb;
+            prev_st_long = ps.long_max_sfb;
+            prev_st_short = ps.short_max_sfb;
+        }
+    }
 }
 
 test "tvbrQualityToNormalized anchors 0.0, 5.0, 7.0, 10.0 cleanly and increases monotonically" {

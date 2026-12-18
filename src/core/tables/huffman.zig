@@ -587,6 +587,7 @@ pub fn spectralBandBitsSigned5Offset(d: []const u8) u32 {
 pub inline fn quadBits(cb: u4, v0: i16, v1: i16, v2: i16, v3: i16) u32 {
     return switch (cb) {
         1, 2 => blk: {
+            std.debug.assert(@abs(v0) <= 1 and @abs(v1) <= 1 and @abs(v2) <= 1 and @abs(v3) <= 1);
             const lens = if (cb == 1) &lengths_1 else &lengths_2;
             const d0: usize = @intCast(@as(i32, v0) + 1);
             const d1: usize = @intCast(@as(i32, v1) + 1);
@@ -600,6 +601,7 @@ pub inline fn quadBits(cb: u4, v0: i16, v1: i16, v2: i16, v3: i16) u32 {
             const a1: usize = @abs(v1);
             const a2: usize = @abs(v2);
             const a3: usize = @abs(v3);
+            std.debug.assert(a0 <= 2 and a1 <= 2 and a2 <= 2 and a3 <= 2);
             break :blk lens[((a0 * 3 + a1) * 3 + a2) * 3 + a3];
         },
         else => unreachable,
@@ -611,6 +613,7 @@ pub inline fn quadBits(cb: u4, v0: i16, v1: i16, v2: i16, v3: i16) u32 {
 pub inline fn pairBits(cb: u4, v0: i16, v1: i16) u32 {
     return switch (cb) {
         5, 6 => blk: {
+            std.debug.assert(@abs(v0) <= 4 and @abs(v1) <= 4);
             const lens = if (cb == 5) &lengths_5 else &lengths_6;
             const d0: usize = @intCast(@as(i32, v0) + 4);
             const d1: usize = @intCast(@as(i32, v1) + 4);
@@ -620,17 +623,20 @@ pub inline fn pairBits(cb: u4, v0: i16, v1: i16) u32 {
             const lens = if (cb == 7) &lengths_7_with_signs else &lengths_8_with_signs;
             const a0: usize = @abs(v0);
             const a1: usize = @abs(v1);
+            std.debug.assert(a0 <= 7 and a1 <= 7);
             break :blk lens[(a0 << 3) | a1];
         },
         9, 10 => blk: {
             const lens = if (cb == 9) &lengths_9_with_signs else &lengths_10_with_signs;
             const a0: usize = @abs(v0);
             const a1: usize = @abs(v1);
+            std.debug.assert(a0 <= 12 and a1 <= 12);
             break :blk lens[a0 * 13 + a1];
         },
         11 => blk: {
             const a0: u32 = @abs(v0);
             const a1: u32 = @abs(v1);
+            std.debug.assert(a0 <= max_quantized_magnitude and a1 <= max_quantized_magnitude);
             const s0: usize = @min(a0, 16);
             const s1: usize = @min(a1, 16);
             var bits: u32 = lengths_11_with_signs[s0 * 17 + s1];

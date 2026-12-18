@@ -10,6 +10,7 @@ const quant_tables = @import("../tables/quant.zig");
 const huffman = @import("../tables/huffman.zig");
 const frame = @import("../bitstream/frame.zig");
 const sections = @import("sections.zig");
+const stereo = @import("../stereo/stereo.zig");
 const simd = @import("../simd/ops.zig");
 const pool = @import("../pool.zig");
 
@@ -786,6 +787,7 @@ pub fn enforceMaxBitsFallback(
             }
             ch.global_gain = first_sf orelse 104;
             pns.clampChannelNoiseEnergies(ch, wg.count);
+            stereo.clampChannelIntensityPositions(ch, wg.count);
             const sect_res = sections.optimizeChannelSections(ch, inp.swb_offsets, false);
             syncMergedZeroScalefactors(ch, had_nz, wg.count);
             const new_bits = frame.countChannelStreamBitsWithSections(
@@ -871,6 +873,52 @@ pub fn enforceMaxBitsFallback(
     }
 
     return total_bits;
+}
+
+/// Clears any right-channel Intensity Stereo band (`cb == 14 / 15`) whose paired left
+/// band quantized to `ZERO_HCB` (`0`), then re-clamps remaining IS differential deltas
+/// and re-optimizes right-channel sections so no orphaned IS markers or `|delta| > 60`
+/// chains reach the bitstream.
+pub fn pruneOrphanedIntensityBands(
+    left_ch: *const frame.ChannelStream,
+    right_ch: *frame.ChannelStream,
+    swb_offsets: []const u16,
+) bool {
+    const bands: usize = @min(left_ch.max_sfb, right_ch.max_sfb);
+    if (bands == 0) return false;
+    const wg = right_ch.windowGroups();
+    var pruned = false;
+
+    for (0..wg.count) |g| {
+        for (0..bands) |b| {
+            const idx = g * bands + b;
+            const r_cb = right_ch.codebooks[idx];
+            if ((r_cb == 14 or r_cb == 15) and left_ch.codebooks[idx] == 0) {
+                right_ch.codebooks[idx] = 0;
+                right_ch.intensity_positions[idx] = 0;
+                pruned = true;
+            }
+        }
+    }
+    if (!pruned) return false;
+
+    var had_nz: [max_grouped_sfb]bool = @splat(false);
+    var wb: usize = 0;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
+        for (0..right_ch.max_sfb) |b| {
+            const idx = g * right_ch.max_sfb + b;
+            const cb = right_ch.codebooks[idx];
+            if (cb == 0 or cb == frame.noise_hcb or cb == 14 or cb == 15) continue;
+            had_nz[idx] = bandHasNonZero(&right_ch.quantized, wb, g_len, swb_offsets[b], swb_offsets[b + 1]);
+        }
+        wb += g_len;
+    }
+
+    stereo.clampChannelIntensityPositions(right_ch, wg.count);
+    _ = sections.optimizeChannelSections(right_ch, swb_offsets, false);
+    syncMergedZeroScalefactors(right_ch, &had_nz, wg.count);
+    return true;
 }
 
 /// Optional warm-start predictors and element topology supplied to the joint quantizer.
@@ -1286,5 +1334,98 @@ test "enforceMaxBitsFallback keeps CPE dual-PNS and IS partner invariants atomic
         if (r_cb == 14 or r_cb == 15) {
             try std.testing.expect(l_cb != 0);
         }
+    }
+}
+
+test "pruneOrphanedIntensityBands and enforceMaxBitsFallback keep IS deltas within +/-60" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+    const max_sfb: u8 = 20;
+
+    // 1. pruneOrphanedIntensityBands clears band 10 (left == 0) and reclamps band 12 (+100 -> +60).
+    {
+        var ch_l: frame.ChannelStream = .{};
+        var ch_r: frame.ChannelStream = .{};
+        ch_l.max_sfb = max_sfb;
+        ch_r.max_sfb = max_sfb;
+
+        // Band 10: left quantized to zero, right has stale IS pos +50.
+        ch_l.codebooks[10] = 0;
+        ch_r.codebooks[10] = 15;
+        ch_r.intensity_positions[10] = 50;
+
+        // Band 12: left active, right chained IS pos +100 (delta +50 from band 10, but +100 from 0!).
+        for (long_tbl.offsets[12]..long_tbl.offsets[13]) |k| {
+            ch_l.quantized[k] = 3;
+        }
+        ch_l.codebooks[12] = 5;
+        ch_l.scalefactors[12] = 104;
+        ch_r.codebooks[12] = 15;
+        ch_r.intensity_positions[12] = 100;
+
+        try std.testing.expect(pruneOrphanedIntensityBands(&ch_l, &ch_r, long_tbl.offsets));
+        try std.testing.expectEqual(@as(u4, 0), ch_r.codebooks[10]);
+        try std.testing.expectEqual(@as(u4, 15), ch_r.codebooks[12]);
+        try std.testing.expectEqual(@as(i16, 60), ch_r.intensity_positions[12]);
+        _ = frame.countChannelStreamBits(&ch_r, long_tbl.offsets, false);
+    }
+
+    // 2. enforceMaxBitsFallback with chained IS (+50 on band 10, +100 on band 12) when band 10 is cleared
+    //    (e.g. if band 10 had high bit cost on left or right gets pruned) never exceeds +/-60.
+    {
+        var ch_l: frame.ChannelStream = .{};
+        var ch_r: frame.ChannelStream = .{};
+        ch_l.max_sfb = max_sfb;
+        ch_r.max_sfb = max_sfb;
+        var spec_l: [1024]f32 = @splat(0.0);
+        var spec_r: [1024]f32 = @splat(0.0);
+        var thr_l: [max_grouped_sfb]f32 = @splat(1.0);
+        var thr_r: [max_grouped_sfb]f32 = @splat(1.0);
+
+        for (0..10) |b| {
+            for (long_tbl.offsets[b]..long_tbl.offsets[b + 1]) |k| {
+                ch_l.quantized[k] = 5;
+                ch_r.quantized[k] = 5;
+                spec_l[k] = 50.0;
+                spec_r[k] = 50.0;
+            }
+            ch_l.codebooks[b] = 7;
+            ch_r.codebooks[b] = 7;
+            ch_l.scalefactors[b] = 104;
+            ch_r.scalefactors[b] = 104;
+        }
+        // Chained IS bands on right: +50 (band 10), +100 (band 12).
+        for (long_tbl.offsets[10]..long_tbl.offsets[11]) |k| ch_l.quantized[k] = 4;
+        ch_l.codebooks[10] = 5;
+        ch_l.scalefactors[10] = 104;
+        ch_r.codebooks[10] = 15;
+        ch_r.intensity_positions[10] = 50;
+
+        for (long_tbl.offsets[12]..long_tbl.offsets[13]) |k| ch_l.quantized[k] = 4;
+        ch_l.codebooks[12] = 5;
+        ch_l.scalefactors[12] = 104;
+        ch_r.codebooks[12] = 15;
+        ch_r.intensity_positions[12] = 100;
+
+        _ = sections.optimizeChannelSections(&ch_l, long_tbl.offsets, false);
+        _ = sections.optimizeChannelSections(&ch_r, long_tbl.offsets, false);
+
+        var chs = [_]*frame.ChannelStream{ &ch_l, &ch_r };
+        const inps = [_]ChannelQuantInput{
+            .{ .spectrum = &spec_l, .thresholds = &thr_l, .swb_offsets = long_tbl.offsets, .max_sfb = max_sfb },
+            .{ .spectrum = &spec_r, .thresholds = &thr_r, .swb_offsets = long_tbl.offsets, .max_sfb = max_sfb },
+        };
+        const incs = [_]bool{ true, false };
+        var ms_info: frame.MidSideInfo = .{};
+        const pairs = [_]pns.PairLink{.{ .left_ch = 0, .right_ch = 1, .ms_info = &ms_info }};
+
+        const init_bits = 16 +
+            frame.countChannelStreamBits(&ch_l, long_tbl.offsets, true) +
+            frame.countChannelStreamBits(&ch_r, long_tbl.offsets, false);
+        const cap_bits = init_bits - 20;
+        const out_bits = enforceMaxBitsFallback(&chs, &inps, &incs, 16, cap_bits, &pairs);
+        try std.testing.expect(out_bits <= cap_bits);
+        // Must survive bit counting (which asserts |delta| <= 60).
+        _ = frame.countChannelStreamBits(&ch_r, long_tbl.offsets, false);
     }
 }

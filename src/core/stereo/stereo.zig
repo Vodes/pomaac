@@ -142,19 +142,21 @@ pub fn applyJointStereoWithState(
     var band_cost_ms: [frame.max_grouped_sfb]f32 = @splat(0.0);
     var band_cost_is: [frame.max_grouped_sfb]f32 = @splat(0.0);
 
-    const is_allowed_rate = effective_per_ch_bps <= is_max_bitrate_per_ch_bps;
-    const is_pressure_rate = effective_per_ch_bps <= 42_000;
+    const sr_scale: f64 = std.math.clamp(@as(f64, @floatFromInt(sample_rate)) / 44_100.0, 0.25, 1.0);
+    const norm_per_ch_bps: u32 = @intFromFloat(@round(@as(f64, @floatFromInt(effective_per_ch_bps)) / std.math.pow(f64, sr_scale, 0.7)));
+    const is_allowed_rate = norm_per_ch_bps <= is_max_bitrate_per_ch_bps;
+    const is_pressure_rate = norm_per_ch_bps <= 42_000;
     const nyquist_bins: u64 = if (is_short) 256 else 2048;
     const is_freq_limit: u64 = @as(u64, is_min_freq_hz) * nyquist_bins;
     // Opus-inspired rate-adaptive unconditional Intensity Stereo crossover:
     // above this frequency at constrained bitrates, interaural level difference (ILD,
     // preserved by `is_pos`) dominates over interaural phase, so folding HF Side into
     // IS halves HF coding cost and funds Mid clarity without stereo-image collapse.
-    const is_uncond_hz: u64 = if (effective_per_ch_bps <= 41_000)
+    const is_uncond_hz: u64 = if (norm_per_ch_bps <= 41_000)
         8_500
-    else if (effective_per_ch_bps <= 44_000)
+    else if (norm_per_ch_bps <= 44_000)
         9_600
-    else if (effective_per_ch_bps <= 48_000)
+    else if (norm_per_ch_bps <= 48_000)
         12_000
     else
         96_000;
@@ -232,23 +234,25 @@ pub fn applyJointStereoWithState(
                     (if (is_short) st.is_active_short[b] else st.is_active_long[b])
                 else
                     false;
-                const band_uncond_is = band_freq_num >= is_uncond_freq_limit and (stats.e_r <= 32.0 * stats.e_l);
+                const band_uncond_is = band_freq_num >= is_uncond_freq_limit and
+                    (stats.e_r <= 32.0 * stats.e_l) and
+                    (stats.e_l <= 32.0 * stats.e_r);
 
                 // Below the unconditional HF crossover, keep strict correlation + orthogonal-error
                 // gating with sticky hysteresis to preserve mid/upper-mid stereo phase cues.
-                const enter_corr: f32 = if (effective_per_ch_bps <= 36_000)
+                const enter_corr: f32 = if (norm_per_ch_bps <= 36_000)
                     0.78
                 else if (is_pressure_rate)
                     0.84
                 else
                     0.92;
-                const stay_corr: f32 = if (effective_per_ch_bps <= 36_000)
+                const stay_corr: f32 = if (norm_per_ch_bps <= 36_000)
                     is_min_correlation
                 else if (is_pressure_rate)
                     0.78
                 else
                     0.86;
-                const max_err_frac: f64 = if (effective_per_ch_bps <= 36_000)
+                const max_err_frac: f64 = if (norm_per_ch_bps <= 36_000)
                     0.30
                 else if (is_pressure_rate)
                     0.18
@@ -277,57 +281,59 @@ pub fn applyJointStereoWithState(
                         std.math.clamp(raw_pos_f64, -100.0, 100.0)
                     else
                         0.0;
-                    var is_pos: i32 = @intFromFloat(@round(bounded_f64));
-                    is_pos = std.math.clamp(is_pos, prev_is - is_max_delta, prev_is + is_max_delta);
-                    prev_is = is_pos;
+                    const raw_is_pos: i32 = @intFromFloat(@round(bounded_f64));
+                    const is_pos = std.math.clamp(raw_is_pos, prev_is - is_max_delta, prev_is + is_max_delta);
+                    if (@abs(is_pos - raw_is_pos) <= 4) {
+                        prev_is = is_pos;
 
-                    // Opus amplitude-weighted Maximum Ratio Combining downmix normalized to exact E_L:
-                    //   dir = (sqrt(E_L) * L + invert * sqrt(E_R) * R) / max(sqrt(E_L), sqrt(E_R))
-                    //   L_is = dir * sqrt(E_L / E_dir)
-                    const amp_l = @sqrt(stats.e_l);
-                    const amp_r = @sqrt(stats.e_r);
-                    const max_amp = @max(amp_l, amp_r);
-                    const a_l = amp_l / max_amp;
-                    const a_r = invert * (amp_r / max_amp);
-                    const e_comb = a_l * a_l * stats.e_l + a_r * a_r * stats.e_r + 2.0 * a_l * a_r * stats.dot;
-                    const fold_scale: f64 = @sqrt(stats.e_l / @max(e_comb, min_energy));
-                    foldIntensityBand(
-                        left_spec,
-                        right_spec,
-                        win_base,
-                        g_len,
-                        start,
-                        end,
-                        a_l * fold_scale,
-                        a_r * fold_scale,
-                    );
+                        // Opus amplitude-weighted Maximum Ratio Combining downmix normalized to exact E_L:
+                        //   dir = (sqrt(E_L) * L + invert * sqrt(E_R) * R) / max(sqrt(E_L), sqrt(E_R))
+                        //   L_is = dir * sqrt(E_L / E_dir)
+                        const amp_l = @sqrt(stats.e_l);
+                        const amp_r = @sqrt(stats.e_r);
+                        const max_amp = @max(amp_l, amp_r);
+                        const a_l = amp_l / max_amp;
+                        const a_r = invert * (amp_r / max_amp);
+                        const e_comb = a_l * a_l * stats.e_l + a_r * a_r * stats.e_r + 2.0 * a_l * a_r * stats.dot;
+                        const fold_scale: f64 = @sqrt(stats.e_l / @max(e_comb, min_energy));
+                        foldIntensityBand(
+                            left_spec,
+                            right_spec,
+                            win_base,
+                            g_len,
+                            start,
+                            end,
+                            a_l * fold_scale,
+                            a_r * fold_scale,
+                        );
 
-                    // Exact Lagrangian perceptual distortion weight for Intensity Stereo:
-                    // quantization error `e` on `L_is` induces `e` on L and `s * e` on R
-                    // (`s^2 = is_scale_sq`), so total normalized NMR distortion is
-                    // `|e|^2 * (1/T_L + s^2/T_R)` -> `T_eff = 1 / (1/T_L + s^2/T_R)`.
-                    // On centered stereo (`T_L = T_R, s = 1`), this tightens `L_is` by -3.01 dB,
-                    // automatically reinvesting saved Side bits into sharper Mid reconstruction
-                    // while approaching `T_L` on left-panned and `T_R/s^2` on right-panned bands.
-                    const is_scale_sq: f64 = @exp2(-0.5 * @as(f64, @floatFromInt(is_pos)));
-                    const inv_is_thr: f64 = (1.0 / @as(f64, thr_l)) + (is_scale_sq / @as(f64, thr_r));
-                    const is_thr_l: f32 = @max(@as(f32, @floatCast(1.0 / inv_is_thr)), min_threshold);
-                    left_thr[idx] = is_thr_l;
-                    right_thr[idx] = 1.0;
+                        // Exact Lagrangian perceptual distortion weight for Intensity Stereo:
+                        // quantization error `e` on `L_is` induces `e` on L and `s * e` on R
+                        // (`s^2 = is_scale_sq`), so total normalized NMR distortion is
+                        // `|e|^2 * (1/T_L + s^2/T_R)` -> `T_eff = 1 / (1/T_L + s^2/T_R)`.
+                        // On centered stereo (`T_L = T_R, s = 1`), this tightens `L_is` by -3.01 dB,
+                        // automatically reinvesting saved Side bits into sharper Mid reconstruction
+                        // while approaching `T_L` on left-panned and `T_R/s^2` on right-panned bands.
+                        const is_scale_sq: f64 = @exp2(-0.5 * @as(f64, @floatFromInt(is_pos)));
+                        const inv_is_thr: f64 = (1.0 / @as(f64, thr_l)) + (is_scale_sq / @as(f64, thr_r));
+                        const is_thr_l: f32 = @max(@as(f32, @floatCast(1.0 / inv_is_thr)), min_threshold);
+                        left_thr[idx] = is_thr_l;
+                        right_thr[idx] = 1.0;
 
-                    const c_lr = bandPeBits(stats.e_l, thr_l_eff, n_lines) + bandPeBits(stats.e_r, thr_r_eff, n_lines);
-                    const c_is = bandPeBits(stats.e_l, @max(is_thr_l * thr_scale, min_threshold), n_lines);
-                    band_cost_lr[idx] = c_lr;
-                    band_cost_is[idx] = c_is;
-                    total_is_lr += c_lr;
+                        const c_lr = bandPeBits(stats.e_l, thr_l_eff, n_lines) + bandPeBits(stats.e_r, thr_r_eff, n_lines);
+                        const c_is = bandPeBits(stats.e_l, @max(is_thr_l * thr_scale, min_threshold), n_lines);
+                        band_cost_lr[idx] = c_lr;
+                        band_cost_is[idx] = c_is;
+                        total_is_lr += c_lr;
 
-                    right_ch.codebooks[idx] = if (in_phase) 15 else 14;
-                    right_ch.intensity_positions[idx] = @intCast(is_pos);
-                    ms_flags[idx] = 0;
-                    is_used[idx] = true;
-                    if (b < max_grid_bands) next_is_active[b] = true;
-                    any_is = true;
-                    continue;
+                        right_ch.codebooks[idx] = if (in_phase) 15 else 14;
+                        right_ch.intensity_positions[idx] = @intCast(is_pos);
+                        ms_flags[idx] = 0;
+                        is_used[idx] = true;
+                        if (b < max_grid_bands) next_is_active[b] = true;
+                        any_is = true;
+                        continue;
+                    }
                 }
             }
 
@@ -574,6 +580,29 @@ fn foldIntensityBand(
             const out_f: simd.F32x4 = @floatCast(out_d);
             left_spec[base + k ..][0..4].* = out_f;
             right_spec[base + k ..][0..4].* = @splat(0.0);
+        }
+    }
+}
+
+/// Enforces strict ISO/IEC 14496-3 Intensity Stereo position bounds (`[-100, +100]`
+/// and differential `delta in [-60, +60]` from implicit initial `prev_is = 0`) across
+/// all surviving `cb == 14 / 15` bands after band zeroing or orphan pruning.
+pub fn clampChannelIntensityPositions(ch: *frame.ChannelStream, num_groups: usize) void {
+    const bands: usize = ch.max_sfb;
+    var prev_is: i32 = 0;
+    for (0..num_groups) |g| {
+        for (0..bands) |b| {
+            const idx = g * bands + b;
+            const cb = ch.codebooks[idx];
+            if (cb == 14 or cb == 15) {
+                const pos = std.math.clamp(
+                    @as(i32, ch.intensity_positions[idx]),
+                    @max(-100, prev_is - is_max_delta),
+                    @min(100, prev_is + is_max_delta),
+                );
+                ch.intensity_positions[idx] = @intCast(pos);
+                prev_is = pos;
+            }
         }
     }
 }
@@ -1018,6 +1047,13 @@ test "Intensity Stereo triggers at <= 48 kbps/ch above 6 kHz, matches ISO §4.6.
             const cb = right_ch.codebooks[b];
 
             if (!above_6k) {
+                try std.testing.expect(cb != 14 and cb != 15);
+                continue;
+            }
+
+            // Band 36 has an extreme -106 IS-position jump from band 35 (+66 -> -40):
+            // clamping would introduce a > 6 dB panning error, so IS must reject it and fall back.
+            if (b == 36) {
                 try std.testing.expect(cb != 14 and cb != 15);
                 continue;
             }
@@ -1564,5 +1600,75 @@ test "unconditional HF intensity stereo uses harmonic-sum threshold and stable p
         var rc: frame.ChannelStream = .{};
         _ = applyJointStereo(&l, &r, &tl, &tr, &lc, &rc, long_tbl.offsets, max_sfb, 48_000, 64_000, 1.0);
         try std.testing.expect(rc.codebooks[b_uncond] != 14 and rc.codebooks[b_uncond] != 15);
+    }
+}
+
+test "IS symmetric panning guard, clamp-error rejection, DPCM reclamping, and low-SR normalization" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48_000);
+    const max_sfb: u8 = 42;
+    const b_hard_left: usize = 36; // >= 8.5 kHz at 48 kHz
+    const b_centered: usize = 37;
+
+    // 1. Hard-left HF band (E_L >> 32 * E_R) must NOT enter unconditional IS and must NOT
+    //    drag `prev_is` up to attenuate an adjacent centered band.
+    {
+        var l: [1024]f32 = @splat(0.0);
+        var r: [1024]f32 = @splat(0.0);
+        var tl: [frame.max_grouped_sfb]f32 = @splat(10.0);
+        var tr: [frame.max_grouped_sfb]f32 = @splat(10.0);
+
+        for (long_tbl.offsets[b_hard_left]..long_tbl.offsets[b_hard_left + 1]) |k| {
+            const s = 4000.0 * @sin(@as(f32, @floatFromInt(k)) * 0.23);
+            l[k] = s;
+            r[k] = 0.001 * s; // E_L / E_R = 1e6 -> raw_pos ~ +40 (> 32x imbalance)
+        }
+        for (long_tbl.offsets[b_centered]..long_tbl.offsets[b_centered + 1]) |k| {
+            const s = 4000.0 * @sin(@as(f32, @floatFromInt(k)) * 0.31);
+            l[k] = s;
+            r[k] = s; // Centered: raw_pos = 0
+        }
+
+        var lc: frame.ChannelStream = .{};
+        var rc: frame.ChannelStream = .{};
+        _ = applyJointStereo(&l, &r, &tl, &tr, &lc, &rc, long_tbl.offsets, max_sfb, 48_000, 40_000, 1.0);
+        try std.testing.expectEqual(@as(u4, 15), rc.codebooks[b_centered]);
+        try std.testing.expectEqual(@as(i16, 0), rc.intensity_positions[b_centered]);
+    }
+
+    // 2. clampChannelIntensityPositions repairs |delta| > 60 and [-100, +100] bounds.
+    {
+        var ch: frame.ChannelStream = .{};
+        ch.max_sfb = max_sfb;
+        ch.codebooks[36] = 15;
+        ch.intensity_positions[36] = 100; // Orphaned predecessor removed: delta +100 -> clamped to +60
+        ch.codebooks[37] = 15;
+        ch.intensity_positions[37] = -80; // delta -140 from +60 -> clamped to 0
+        clampChannelIntensityPositions(&ch, 1);
+        try std.testing.expectEqual(@as(i16, 60), ch.intensity_positions[36]);
+        try std.testing.expectEqual(@as(i16, 0), ch.intensity_positions[37]);
+        _ = frame.countScalefactorDataBits(&ch, 1);
+    }
+
+    // 3. Low sample rate (16 kHz) at 32 kbps/ch normalizes above is_max_bitrate_per_ch_bps (no IS).
+    {
+        const tbl_16 = sfb.longTableForRate(16_000);
+        const max_sfb_16: u8 = @intCast(tbl_16.num_sfb);
+        const b_hf: usize = max_sfb_16 - 2; // > 6 kHz at 16 kHz
+        var l: [1024]f32 = @splat(0.0);
+        var r: [1024]f32 = @splat(0.0);
+        var tl: [frame.max_grouped_sfb]f32 = @splat(10.0);
+        var tr: [frame.max_grouped_sfb]f32 = @splat(10.0);
+        for (tbl_16.offsets[b_hf]..tbl_16.offsets[b_hf + 1]) |k| {
+            const s = 4000.0 * @sin(@as(f32, @floatFromInt(k)) * 0.29);
+            l[k] = s;
+            r[k] = s;
+        }
+        var lc: frame.ChannelStream = .{};
+        var rc: frame.ChannelStream = .{};
+        _ = applyJointStereo(&l, &r, &tl, &tr, &lc, &rc, tbl_16.offsets, max_sfb_16, 16_000, 32_000, 1.0);
+        for (0..max_sfb_16) |b| {
+            try std.testing.expect(rc.codebooks[b] != 14 and rc.codebooks[b] != 15);
+        }
     }
 }

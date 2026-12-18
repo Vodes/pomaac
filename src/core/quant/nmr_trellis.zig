@@ -1102,6 +1102,7 @@ fn nmrCommitChannel(
             // Under MSE quantization, deadzone shrinkage at low SNR makes `cur_r < orig_e`,
             // causing audible HF dulling/droop. Stepping `sf += 1` (up to 2 steps, +1.5 dB/step)
             // restores band loudness toward `orig_e` while keeping distortion tightly bounded.
+            const dist_limit = @max(cur_d * 1.25, scratch.band_thr_real[idx] * 1.25);
             var cur_sf_rms = sf;
             var cur_d_rms = cur_d;
             var cur_r_rms = cur_r;
@@ -1119,8 +1120,12 @@ fn nmrCommitChannel(
                 if (nxt_r > 1.15 * orig_e) break;
                 const nxt_dist = @max(0.0, orig_e - alpha * cur_tc_rms + nxt_r);
                 const d_bits = sfDeltaBitDiff(nonzero_sfs[0..nonzero_count], k, cur_sf_rms, cand_sf);
-                const max_d_bits: i32 = if (cur_r_rms < 0.65 * orig_e) 3 else 2;
-                const dist_limit = @max(cur_d_rms * 1.22, scratch.band_thr_real[idx] * 1.25);
+                const max_d_bits: i32 = if (lam > 24.0)
+                    0
+                else if (cur_r_rms < 0.65 * orig_e)
+                    3
+                else
+                    2;
                 if (d_bits <= max_d_bits and nxt_dist <= dist_limit) {
                     cur_sf_rms = cand_sf;
                     cur_d_rms = nxt_dist;
@@ -1310,6 +1315,7 @@ fn nudgeIsolatedSections(
             const count = width * g_len;
 
             var q_old: [256]i16 = undefined;
+            std.debug.assert(count <= q_old.len);
             for (0..g_len) |w| {
                 const base = (win_base + w) * 128;
                 @memcpy(q_old[w * width .. (w + 1) * width], ch.quantized[base + start .. base + end]);
@@ -1361,7 +1367,13 @@ fn nudgeIsolatedSections(
                     const inv_gain = quant_tables.inv_gain_pow34_table[cand_sf_u8];
                     const scaled_peak = scratch.band_peak_pow34[idx] * inv_gain;
                     if (scaled_peak + quant_tables.mse_magic_zero < 1.0) break;
-                    if (scaled_peak + quant_tables.mse_magic_34 >= max_target_f) continue;
+                    const target_magic: f32 = switch (target_lav) {
+                        1 => quant_tables.mse_magic_one,
+                        2 => quant_tables.mse_magic_two,
+                        4 => quant_tables.mse_magic_34,
+                        else => quant_tables.mse_magic_hi,
+                    };
+                    if (scaled_peak + target_magic >= max_target_f) continue;
 
                     const gain = quant_tables.gain_table[cand_sf_u8];
                     const gain8: simd.F32x8 = @splat(gain);
@@ -1551,7 +1563,7 @@ fn refinePostSectionTupleRdo(
                                             cur_r -= dre;
                                             cur_d = @max(0.0, cur_d + dd);
                                             if (mag == 1) nz_in_band -= 1;
-                                            if (mag == 2 or mag == 3 or mag == 5 or mag == 8 or mag == 13 or mag == 16) {
+                                            if (mag == 2) {
                                                 crossed_cb_boundary = true;
                                             }
                                         }
@@ -1599,7 +1611,7 @@ fn refinePostSectionTupleRdo(
                                             cur_r -= dre;
                                             cur_d = @max(0.0, cur_d + dd);
                                             if (mag == 1) nz_in_band -= 1;
-                                            if (mag == 2 or mag == 3 or mag == 5 or mag == 8 or mag == 13 or mag == 16) {
+                                            if (mag == 3 or mag == 5 or mag == 8 or mag == 13) {
                                                 crossed_cb_boundary = true;
                                             }
                                         }
@@ -1786,8 +1798,9 @@ fn runWideCoarseFallback(
             nmrChainRepair(slot, sc, wide_step);
         }
     }
-    const actual_overhead = total_bits -| trellis_bits;
-    const new_target = upper -| (actual_overhead + 16);
+    const actual_delta: i32 = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(trellis_bits));
+    const new_target_i: i32 = @as(i32, @intCast(upper)) - actual_delta - 16;
+    const new_target: u32 = if (new_target_i > 0) @intCast(new_target_i) else 0;
     const lam_hi = @max(hi_base * 1000.0, lam_in * 1000.0);
     const res = nmrSolveSlotsBits(active_slots, scratches, wide_step, new_target, lam_in, lam_hi, 10, 12);
     return nmrCommitAll(channels, inputs, scratches, include_ics_info, active_slots, wide_step, fixed_overhead_bits, res.lam, null);
@@ -1868,6 +1881,7 @@ fn applyRdoPns(
         for (0..n_groups) |g| {
             for (1..bands) |b| {
                 const bi = g * bands + b;
+                if (channels[cr].codebooks[bi] == 14 or channels[cr].codebooks[bi] == 15) continue;
                 if (!info_l.can_pns[bi] or !info_r.can_pns[bi]) {
                     pns_ctx.state.run_on[gch_l][grid][bi] = 0;
                     pns_ctx.state.run_on[gch_r][grid][bi] = 0;
@@ -2718,7 +2732,8 @@ test "refinePostSectionTupleRdo steps down borderline CB-11 escape cliff and kee
     const bits_after = huffman.spectralBandBits(11, ch.quantized[0..4]).?;
 
     try std.testing.expect(rdo_res.bits_saved >= 2);
-    try std.testing.expect(rdo_res.crossed_cb_boundary);
+    // Stepping 16 -> 15 saves escape bits inside CB-11 without unlocking a narrower codebook (CB-9/10 LAV = 12).
+    try std.testing.expect(!rdo_res.crossed_cb_boundary);
     try std.testing.expectEqual(@as(i16, 15), ch.quantized[0]);
     try std.testing.expectEqual(bits_before - bits_after, rdo_res.bits_saved);
 }
