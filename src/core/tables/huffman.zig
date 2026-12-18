@@ -583,6 +583,65 @@ pub fn spectralBandBitsSigned5Offset(d: []const u8) u32 {
     return bits;
 }
 
+/// Exact bit cost of a single 4-tuple `(v0, v1, v2, v3)` under codebook `cb` (`1..4`).
+pub inline fn quadBits(cb: u4, v0: i16, v1: i16, v2: i16, v3: i16) u32 {
+    return switch (cb) {
+        1, 2 => blk: {
+            const lens = if (cb == 1) &lengths_1 else &lengths_2;
+            const d0: usize = @intCast(@as(i32, v0) + 1);
+            const d1: usize = @intCast(@as(i32, v1) + 1);
+            const d2: usize = @intCast(@as(i32, v2) + 1);
+            const d3: usize = @intCast(@as(i32, v3) + 1);
+            break :blk lens[((d0 * 3 + d1) * 3 + d2) * 3 + d3];
+        },
+        3, 4 => blk: {
+            const lens = if (cb == 3) &lengths_3_with_signs else &lengths_4_with_signs;
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            const a2: usize = @abs(v2);
+            const a3: usize = @abs(v3);
+            break :blk lens[((a0 * 3 + a1) * 3 + a2) * 3 + a3];
+        },
+        else => unreachable,
+    };
+}
+
+/// Exact bit cost of a single 2-tuple `(v0, v1)` under codebook `cb` (`5..11`),
+/// including sign bits and codebook-11 escape words.
+pub inline fn pairBits(cb: u4, v0: i16, v1: i16) u32 {
+    return switch (cb) {
+        5, 6 => blk: {
+            const lens = if (cb == 5) &lengths_5 else &lengths_6;
+            const d0: usize = @intCast(@as(i32, v0) + 4);
+            const d1: usize = @intCast(@as(i32, v1) + 4);
+            break :blk lens[d0 * 9 + d1];
+        },
+        7, 8 => blk: {
+            const lens = if (cb == 7) &lengths_7_with_signs else &lengths_8_with_signs;
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            break :blk lens[(a0 << 3) | a1];
+        },
+        9, 10 => blk: {
+            const lens = if (cb == 9) &lengths_9_with_signs else &lengths_10_with_signs;
+            const a0: usize = @abs(v0);
+            const a1: usize = @abs(v1);
+            break :blk lens[a0 * 13 + a1];
+        },
+        11 => blk: {
+            const a0: u32 = @abs(v0);
+            const a1: u32 = @abs(v1);
+            const s0: usize = @min(a0, 16);
+            const s1: usize = @min(a1, 16);
+            var bits: u32 = lengths_11_with_signs[s0 * 17 + s1];
+            if (a0 >= 16) bits += escapeBits(a0);
+            if (a1 >= 16) bits += escapeBits(a1);
+            break :blk bits;
+        },
+        else => unreachable,
+    };
+}
+
 /// Returns the exact bit cost of encoding `values` with spectral `codebook` (0..11).
 /// Returns `null` if any coefficient exceeds the codebook's representable range.
 pub fn spectralBandBits(codebook: u4, values: []const i16) ?u32 {
@@ -977,6 +1036,19 @@ test "spectralBandBits matches exact BitWriter emitted bit count across all code
         var bw = bit_writer.BitWriter.init(&buf);
         try writeSpectralBand(&bw, tc.cb, &tc.vals);
         try std.testing.expectEqual(@as(usize, expected), bw.totalBitsWritten());
+
+        // Verify per-tuple helpers match `spectralBandBits` exactly.
+        var tuple_sum: u32 = 0;
+        if (tc.cb <= 4) {
+            tuple_sum += quadBits(tc.cb, tc.vals[0], tc.vals[1], tc.vals[2], tc.vals[3]);
+            tuple_sum += quadBits(tc.cb, tc.vals[4], tc.vals[5], tc.vals[6], tc.vals[7]);
+        } else {
+            var i: usize = 0;
+            while (i < tc.vals.len) : (i += 2) {
+                tuple_sum += pairBits(tc.cb, tc.vals[i], tc.vals[i + 1]);
+            }
+        }
+        try std.testing.expectEqual(expected, tuple_sum);
     }
 
     // Verify range rejection for out-of-range codebooks.

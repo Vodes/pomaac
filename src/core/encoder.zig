@@ -713,6 +713,7 @@ pub const Encoder = struct {
                     if (self.cfg.fast) null else &self.workspace.mdst_spec[l.ch],
                     long_tbl.offsets,
                     self.lfe_max_sfb,
+                    .{},
                     &self.workspace.thresholds[l.ch],
                 );
                 return .{ .pe = pe, .is_short = false };
@@ -811,12 +812,21 @@ pub const Encoder = struct {
                         );
                     }
                 } else {
+                    const tone_l: psy.block_switch.ToneInfo = .{
+                        .toneishness = self.block_switcher.last_toneishness[p.left],
+                        .freq_hz = self.block_switcher.last_tone_freq_hz[p.left],
+                    };
+                    const tone_r: psy.block_switch.ToneInfo = .{
+                        .toneishness = self.block_switcher.last_toneishness[p.right],
+                        .freq_hz = self.block_switcher.last_tone_freq_hz[p.right],
+                    };
                     const pe_l = self.psy_model.analyzeLong(
                         p.left,
                         &self.workspace.mdct_spec[p.left],
                         mdst_l,
                         long_tbl.offsets,
                         policy.long_max_sfb,
+                        tone_l,
                         &self.workspace.thresholds[p.left],
                     );
                     const pe_r = self.psy_model.analyzeLong(
@@ -825,6 +835,7 @@ pub const Encoder = struct {
                         mdst_r,
                         long_tbl.offsets,
                         policy.long_max_sfb,
+                        tone_r,
                         &self.workspace.thresholds[p.right],
                     );
                     pair_pe = pe_l + pe_r;
@@ -1480,12 +1491,17 @@ pub const Encoder = struct {
                 &self.workspace.thresholds[c],
             );
         } else {
+            const tone: psy.block_switch.ToneInfo = .{
+                .toneishness = self.block_switcher.last_toneishness[c],
+                .freq_hz = self.block_switcher.last_tone_freq_hz[c],
+            };
             return self.psy_model.analyzeLong(
                 c,
                 &self.workspace.mdct_spec[c],
                 mdst,
                 long_offsets,
                 policy.long_max_sfb,
+                tone,
                 &self.workspace.thresholds[c],
             );
         }

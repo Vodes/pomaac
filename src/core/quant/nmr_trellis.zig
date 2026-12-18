@@ -1183,7 +1183,45 @@ fn nmrCommitChannel(
         had_nonzero[idx] = true;
     }
 
-    const sect_res = sections.optimizeChannelSections(ch, input.swb_offsets, false);
+    var sect_res = sections.optimizeChannelSections(ch, input.swb_offsets, false);
+    if (nonzero_count > 0 and lam > 0.0 and std.math.isFinite(lam)) {
+        const nudge_res = nudgeIsolatedSections(
+            ch,
+            input,
+            scratch,
+            wg,
+            max_sfb,
+            nonzero_indices[0..nonzero_count],
+            nonzero_sfs[0..nonzero_count],
+            nonzero_dist[0..nonzero_count],
+            nonzero_recon_e[0..nonzero_count],
+            &had_nonzero,
+            lam,
+        );
+        if (nudge_res.first_sf_changed) {
+            ch.global_gain = @intCast(nonzero_sfs[0]);
+            if (slot.has_pns) {
+                pns.clampChannelNoiseEnergies(ch, wg.count);
+            }
+        }
+        const tuple_res = refinePostSectionTupleRdo(
+            ch,
+            input,
+            scratch,
+            wg,
+            max_sfb,
+            nonzero_indices[0..nonzero_count],
+            nonzero_sfs[0..nonzero_count],
+            nonzero_dist[0..nonzero_count],
+            nonzero_recon_e[0..nonzero_count],
+            lam,
+        );
+        if (nudge_res.modified or tuple_res.crossed_cb_boundary) {
+            sect_res = sections.optimizeChannelSections(ch, input.swb_offsets, false);
+        } else {
+            sect_res.spectral_bits -= tuple_res.bits_saved;
+        }
+    }
     quantizer.syncMergedZeroScalefactors(ch, &had_nonzero, wg.count);
 
     const total_bits = frame.countChannelStreamBitsWithSections(
@@ -1194,6 +1232,391 @@ fn nmrCommitChannel(
     );
     std.debug.assert(total_bits == frame.countChannelStreamBits(ch, input.swb_offsets, include_ics_info));
     return total_bits;
+}
+
+inline fn sectionHeaderBits(run_len: usize, is_short: bool) i32 {
+    if (run_len == 0) return 0;
+    const esc_bits: i32 = if (is_short) 3 else 5;
+    const esc_val: usize = if (is_short) 7 else 31;
+    return 4 + esc_bits + @as(i32, @intCast(run_len / esc_val)) * esc_bits;
+}
+
+/// Post-section-DP isolated 1-band section merger:
+/// When a single nonzero band sits between neighbors coded with a narrower codebook
+/// (`1..10`), nudging its scalefactor upward by `+1..+4` steps can bring its peak inside
+/// the neighbor's LAV and eliminate 1–2 section headers (9–18 bits long / 7–14 bits short).
+/// Accepted strictly under the trellis Lagrangian (`delta_dist * inv_thr_eff < lam * net_saved_bits`)
+/// with RMS loudness and distortion-jump guards.
+fn nudgeIsolatedSections(
+    ch: *frame.ChannelStream,
+    input: ChannelQuantInput,
+    scratch: *const ChannelQuantScratch,
+    wg: frame.WindowGroups,
+    max_sfb: usize,
+    nonzero_indices: []const usize,
+    nonzero_sfs: []i32,
+    nonzero_dist: []f32,
+    nonzero_recon_e: []f32,
+    had_nonzero: *const [max_grouped_sfb]bool,
+    lam: f32,
+) struct { modified: bool, first_sf_changed: bool } {
+    var idx_to_nz: [max_grouped_sfb]i16 = @splat(-1);
+    for (nonzero_indices, 0..) |idx, k| {
+        idx_to_nz[idx] = @intCast(k);
+    }
+
+    const is_short = ch.isShort();
+    const single_hdr = sectionHeaderBits(1, is_short);
+    var modified = false;
+    var first_sf_changed = false;
+
+    var win_base: usize = 0;
+    for (wg.slice(), 0..) |g_len_u8, g| {
+        const g_len: usize = g_len_u8;
+        const cb_base = g * max_sfb;
+        for (0..max_sfb) |b| {
+            const idx = cb_base + b;
+            if (!had_nonzero[idx]) continue;
+            const cb = ch.codebooks[idx];
+            if (cb < 1 or cb > 11) continue;
+
+            const prev_cb: u4 = if (b > 0) ch.codebooks[idx - 1] else 0;
+            const next_cb: u4 = if (b + 1 < max_sfb) ch.codebooks[idx + 1] else 0;
+            if (cb == prev_cb or cb == next_cb) continue;
+
+            var cand_cbs: [2]u4 = .{ 0, 0 };
+            var n_cand_cb: usize = 0;
+            if (prev_cb >= 1 and prev_cb <= 10 and prev_cb < cb) {
+                cand_cbs[n_cand_cb] = prev_cb;
+                n_cand_cb += 1;
+            }
+            if (next_cb >= 1 and next_cb <= 10 and next_cb < cb and next_cb != prev_cb) {
+                cand_cbs[n_cand_cb] = next_cb;
+                n_cand_cb += 1;
+            }
+            if (n_cand_cb == 0) continue;
+
+            const k_signed = idx_to_nz[idx];
+            if (k_signed < 0) continue;
+            const k: usize = @intCast(k_signed);
+
+            const cur_sf = nonzero_sfs[k];
+            const cur_d = nonzero_dist[k];
+            const orig_e = scratch.band_energy[idx];
+            const inv_thr_eff = 1.0 / @max(scratch.band_thr_eff[idx], 1e-12);
+            const start: usize = input.swb_offsets[b];
+            const end: usize = input.swb_offsets[b + 1];
+            const width = end - start;
+            const count = width * g_len;
+
+            var q_old: [256]i16 = undefined;
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
+                @memcpy(q_old[w * width .. (w + 1) * width], ch.quantized[base + start .. base + end]);
+            }
+            const old_spec_bits: i32 = @intCast(huffman.spectralBandBits(cb, q_old[0..count]) orelse continue);
+
+            var best_gain: f32 = 0.0;
+            var best_sf: i32 = cur_sf;
+            var best_cb: u4 = cb;
+            var best_dist: f32 = cur_d;
+            var best_re: f32 = nonzero_recon_e[k];
+            var best_q: [256]i16 = undefined;
+            var found = false;
+
+            for (cand_cbs[0..n_cand_cb]) |target_cb| {
+                const target_lav: i16 = @intCast(huffman.codebook_meta[target_cb].largest_abs_value);
+                if (target_lav == 0) continue;
+
+                var len_l: usize = 0;
+                if (prev_cb == target_cb) {
+                    var p = b;
+                    while (p > 0 and ch.codebooks[cb_base + p - 1] == target_cb) : (p -= 1) {
+                        len_l += 1;
+                    }
+                }
+                var len_r: usize = 0;
+                if (next_cb == target_cb) {
+                    var p = b + 1;
+                    while (p < max_sfb and ch.codebooks[cb_base + p] == target_cb) : (p += 1) {
+                        len_r += 1;
+                    }
+                }
+                const old_hdr = sectionHeaderBits(len_l, is_short) + single_hdr + sectionHeaderBits(len_r, is_short);
+                const new_hdr = sectionHeaderBits(len_l + 1 + len_r, is_short);
+                const hdr_saved = old_hdr - new_hdr;
+                if (hdr_saved <= 0) continue;
+
+                // Find the smallest `sf` increase (`+1..+4`) that brings the band peak within `target_lav`.
+                const max_target_f: f32 = @floatFromInt(target_lav + 1);
+                var step_sf: i32 = 1;
+                while (step_sf <= 4) : (step_sf += 1) {
+                    const cand_sf = cur_sf + step_sf;
+                    if (cand_sf > 255) break;
+                    const ok_prev = (k == 0) or (@abs(cand_sf - nonzero_sfs[k - 1]) <= 60);
+                    const ok_next = (k + 1 == nonzero_sfs.len) or (@abs(nonzero_sfs[k + 1] - cand_sf) <= 60);
+                    if (!ok_prev or !ok_next) continue;
+
+                    const cand_sf_u8: u8 = @intCast(cand_sf);
+                    const inv_gain = quant_tables.inv_gain_pow34_table[cand_sf_u8];
+                    const scaled_peak = scratch.band_peak_pow34[idx] * inv_gain;
+                    if (scaled_peak + quant_tables.mse_magic_zero < 1.0) break;
+                    if (scaled_peak + quant_tables.mse_magic_34 >= max_target_f) continue;
+
+                    const gain = quant_tables.gain_table[cand_sf_u8];
+                    const gain8: simd.F32x8 = @splat(gain);
+                    const gain4: simd.F32x4 = @splat(gain);
+                    var q_cand: [256]i16 = undefined;
+                    var dist_v8: simd.F32x8 = @splat(0.0);
+                    var dist_v4: simd.F32x4 = @splat(0.0);
+                    var re_v8: simd.F32x8 = @splat(0.0);
+                    var re_v4: simd.F32x4 = @splat(0.0);
+                    var max_mag8: @Vector(8, i16) = @splat(0);
+                    var max_mag4: @Vector(4, i16) = @splat(0);
+
+                    for (0..g_len) |w| {
+                        const base = (win_base + w) * 128;
+                        const row = w * width;
+                        var pos: usize = 0;
+                        while (pos + 8 <= width) : (pos += 8) {
+                            const line = base + start + pos;
+                            const res = quantizer.quantizeVec(8, true, scratch.abs_pow34[line..][0..8].*, scratch.neg_mask[line..][0..8].*, inv_gain);
+                            q_cand[row + pos ..][0..8].* = res.q;
+                            max_mag8 = @max(max_mag8, res.mag);
+                            const mag_arr: [8]i16 = res.mag;
+                            var p43_arr: [8]f32 = undefined;
+                            inline for (0..8) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
+                            const recon = @as(simd.F32x8, p43_arr) * gain8;
+                            const d = scratch.abs_spec[line..][0..8].* - recon;
+                            dist_v8 = simd.mulAdd(simd.F32x8, d, d, dist_v8);
+                            re_v8 = simd.mulAdd(simd.F32x8, recon, recon, re_v8);
+                        }
+                        if (pos + 4 <= width) {
+                            const line = base + start + pos;
+                            const res = quantizer.quantizeVec(4, true, scratch.abs_pow34[line..][0..4].*, scratch.neg_mask[line..][0..4].*, inv_gain);
+                            q_cand[row + pos ..][0..4].* = res.q;
+                            max_mag4 = @max(max_mag4, res.mag);
+                            const mag_arr: [4]i16 = res.mag;
+                            var p43_arr: [4]f32 = undefined;
+                            inline for (0..4) |j| p43_arr[j] = quant_tables.pow43_table[@intCast(mag_arr[j])];
+                            const recon = @as(simd.F32x4, p43_arr) * gain4;
+                            const d = scratch.abs_spec[line..][0..4].* - recon;
+                            dist_v4 = simd.mulAdd(simd.F32x4, d, d, dist_v4);
+                            re_v4 = simd.mulAdd(simd.F32x4, recon, recon, re_v4);
+                        }
+                    }
+
+                    const new_max_abs = @max(@reduce(.Max, max_mag8), @reduce(.Max, max_mag4));
+                    if (new_max_abs <= 0) break;
+                    if (new_max_abs > target_lav) continue;
+
+                    const new_re: f32 = @reduce(.Add, re_v8) + @reduce(.Add, re_v4);
+                    if (orig_e > 0.0 and new_re < 0.84 * orig_e) break;
+
+                    const new_dist: f32 = @reduce(.Add, dist_v8) + @reduce(.Add, dist_v4);
+                    const dist_limit = @max(cur_d * 1.25, scratch.band_thr_real[idx] * 0.90);
+                    if (new_dist > dist_limit) break;
+
+                    const new_spec_bits: i32 = @intCast(huffman.spectralBandBits(target_cb, q_cand[0..count]) orelse break);
+                    const delta_sf_bits = sfDeltaBitDiff(nonzero_sfs, k, cur_sf, cand_sf);
+                    const net_saved = old_spec_bits - new_spec_bits - delta_sf_bits + hdr_saved;
+                    if (net_saved > 0) {
+                        const delta_d = new_dist - cur_d;
+                        const rd_gain = lam * @as(f32, @floatFromInt(net_saved)) - delta_d * inv_thr_eff;
+                        if (rd_gain > best_gain) {
+                            best_gain = rd_gain;
+                            best_sf = cand_sf;
+                            best_cb = target_cb;
+                            best_dist = new_dist;
+                            best_re = new_re;
+                            @memcpy(best_q[0..count], q_cand[0..count]);
+                            found = true;
+                        }
+                    }
+                    // The smallest feasible `cand_sf` has the lowest distortion for this `target_cb`.
+                    break;
+                }
+            }
+
+            if (found) {
+                for (0..g_len) |w| {
+                    const base = (win_base + w) * 128;
+                    @memcpy(ch.quantized[base + start .. base + end], best_q[w * width .. (w + 1) * width]);
+                }
+                ch.scalefactors[idx] = @intCast(best_sf);
+                ch.codebooks[idx] = best_cb;
+                nonzero_sfs[k] = best_sf;
+                nonzero_dist[k] = best_dist;
+                nonzero_recon_e[k] = best_re;
+                modified = true;
+                if (k == 0) first_sf_changed = true;
+            }
+        }
+        win_base += g_len;
+    }
+
+    return .{ .modified = modified, .first_sf_changed = first_sf_changed };
+}
+
+/// Post-section exact tuple-level `|q| -> |q| - 1` RDO pass across all active bands
+/// (`cb 1..11`) using each band's assigned Huffman codebook.
+/// Steps down borderline coefficients (including CB-11 escape boundaries like `16->15`,
+/// `32->31`, `64->63`) strictly when `delta_dist * inv_thr_eff < lam * bits_saved`,
+/// while guarding band RMS loudness (`>= 0.88 * orig_e`) and keeping every nonzero band active.
+fn refinePostSectionTupleRdo(
+    ch: *frame.ChannelStream,
+    input: ChannelQuantInput,
+    scratch: *const ChannelQuantScratch,
+    wg: frame.WindowGroups,
+    max_sfb: usize,
+    nonzero_indices: []const usize,
+    nonzero_sfs: []const i32,
+    nonzero_dist: []f32,
+    nonzero_recon_e: []f32,
+    lam: f32,
+) struct { bits_saved: u32, crossed_cb_boundary: bool } {
+    var total_bits_saved: u32 = 0;
+    var crossed_cb_boundary = false;
+
+    for (nonzero_indices, 0..) |idx, k| {
+        const cb = ch.codebooks[idx];
+        if (cb < 1 or cb > 11) continue;
+
+        const orig_e = scratch.band_energy[idx];
+        var cur_r = nonzero_recon_e[k];
+        const min_recon_e = 0.88 * orig_e;
+        if (orig_e > 0.0 and cur_r <= min_recon_e) continue;
+
+        const g = idx / max_sfb;
+        const b = idx % max_sfb;
+        const win_base = wg.winBase(g);
+        const g_len: usize = wg.lengths[g];
+        const start: usize = input.swb_offsets[b];
+        const end: usize = input.swb_offsets[b + 1];
+
+        var nz_in_band: usize = 0;
+        for (0..g_len) |w| {
+            const base = (win_base + w) * 128;
+            for (ch.quantized[base + start .. base + end]) |v| {
+                if (v != 0) nz_in_band += 1;
+            }
+        }
+        if (nz_in_band == 0) continue;
+
+        const gain = quant_tables.gain_table[@intCast(nonzero_sfs[k])];
+        const inv_thr_eff = 1.0 / @max(scratch.band_thr_eff[idx], 1e-12);
+        var cur_d = nonzero_dist[k];
+        // Tight per-band distortion ceiling (+0.33 dB max, or <= 0.75 * masking threshold)
+        // and strict RD slope (0.70 * lam): harvests borderline and escape-cliff bit savings
+        // without shifting the TVBR quality floor.
+        const dist_limit = @max(cur_d * 1.08, scratch.band_thr_real[idx] * 0.75);
+        const eff_lam = lam * 0.70;
+
+        if (cb <= 4) {
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
+                var pos: usize = start;
+                while (pos < end) : (pos += 4) {
+                    var q: [4]i16 = ch.quantized[base + pos ..][0..4].*;
+                    if ((q[0] | q[1] | q[2] | q[3]) == 0) continue;
+                    var cur_bits = huffman.quadBits(cb, q[0], q[1], q[2], q[3]);
+                    inline for (0..4) |lane| {
+                        const qv = q[lane];
+                        if (qv != 0) {
+                            const mag: u32 = @abs(qv);
+                            if (mag > 1 or nz_in_band > 1) {
+                                const q_new: i16 = if (qv > 0) qv - 1 else qv + 1;
+                                const cand_bits = huffman.quadBits(
+                                    cb,
+                                    if (lane == 0) q_new else q[0],
+                                    if (lane == 1) q_new else q[1],
+                                    if (lane == 2) q_new else q[2],
+                                    if (lane == 3) q_new else q[3],
+                                );
+                                if (cand_bits < cur_bits) {
+                                    const abs_x = scratch.abs_spec[base + pos + lane];
+                                    const r_old = quant_tables.pow43_table[mag] * gain;
+                                    const r_new = quant_tables.pow43_table[mag - 1] * gain;
+                                    const dre = r_old * r_old - r_new * r_new;
+                                    if (orig_e <= 0.0 or cur_r - dre >= min_recon_e) {
+                                        const d_old = abs_x - r_old;
+                                        const d_new = abs_x - r_new;
+                                        const dd = d_new * d_new - d_old * d_old;
+                                        const saved: f32 = @floatFromInt(cur_bits - cand_bits);
+                                        if (cur_d + dd <= dist_limit and dd * inv_thr_eff < eff_lam * saved) {
+                                            q[lane] = q_new;
+                                            ch.quantized[base + pos + lane] = q_new;
+                                            total_bits_saved += cur_bits - cand_bits;
+                                            cur_bits = cand_bits;
+                                            cur_r -= dre;
+                                            cur_d = @max(0.0, cur_d + dd);
+                                            if (mag == 1) nz_in_band -= 1;
+                                            if (mag == 2 or mag == 3 or mag == 5 or mag == 8 or mag == 13 or mag == 16) {
+                                                crossed_cb_boundary = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (0..g_len) |w| {
+                const base = (win_base + w) * 128;
+                var pos: usize = start;
+                while (pos < end) : (pos += 2) {
+                    var q: [2]i16 = ch.quantized[base + pos ..][0..2].*;
+                    if ((q[0] | q[1]) == 0) continue;
+                    var cur_bits = huffman.pairBits(cb, q[0], q[1]);
+                    inline for (0..2) |lane| {
+                        const qv = q[lane];
+                        if (qv != 0) {
+                            const mag: u32 = @abs(qv);
+                            if (mag > 1 or nz_in_band > 1) {
+                                const q_new: i16 = if (qv > 0) qv - 1 else qv + 1;
+                                const cand_bits = huffman.pairBits(
+                                    cb,
+                                    if (lane == 0) q_new else q[0],
+                                    if (lane == 1) q_new else q[1],
+                                );
+                                if (cand_bits < cur_bits) {
+                                    const abs_x = scratch.abs_spec[base + pos + lane];
+                                    const r_old = quant_tables.pow43_table[mag] * gain;
+                                    const r_new = quant_tables.pow43_table[mag - 1] * gain;
+                                    const dre = r_old * r_old - r_new * r_new;
+                                    if (orig_e <= 0.0 or cur_r - dre >= min_recon_e) {
+                                        const d_old = abs_x - r_old;
+                                        const d_new = abs_x - r_new;
+                                        const dd = d_new * d_new - d_old * d_old;
+                                        const saved: f32 = @floatFromInt(cur_bits - cand_bits);
+                                        if (cur_d + dd <= dist_limit and dd * inv_thr_eff < eff_lam * saved) {
+                                            q[lane] = q_new;
+                                            ch.quantized[base + pos + lane] = q_new;
+                                            total_bits_saved += cur_bits - cand_bits;
+                                            cur_bits = cand_bits;
+                                            cur_r -= dre;
+                                            cur_d = @max(0.0, cur_d + dd);
+                                            if (mag == 1) nz_in_band -= 1;
+                                            if (mag == 2 or mag == 3 or mag == 5 or mag == 8 or mag == 13 or mag == 16) {
+                                                crossed_cb_boundary = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        nonzero_dist[k] = cur_d;
+        nonzero_recon_e[k] = cur_r;
+    }
+
+    return .{ .bits_saved = total_bits_saved, .crossed_cb_boundary = crossed_cb_boundary };
 }
 
 fn sfDeltaBitDiff(nonzero_sfs: []const i32, k: usize, old_sf: i32, new_sf: i32) i32 {
@@ -1732,7 +2155,7 @@ pub fn quantizeChannelsJointNmrWithHints(
     }
 
     const overhead_est: u32 = if (hint.side_bits_hint) |sb_hint| blk: {
-        const min_side: i32 = -64;
+        const min_side: i32 = -@as(i32, @intCast(var_side_heur * 2 + 128));
         const max_side: i32 = @intCast(var_side_heur * 3 + 64);
         const clamped_side = std.math.clamp(sb_hint, min_side, max_side);
         const est_i: i32 = @as(i32, @intCast(known_overhead)) + clamped_side;
@@ -1813,8 +2236,8 @@ pub fn quantizeChannelsJointNmrWithHints(
 
         const lam_pre_cap = lam;
         if (total_bits > max_bits) {
-            const actual_overhead = total_bits -| trellis_bits;
-            const new_target = max_bits -| (actual_overhead + 12);
+            const actual_delta: i32 = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(trellis_bits));
+            const new_target: u32 = @intCast(@max(@as(i32, 0), @as(i32, @intCast(max_bits)) - actual_delta - 12));
             const cap_res = nmrSolveSlotsBits(active_slots, scratches, 1, new_target, lam, lam * 128.0, 6, 8);
             lam = cap_res.lam;
             trellis_bits = cap_res.trellis_bits;
@@ -1986,11 +2409,20 @@ pub fn quantizeChannelsJointNmrWithHints(
     }
 
     // PASS 2: Fine grid refinement (`step = 1`, contiguous coverage of `cstep`).
+    // When Pass 1's coarse `cstep` grid undershoots `target_trellis_bits`, widen `down_reach`
+    // to `cstep - 1` so Pass 2 can recover the full `[coarse_sf - (cstep - 1), coarse_sf]` gap.
+    const pass2_down_reach: u8 = if (solve_mode == .target_bits and trellis_bits + 64 < target_trellis_bits)
+        cstep - 1
+    else if (cstep > 6)
+        4
+    else
+        3;
     const Pass2Refiner = struct {
         active_slots: []NmrSlot,
         inputs: []const ChannelQuantInput,
         scratches: []ChannelQuantScratch,
         cstep: u8,
+        down_reach: u8,
 
         fn run(self: *@This(), c: usize, _: usize) void {
             const slot = &self.active_slots[c];
@@ -2007,7 +2439,7 @@ pub fn quantizeChannelsJointNmrWithHints(
 
                 const min_sf = sc.band_min_sf[bi];
                 const max_nz_sf: u8 = @intCast(@min(sc.band_zero_sf[bi] - 1, 255));
-                const down_reach: u8 = if (step_c > 6) 4 else 3;
+                const down_reach: u8 = self.down_reach;
                 const flo: u8 = @max(min_sf, coarse_sf -| down_reach);
                 const up_reach: u32 = if (c_idx + 1 >= slot.bnc[b])
                     @as(u32, step_c - 1)
@@ -2048,6 +2480,7 @@ pub fn quantizeChannelsJointNmrWithHints(
         .inputs = inputs,
         .scratches = scratches,
         .cstep = cstep,
+        .down_reach = pass2_down_reach,
     };
     if (hint.channel_pool) |cp| {
         cp.parallelFor(active_slots.len, &p2_ctx, Pass2Refiner.run);
@@ -2097,9 +2530,9 @@ pub fn quantizeChannelsJointNmrWithHints(
     var used_fallback = false;
 
     if (total_bits < lower) {
-        const actual_overhead = total_bits -| trellis_bits;
+        const actual_delta: i32 = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(trellis_bits));
         const aim_total = @min(upper, lower + @min((upper - lower) / 2, 32));
-        const nudge_target = aim_total -| actual_overhead;
+        const nudge_target: u32 = @intCast(@max(@as(i32, 0), @as(i32, @intCast(aim_total)) - actual_delta));
         const res = nmrSolveSlotsBits(active_slots, scratches, 1, nudge_target, lam / 16.0, lam, 4, 8);
         lam = res.lam;
         trellis_bits = res.trellis_bits;
@@ -2109,8 +2542,8 @@ pub fn quantizeChannelsJointNmrWithHints(
     const lam_pre_retry = lam;
     var retry: usize = 0;
     while (total_bits > upper and retry < 2) : (retry += 1) {
-        const actual_overhead = total_bits -| trellis_bits;
-        const new_target = upper -| (actual_overhead + 12);
+        const actual_delta: i32 = @as(i32, @intCast(total_bits)) - @as(i32, @intCast(trellis_bits));
+        const new_target: u32 = @intCast(@max(@as(i32, 0), @as(i32, @intCast(upper)) - actual_delta - 12));
         const near_hi = lam * 4.0;
         const near_bits = nmrEvalSlots(active_slots, scratches, 1, near_hi);
         const res = if (near_bits <= new_target)
@@ -2230,4 +2663,149 @@ test "pooled CPE trellis allocates more bits to complex channel under shared lam
     const bits1 = frame.countChannelStreamBits(&ch1, long_tbl.offsets, false);
     try std.testing.expectEqual(total, 40 + bits0 + bits1);
     try std.testing.expect(bits0 > bits1 * 2);
+}
+
+test "refinePostSectionTupleRdo steps down borderline CB-11 escape cliff and keeps band nonzero" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    var ch: frame.ChannelStream = .{};
+    ch.max_sfb = 1;
+    ch.codebooks[0] = 11;
+    const sf: u8 = 100; // gain = 1.0
+    const gain = quant_tables.gain_table[sf];
+
+    // Band 0 has 4 lines: one borderline `16` just above the 15.5 rounding edge,
+    // plus three solid coefficients so RMS energy stays well above 0.88 * orig_e.
+    var spec: [1024]f32 = @splat(0.0);
+    spec[0] = (quant_tables.pow43_table[15] + 0.55 * (quant_tables.pow43_table[16] - quant_tables.pow43_table[15])) * gain;
+    spec[1] = quant_tables.pow43_table[14] * gain;
+    spec[2] = -quant_tables.pow43_table[13] * gain;
+    spec[3] = quant_tables.pow43_table[12] * gain;
+
+    var sc: ChannelQuantScratch = .{};
+    const stats = quantizer.prepareBandSpectrum(&spec, &sc, 0, 1, 0, 4);
+    sc.band_energy[0] = stats.energy;
+    sc.band_thr_eff[0] = stats.energy * 0.01;
+    sc.band_thr_real[0] = stats.energy * 0.04;
+
+    ch.quantized[0] = 16;
+    ch.quantized[1] = 14;
+    ch.quantized[2] = -13;
+    ch.quantized[3] = 12;
+
+    const r0 = quant_tables.pow43_table[16] * gain;
+    const r1 = quant_tables.pow43_table[14] * gain;
+    const r2 = quant_tables.pow43_table[13] * gain;
+    const r3 = quant_tables.pow43_table[12] * gain;
+    const d0 = spec[0] - r0;
+    var nz_idx = [_]usize{0};
+    var nz_sf = [_]i32{sf};
+    var nz_dist = [_]f32{d0 * d0};
+    var nz_re = [_]f32{r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3};
+
+    const bits_before = huffman.spectralBandBits(11, ch.quantized[0..4]).?;
+    const thr: [max_grouped_sfb]f32 = @splat(1.0);
+    const inp = ChannelQuantInput{
+        .spectrum = &spec,
+        .thresholds = &thr,
+        .swb_offsets = long_tbl.offsets,
+        .max_sfb = 1,
+        .sample_rate = 48000,
+        .per_ch_bps = 96000,
+    };
+    const rdo_res = refinePostSectionTupleRdo(&ch, inp, &sc, ch.windowGroups(), 1, &nz_idx, &nz_sf, &nz_dist, &nz_re, 1.0);
+    const bits_after = huffman.spectralBandBits(11, ch.quantized[0..4]).?;
+
+    try std.testing.expect(rdo_res.bits_saved >= 2);
+    try std.testing.expect(rdo_res.crossed_cb_boundary);
+    try std.testing.expectEqual(@as(i16, 15), ch.quantized[0]);
+    try std.testing.expectEqual(bits_before - bits_after, rdo_res.bits_saved);
+}
+
+test "nudgeIsolatedSections collapses 1-band CB-5 island into surrounding CB-3/4 sections" {
+    const sfb = @import("../tables/sfb.zig");
+    const long_tbl = sfb.longTableForRate(48000);
+
+    var ch: frame.ChannelStream = .{};
+    ch.max_sfb = 34;
+    const sf: u8 = 100; // gain = 1.0
+    const gain = quant_tables.gain_table[sf];
+
+    // SFBs 27..29 and 31..33 (32 lines each) are sparse peak-2 bands (4-tuple CB 3/4 codes
+    // zero quads in 1 bit/4 lines vs 2 bits/4 lines in 2-tuple CB 5+), while band 30 has a
+    // single peak 3 (isolated 1-band CB 5+ island). Nudging band 30's SF +1 scales 3 -> 2,
+    // collapsing 3 sections into 1 (-18 hdr bits).
+    var spec: [1024]f32 = @splat(0.0);
+    const active_bands = [_]usize{ 27, 28, 29, 30, 31, 32, 33 };
+    for (active_bands) |b| {
+        const s = long_tbl.offsets[b];
+        const e = long_tbl.offsets[b + 1];
+        for (s..e, 0..) |k, j| {
+            const q_val: i16 = if (b == 30 and j == 0)
+                3
+            else if (j < 8 and (j & 1) == 0)
+                2
+            else if (j < 8)
+                -1
+            else
+                0;
+            const sign: f32 = if (q_val < 0) -1.0 else 1.0;
+            // Place band 30's sole `3` near the lower rounding edge so `sf + 1` maps `3 -> 2` cleanly.
+            spec[k] = if (b == 30 and j == 0)
+                quant_tables.pow43_table[2] * gain + 0.60 * (quant_tables.pow43_table[3] - quant_tables.pow43_table[2]) * gain
+            else
+                sign * quant_tables.pow43_table[@intCast(@abs(q_val))] * gain;
+        }
+    }
+
+    var sc: ChannelQuantScratch = .{};
+    var nz_idx: [7]usize = active_bands;
+    var nz_sf: [7]i32 = @splat(sf);
+    var nz_dist: [7]f32 = @splat(0.0);
+    var nz_re: [7]f32 = undefined;
+    var had_nz: [max_grouped_sfb]bool = @splat(false);
+
+    for (active_bands, 0..) |b, bi| {
+        const s = long_tbl.offsets[b];
+        const e = long_tbl.offsets[b + 1];
+        const st = quantizer.prepareBandSpectrum(&spec, &sc, 0, 1, s, e);
+        sc.band_energy[b] = st.energy;
+        sc.band_peak_pow34[b] = st.peak_pow34;
+        sc.band_thr_real[b] = st.energy * 0.25;
+        sc.band_thr_eff[b] = st.energy * 0.008;
+        ch.scalefactors[b] = sf;
+        for (s..e, 0..) |k, j| {
+            ch.quantized[k] = if (b == 30 and j == 0)
+                3
+            else if (j < 8 and (j & 1) == 0)
+                2
+            else if (j < 8)
+                -1
+            else
+                0;
+        }
+        nz_re[bi] = st.energy;
+        had_nz[b] = true;
+    }
+    ch.global_gain = sf;
+    const before_sect = sections.optimizeChannelSections(&ch, long_tbl.offsets, false);
+    try std.testing.expect(ch.codebooks[29] == 3 or ch.codebooks[29] == 4);
+    try std.testing.expect(ch.codebooks[30] >= 5);
+    try std.testing.expect(ch.codebooks[31] == 3 or ch.codebooks[31] == 4);
+
+    const thr: [max_grouped_sfb]f32 = @splat(1.0);
+    const inp = ChannelQuantInput{
+        .spectrum = &spec,
+        .thresholds = &thr,
+        .swb_offsets = long_tbl.offsets,
+        .max_sfb = 34,
+        .sample_rate = 48000,
+        .per_ch_bps = 64000,
+    };
+    const res = nudgeIsolatedSections(&ch, inp, &sc, ch.windowGroups(), 34, &nz_idx, &nz_sf, &nz_dist, &nz_re, &had_nz, 1.0);
+    try std.testing.expect(res.modified);
+    try std.testing.expect(ch.codebooks[30] == 3 or ch.codebooks[30] == 4);
+    const after_sect = sections.optimizeChannelSections(&ch, long_tbl.offsets, false);
+    try std.testing.expect(after_sect.totalBits() < before_sect.totalBits());
 }

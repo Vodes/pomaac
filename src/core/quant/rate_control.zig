@@ -78,12 +78,12 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
 
         // Stereo and multichannel layouts achieve wider usable bandwidth than mono
         // at the same per-channel bitrate thanks to M/S joint stereo coding.
-        // Anchors: ~18 kHz at 64k/ch (128k stereo / TVBR 5.0), ~20 kHz at 80–96k/ch
-        // (160–192k stereo / TVBR 7.0), and Nyquist at archival rates.
+        // Anchors: ~18 kHz at 64k/ch (128k stereo / TVBR 5.0), ~19.5 kHz at 80–96k/ch
+        // (160–192k stereo / TVBR 7.0), and >=21 kHz to Nyquist at archival rates.
         if (eff_ch >= 2 and cfg.sample_rate == 48000 and eff_per_ch >= 32000) {
             if (eff_per_ch >= 128000) break :blk .{ .long = 49, .short = 14 };
             if (eff_per_ch >= 112000) break :blk .{ .long = 47, .short = 13 };
-            if (eff_per_ch >= 80000) break :blk .{ .long = 46, .short = 13 };
+            if (eff_per_ch >= 80000) break :blk .{ .long = 45, .short = 13 };
             if (eff_per_ch >= 72000) break :blk .{ .long = 44, .short = 13 };
             if (eff_per_ch >= 64000) break :blk .{ .long = 43, .short = 12 };
             if (eff_per_ch >= 56000) break :blk .{ .long = 42, .short = 12 };
@@ -93,7 +93,7 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
         }
         if (eff_ch >= 2 and cfg.sample_rate == 44100 and eff_per_ch >= 32000) {
             if (eff_per_ch >= 112000) break :blk .{ .long = 49, .short = 14 };
-            if (eff_per_ch >= 80000) break :blk .{ .long = 48, .short = 14 };
+            if (eff_per_ch >= 80000) break :blk .{ .long = 47, .short = 13 };
             if (eff_per_ch >= 72000) break :blk .{ .long = 46, .short = 13 };
             if (eff_per_ch >= 64000) break :blk .{ .long = 45, .short = 13 };
             if (eff_per_ch >= 56000) break :blk .{ .long = 44, .short = 12 };
@@ -567,8 +567,8 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
         .vbr_quality = 7.0,
     }).validate();
     const pol_tvbr = bandwidthPolicyForConfig(cfg_tvbr);
-    try std.testing.expectEqual(@as(u8, 48), pol_tvbr.long_max_sfb);
-    try std.testing.expectEqual(@as(u8, 14), pol_tvbr.short_max_sfb);
+    try std.testing.expectEqual(@as(u8, 47), pol_tvbr.long_max_sfb);
+    try std.testing.expectEqual(@as(u8, 13), pol_tvbr.short_max_sfb);
 
     // TVBR 5.0 (~128-140 kbps stereo) targets ~18 kHz just like 128k CBR.
     const cfg_tvbr5_44 = try (config.Config{
