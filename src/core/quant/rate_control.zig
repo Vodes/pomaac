@@ -86,8 +86,9 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
             if (eff_per_ch >= 80000) break :blk .{ .long = 45, .short = 13 };
             if (eff_per_ch >= 72000) break :blk .{ .long = 44, .short = 13 };
             if (eff_per_ch >= 64000) break :blk .{ .long = 43, .short = 12 };
-            if (eff_per_ch >= 56000) break :blk .{ .long = 42, .short = 12 };
-            if (eff_per_ch >= 48000) break :blk .{ .long = 40, .short = 12 };
+            if (eff_per_ch >= 48000) break :blk .{ .long = 42, .short = 12 };
+            if (eff_per_ch >= 44000) break :blk .{ .long = 41, .short = 12 };
+            if (eff_per_ch >= 40000) break :blk .{ .long = 40, .short = 12 };
             if (eff_per_ch >= 36000) break :blk .{ .long = 39, .short = 11 };
             break :blk .{ .long = 38, .short = 11 };
         }
@@ -96,8 +97,9 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
             if (eff_per_ch >= 80000) break :blk .{ .long = 47, .short = 13 };
             if (eff_per_ch >= 72000) break :blk .{ .long = 46, .short = 13 };
             if (eff_per_ch >= 64000) break :blk .{ .long = 45, .short = 13 };
-            if (eff_per_ch >= 56000) break :blk .{ .long = 44, .short = 12 };
-            if (eff_per_ch >= 48000) break :blk .{ .long = 42, .short = 12 };
+            if (eff_per_ch >= 48000) break :blk .{ .long = 44, .short = 12 };
+            if (eff_per_ch >= 44000) break :blk .{ .long = 43, .short = 12 };
+            if (eff_per_ch >= 40000) break :blk .{ .long = 42, .short = 12 };
             if (eff_per_ch >= 36000) break :blk .{ .long = 41, .short = 12 };
             break :blk .{ .long = 39, .short = 11 };
         }
@@ -111,10 +113,11 @@ pub fn bandwidthPolicyForConfig(cfg: config.ResolvedConfig) BandwidthPolicy {
             if (eff_per_ch <= 16000) break :cutoff 8500.0;
             if (eff_per_ch <= 24000) break :cutoff 11500.0;
             if (eff_per_ch < 36000) break :cutoff 13750.0;
-            if (eff_per_ch < 48000) break :cutoff 15200.0;
-            if (eff_per_ch < 56000) break :cutoff 15800.0;
-            if (eff_per_ch < 64000) break :cutoff 16400.0;
-            if (eff_per_ch < 72000) break :cutoff 17000.0;
+            if (eff_per_ch < 40000) break :cutoff 15000.0;
+            if (eff_per_ch < 44000) break :cutoff 15750.0;
+            if (eff_per_ch < 48000) break :cutoff 16400.0;
+            if (eff_per_ch < 64000) break :cutoff 17000.0;
+            if (eff_per_ch < 72000) break :cutoff 17600.0;
             if (eff_per_ch < 80000) break :cutoff 18200.0;
             if (eff_per_ch < 112000) break :cutoff 19200.0;
             if (eff_per_ch < 128000) break :cutoff 21000.0;
@@ -630,9 +633,10 @@ test "bandwidth policy matches expected cutoffs across canonical rates and bitra
 test "bandwidthPolicyForConfig is monotonic with bitrate and satisfies mono <= stereo across all canonical rates" {
     const rates = [_]u32{ 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000 };
     const per_ch_bps = [_]u32{
-        12_000, 16_000, 20_000, 24_000,  28_000,  31_999,  32_000,  35_999,  36_000,
-        40_000, 47_999, 48_000, 55_999,  56_000,  63_999,  64_000,  71_999,  72_000,
-        79_999, 80_000, 96_000, 111_999, 112_000, 127_999, 128_000, 160_000,
+        12_000,  16_000,  20_000, 24_000, 28_000, 31_999, 32_000,  35_999,  36_000,
+        39_999,  40_000,  43_999, 44_000, 47_999, 48_000, 55_999,  56_000,  63_999,
+        64_000,  71_999,  72_000, 79_999, 80_000, 96_000, 111_999, 112_000, 127_999,
+        128_000, 160_000,
     };
 
     for (rates) |sr| {

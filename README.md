@@ -1,6 +1,6 @@
 # pomaac
 
-An AAC-LC encoder written primarily in Zig, with a psychoacoustic model and rate control inspired by Apple's AAC encoder.
+An experimental AAC-LC encoder written primarily in Zig, with a psychoacoustic model and rate control inspired by Apple's AAC encoder.
 
 ## Features
 
